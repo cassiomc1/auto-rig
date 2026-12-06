@@ -24,7 +24,9 @@ from arp_host import build, export_ops, skin_ops
 import demo_elf_archer as helpers
 import evaluate_rig_perfection as ev
 
-INPUT_GLB = "/Users/cassiomarquescampos/Downloads/generic suited figure 3d model.glb"
+INPUT_GLB = os.environ.get(
+    "INPUT_GLB", os.path.expanduser("~/Downloads/generic suited figure 3d model.glb")
+)
 FRAME_DIR = "/tmp/suited_demo_frames"
 DIST_DIR = os.path.join(REPO_ROOT, "dist")
 

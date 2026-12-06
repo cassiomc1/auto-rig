@@ -421,7 +421,9 @@ def _bake_deform_action(export_arm, frame_start, frame_end, root_motion: bool, s
         frame_end = scene.frame_end
     host_build.set_mode(export_arm, "POSE")
     for pb in export_arm.pose.bones:
-        pb.select = pb.bone.use_deform or pb.name.startswith("cc_")
+        host_build.set_pose_bone_select(
+            pb, pb.bone.use_deform or pb.name.startswith("cc_")
+        )
     kwargs = _filtered_kwargs(bpy.ops.nla.bake, {
         "frame_start": int(frame_start),
         "frame_end": int(frame_end),

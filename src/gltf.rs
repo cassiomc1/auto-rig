@@ -339,13 +339,16 @@ pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationRep
         joint_names: Vec::new(),
     };
     if data.len() < 20 {
-        report
-            .errors
-            .push(format!("file too small for GLB header ({} bytes)", data.len()));
+        report.errors.push(format!(
+            "file too small for GLB header ({} bytes)",
+            data.len()
+        ));
         return report;
     }
     if &data[0..4] != b"glTF" {
-        report.errors.push("invalid GLB magic (expected 'glTF')".into());
+        report
+            .errors
+            .push("invalid GLB magic (expected 'glTF')".into());
         return report;
     }
     let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
@@ -363,9 +366,7 @@ pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationRep
     }
     let json_len = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
     if &data[16..20] != b"JSON" {
-        report
-            .errors
-            .push("first chunk is not 'JSON'".into());
+        report.errors.push("first chunk is not 'JSON'".into());
         return report;
     }
     if 20 + json_len > data.len() {
@@ -396,9 +397,7 @@ pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationRep
             data[bin_off + 3],
         ]) as usize;
         if &data[bin_off + 4..bin_off + 8] != b"BIN\x00" {
-            report
-                .warnings
-                .push("second chunk is not 'BIN\\0'".into());
+            report.warnings.push("second chunk is not 'BIN\\0'".into());
         } else if bin_off + 8 + bin_len > data.len() {
             report.errors.push("BIN chunk extends past EOF".into());
         }

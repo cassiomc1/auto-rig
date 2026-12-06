@@ -88,11 +88,11 @@ args = ["mcp"]
 | `solve_foot_locking` | Anti-foot-sliding IK grounding solver that pins ground-contact foot frames and smoothly blends out on lift-off. |
 | `blender_run_pipeline` | Optional headless Blender bridge: builds a live rig via `blender/arp_host`, binds a mesh (or procedural character), and exports a full skinned `.glb`/`.fbx`. |
 
-### Resources (18)
+### Resources (20)
 
 - `arp://catalog`
 - `arp://preset/{human|dog|horse|bird|empty}`
-- `arp://profile/{dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|universal}`
+- `arp://profile/{dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal}`
 - `arp://remap-preset/{mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4}`
 
 ### Prompts (3)
