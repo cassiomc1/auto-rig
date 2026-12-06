@@ -100,19 +100,21 @@ def transfer_weights_nearest(source_obj, target_obj) -> None:
         tree.insert(vertex.co, vertex.index)
     tree.balance()
     source_groups = [g.name for g in source_obj.vertex_groups]
-    target_names = {g.name for g in target_obj.vertex_groups}
+    target_group_map = {g.name: g for g in target_obj.vertex_groups}
+    for gname in source_groups:
+        if gname not in target_group_map:
+            target_group_map[gname] = target_obj.vertex_groups.new(name=gname)
+    # Clear existing weights on target before transferring.
+    all_target_indices = [v.index for v in target_obj.data.vertices]
+    for group in target_group_map.values():
+        group.remove(all_target_indices)
     per_source = []
     for vertex in source_verts:
-        per_source.append({source_groups[g.group]: g.weight for g in vertex.groups})
+        per_source.append([(source_groups[g.group], g.weight) for g in vertex.groups if g.weight > 0.0])
     for vertex in target_obj.data.vertices:
         _dist, _co, index = tree.find(vertex.co)
-        weights = per_source[int(index)]
-        # Zero out groups not carried over, then set transferred weights.
-        for group in target_obj.vertex_groups:
-            if group.name in weights:
-                group.add([vertex.index], weights[group.name], "REPLACE")
-            elif group.name in target_names:
-                group.add([vertex.index], 0.0, "REPLACE")
+        for gname, weight in per_source[int(index)]:
+            target_group_map[gname].add([vertex.index], weight, "REPLACE")
 
 
 def bind_heat_extended(arm, mesh_objects, split_parts: bool = False,

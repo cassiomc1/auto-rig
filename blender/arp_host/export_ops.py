@@ -469,7 +469,10 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     edit_bones = export_arm.data.edit_bones
     keep = {
         b.name for b in edit_bones
-        if b.use_deform or b.name.startswith("cc_")
+        if (b.use_deform or b.name.startswith("cc_"))
+        and not b.name.endswith("_ref")
+        and "_ref." not in b.name
+        and not b.name.startswith("mch_")
     }
     removable = [b.name for b in edit_bones if b.name not in keep]
     removable.sort(key=lambda n: _bone_depth(edit_bones, n), reverse=True)
