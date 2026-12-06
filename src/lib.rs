@@ -16,6 +16,7 @@
 //! while headless consumers (lampiao, DuMalEngine tooling, CI) use the
 //! GLB + JSON manifest artifacts directly.
 
+pub mod audit;
 pub mod export_profiles;
 pub mod facial;
 pub mod gltf;
@@ -29,6 +30,7 @@ pub mod quickrig;
 pub mod remap;
 pub mod rigdef;
 pub mod skeleton;
+pub mod skeletonize;
 pub mod skin;
 pub mod smart;
 

@@ -10,10 +10,12 @@
 //!   export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
 //!   quickrig <bones.json>
 
+use arp_clone::audit;
 use arp_clone::export_profiles;
 use arp_clone::facial;
 use arp_clone::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
 use arp_clone::json::Json;
+use arp_clone::kinematics;
 use arp_clone::mathx::Vec3;
 use arp_clone::mcp;
 use arp_clone::presets;
@@ -21,6 +23,7 @@ use arp_clone::quickrig;
 use arp_clone::remap;
 use arp_clone::rigdef::{FacialSettings, RigDef};
 use arp_clone::skeleton;
+use arp_clone::skeletonize;
 use arp_clone::smart::{self, Marker};
 use std::process::exit;
 
@@ -42,6 +45,11 @@ USAGE:
   arp-clone export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
   arp-clone quickrig <bones.json> [--out FILE]
   arp-clone skeleton <rig.json> [--out FILE]
+  arp-clone audit <rig.json> [--out FILE]
+  arp-clone classify <points.json> [--out FILE]
+  arp-clone skeletonize <points.json> [--voxel F] [--out FILE]
+  arp-clone normalize-pose <rig.json> [--angle DEG] [--out FILE]
+  arp-clone foot-lock <positions.json> [--ground Z] [--out FILE]
   arp-clone gen-data <output-dir>
   arp-clone help
 ";
@@ -85,7 +93,7 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 11] = [
+const FLAG_LIKE: [&str; 13] = [
     "name",
     "out",
     "preset",
@@ -97,6 +105,8 @@ const FLAG_LIKE: [&str; 11] = [
     "mode",
     "target",
     "strip-prefix",
+    "angle",
+    "ground",
 ];
 
 impl Args {
@@ -481,6 +491,87 @@ fn main() {
             let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let doc = arp_clone::skeleton::skeleton_json(&rig);
             emit(&arp_clone::json::stringify(&doc), args.flag("out"));
+        }
+        "audit" => {
+            let path = args.pos(0, "rig.json path");
+            let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let report = audit::audit_rig(&rig, None);
+            emit(&arp_clone::json::stringify(&report.to_json()), args.flag("out"));
+            if report.score < 100 {
+                exit(1);
+            }
+        }
+        "classify" => {
+            let path = args.pos(0, "points.json path");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
+            let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
+            let result = skeletonize::classify_creature(&points);
+            emit(&arp_clone::json::stringify(&result.to_json()), args.flag("out"));
+        }
+        "skeletonize" => {
+            let path = args.pos(0, "points.json path");
+            let voxel: f32 = args
+                .flag("voxel")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.06);
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
+            let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
+            let skel = skeletonize::extract_curve_skeleton(&points, voxel);
+            emit(&arp_clone::json::stringify(&skel.to_json()), args.flag("out"));
+        }
+        "normalize-pose" => {
+            let path = args.pos(0, "rig.json path");
+            let angle: f32 = args
+                .flag("angle")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(45.0);
+            let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let res = skeletonize::normalize_to_a_pose(&rig, angle);
+            emit(&res.rig.to_json_string(), args.flag("out"));
+        }
+        "foot-lock" => {
+            let path = args.pos(0, "positions.json path");
+            let ground_z: f32 = args
+                .flag("ground")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("positions.json must be [[x,y,z],...]"));
+            let positions: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "position")).collect();
+            let (out_pos, locked) =
+                kinematics::solve_foot_locking(&positions, ground_z, 0.03, 0.03, 3);
+            let locked_count = locked.iter().filter(|&&b| b).count();
+            let out = Json::obj(vec![
+                ("locked_frame_count".into(), Json::num(locked_count as f64)),
+                (
+                    "locked".into(),
+                    Json::Arr(locked.iter().map(|&b| Json::Bool(b)).collect()),
+                ),
+                (
+                    "positions".into(),
+                    Json::Arr(
+                        out_pos
+                            .iter()
+                            .map(|p| {
+                                Json::Arr(vec![
+                                    Json::num(p.x as f64),
+                                    Json::num(p.y as f64),
+                                    Json::num(p.z as f64),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
         }
         "gen-data" => {
             // Regenerate the Blender host binding's bundled data files:

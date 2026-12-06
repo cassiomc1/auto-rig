@@ -214,6 +214,67 @@ pub fn transfer_weights_nearest(
         .collect()
 }
 
+/// C0-continuous top-K sparsification: subtracts the `(max_influences + 1)`-th
+/// largest weight from the top K before normalizing, eliminating truncation
+/// cliffs between adjacent vertices when 4th and 5th influences swap order.
+pub fn limit_total_continuous(w: &VertexWeights, max_influences: usize) -> VertexWeights {
+    let mut merged = merge_duplicates(w);
+    merged.retain(|(_, v)| *v > 0.0);
+    merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let k = max_influences.max(1);
+    if merged.len() > k {
+        let cutoff = merged[k].1;
+        let mut kept: VertexWeights = merged
+            .iter()
+            .take(k)
+            .filter_map(|(n, v)| {
+                let nv = v - cutoff;
+                if nv > 1e-6 {
+                    Some((n.clone(), nv))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if kept.is_empty() {
+            kept.push((merged[0].0.clone(), 1.0));
+        }
+        normalize_in_place(&mut kept);
+        kept
+    } else {
+        normalize_in_place(&mut merged);
+        merged
+    }
+}
+
+/// Detect rigid handheld prop/weapon vertices protruding from `hand_pos` beyond
+/// `hand_radius` (within `prop_radius` of the hand and outside the body core
+/// cylinder `body_exclusion_radius`) and rigidly bind 100% of their weight to
+/// `prop_bone` (e.g. `cc_weapon_l` or `hand.l`) so weapons never bend/warp.
+/// Returns the number of rigidified vertices.
+pub fn detect_and_rigidify_prop(
+    mesh: &mut SkinnedMesh,
+    hand_pos: Vec3,
+    body_center_xy: (f32, f32),
+    hand_radius: f32,
+    prop_radius: f32,
+    body_exclusion_radius: f32,
+    prop_bone: &str,
+) -> usize {
+    let mut count = 0usize;
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        let d_hand = (p - hand_pos).length();
+        let d_body_xy = ((p.x - body_center_xy.0).powi(2) + (p.y - body_center_xy.1).powi(2)).sqrt();
+        if d_hand >= hand_radius && d_hand <= prop_radius && d_body_xy >= body_exclusion_radius {
+            if let Some(w) = mesh.weights.get_mut(i) {
+                *w = vec![(prop_bone.to_string(), 1.0)];
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +347,49 @@ mod tests {
         let out = transfer_weights_nearest(&src, &sw, &dst);
         assert_eq!(out[0][0].0, "a");
         assert_eq!(out[1][0].0, "b");
+    }
+
+    #[test]
+    fn continuous_limit_avoids_cliff() {
+        // Two neighboring vertices where 4th and 5th weights swap by 0.002
+        let va = w(&[("a", 0.4), ("b", 0.3), ("c", 0.1), ("d", 0.101), ("e", 0.099)]);
+        let vb = w(&[("a", 0.4), ("b", 0.3), ("c", 0.1), ("d", 0.099), ("e", 0.101)]);
+        let oa = limit_total_continuous(&va, 4);
+        let ob = limit_total_continuous(&vb, 4);
+        let get = |ws: &VertexWeights, n: &str| {
+            ws.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap_or(0.0)
+        };
+        // Both d and e are nearly 0 (< 0.01) instead of jumping 0.11 -> 0.0!
+        assert!(get(&oa, "d") < 0.01 && get(&ob, "e") < 0.01);
+        assert!((sum_weights(&oa) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prop_rigidify_isolates_weapon_from_body() {
+        let mut mesh = SkinnedMesh {
+            positions: vec![
+                Vec3::new(0.02, 0.0, 1.0), // torso -> must stay untouched
+                Vec3::new(0.45, 0.0, 0.9), // weapon blade protruding from hand
+                Vec3::new(0.55, 0.0, 1.2), // weapon tip
+            ],
+            weights: vec![
+                w(&[("spine_02.x", 1.0)]),
+                w(&[("hand.l", 0.5), ("thigh_stretch.l", 0.5)]),
+                w(&[("hand.l", 0.4), ("head.x", 0.6)]),
+            ],
+        };
+        let n = detect_and_rigidify_prop(
+            &mut mesh,
+            Vec3::new(0.32, 0.0, 0.85),
+            (0.0, 0.0),
+            0.08,
+            0.60,
+            0.25,
+            "cc_weapon_l",
+        );
+        assert_eq!(n, 2);
+        assert_eq!(mesh.weights[0][0].0, "spine_02.x");
+        assert_eq!(mesh.weights[1], vec![("cc_weapon_l".to_string(), 1.0)]);
+        assert_eq!(mesh.weights[2], vec![("cc_weapon_l".to_string(), 1.0)]);
     }
 }
