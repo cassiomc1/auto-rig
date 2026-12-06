@@ -416,7 +416,7 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "list_animations",
-            "List all built-in one-click procedural animation presets (idle, walk, wave, jump, crouch, hero_aim) supported by multi-stage motion chaining.",
+            "List all built-in one-click procedural animation presets (idle, walk, wave, jump, crouch, hero_aim, wing_flap, wing_glide, wing_fold, wing_unfold, wing_hover) supported by multi-stage motion chaining.",
             schema_obj(vec![], &[]),
         ),
         tool_def(
@@ -1246,10 +1246,22 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         "list_animations" => Ok(obj(vec![(
             "animations",
             Json::Arr(
-                ["idle", "walk", "wave", "jump", "crouch", "hero_aim"]
-                    .iter()
-                    .map(|s| Json::s(s))
-                    .collect(),
+                [
+                    "idle",
+                    "walk",
+                    "wave",
+                    "jump",
+                    "crouch",
+                    "hero_aim",
+                    "wing_flap",
+                    "wing_glide",
+                    "wing_fold",
+                    "wing_unfold",
+                    "wing_hover",
+                ]
+                .iter()
+                .map(|s| Json::s(s))
+                .collect(),
             ),
         )])),
 

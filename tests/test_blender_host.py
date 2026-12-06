@@ -581,6 +581,34 @@ def main():
     except Exception as exc:
         check(False, f"quickrig test raised: {exc}")
 
+    # Procedural wing animations (custom wings on human rig).
+    try:
+        from arp_host import anim_library
+        wing_arm = build.create_reference_armature("human", "winged_hero")
+        build.match_to_rig(wing_arm)
+        build.add_custom_limb(wing_arm, "wings", "both")
+        s_f, e_f = anim_library.chain_animations(
+            wing_arm,
+            ["wing_unfold", "wing_flap", "wing_hover", "wing_glide", "wing_fold"],
+            frames_per_clip=20,
+        )
+        check(s_f == 1 and e_f == 100, f"wing animation chain spans 1..100 (got {s_f}..{e_f})")
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        tip_f1 = wing_arm.pose.bones["custom_wings01_03.l"].matrix.to_translation().copy()
+        scene.frame_set(30)
+        bpy.context.view_layer.update()
+        tip_f30 = wing_arm.pose.bones["custom_wings01_03.l"].matrix.to_translation().copy()
+        check((tip_f30 - tip_f1).length > 0.05,
+              f"wing_flap moves wing tip deform bone ({(tip_f30 - tip_f1).length:.3f} m)")
+        scene.frame_set(50)
+        bpy.context.view_layer.update()
+        hover_z = wing_arm.pose.bones["root.x"].matrix.to_translation().z
+        check(hover_z > 0.9, f"wing_hover lifts root above ground (z={hover_z:.2f} m)")
+        bpy.data.objects.remove(wing_arm, do_unlink=True)
+    except Exception as exc:
+        check(False, f"wing animation test raised: {exc}")
+
     # Idempotent re-match (spec: deterministic rebuild).
     try:
         build.match_to_rig(arm)
