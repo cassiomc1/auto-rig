@@ -79,7 +79,7 @@ args = ["mcp"]
 | `get_export_profile` | Inspect an export profile (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`) and preview bone renames. |
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check). |
-| `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`) for multi-stage motion chaining. |
+| `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`, `wing_hover`) for multi-stage motion chaining. |
 | `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
 | `audit_rig` | Pure-Rust Rig Perfection Auditor (`G1`–`G6` quality gates: integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export, and optional skin-weight quality) with 0–100 score and recommendations. |
 | `classify_creature` | Deterministic anatomy classifier from a 3D point cloud (`biped`, `quadruped`, `bird`, `serpentine`, `generic`) with ground-contact clusters and recommended preset. |
