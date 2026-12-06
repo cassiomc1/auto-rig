@@ -1,0 +1,154 @@
+{
+  "schema": "arpc.skeleton",
+  "version": 1,
+  "preset": "empty",
+  "rig_name": "character1",
+  "deform": [
+    {
+      "name": "root.x",
+      "parent": null,
+      "head": [
+        0,
+        0,
+        0.949999988079071
+      ],
+      "tail": [
+        0,
+        0,
+        1.0499999523162842
+      ],
+      "use_deform": true,
+      "kind": "deform"
+    }
+  ],
+  "controls": [
+    {
+      "name": "c_pos",
+      "parent": null,
+      "head": [
+        0,
+        0,
+        0
+      ],
+      "tail": [
+        0,
+        0,
+        0.949999988079071
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_traj",
+      "parent": "c_pos",
+      "head": [
+        0,
+        0,
+        0.949999988079071
+      ],
+      "tail": [
+        0,
+        0,
+        1.0499999523162842
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_root.x",
+      "parent": "c_traj",
+      "head": [
+        0,
+        0,
+        0.949999988079071
+      ],
+      "tail": [
+        0,
+        0,
+        1.0499999523162842
+      ],
+      "use_deform": false,
+      "kind": "control"
+    }
+  ],
+  "facial": [],
+  "additive": [],
+  "spline_ik": [],
+  "kilt": null,
+  "breast": [],
+  "breast_controls": [],
+  "bendy": [],
+  "facial_shape_keys": [
+    "blink_l",
+    "blink_r",
+    "eye_look_up",
+    "eye_look_down",
+    "brow_raise",
+    "brow_lower",
+    "jaw_open",
+    "mouth_smile",
+    "mouth_pout",
+    "chin_raise",
+    "tongue_out"
+  ],
+  "picker": {
+    "groups": [
+      {
+        "name": "Root",
+        "buttons": [
+          {
+            "label": "pos",
+            "bone": "c_pos"
+          },
+          {
+            "label": "traj",
+            "bone": "c_traj"
+          },
+          {
+            "label": "root",
+            "bone": "c_root.x"
+          }
+        ]
+      }
+    ]
+  },
+  "ik": [],
+  "collections": [
+    {
+      "name": "Main",
+      "bones": [
+        "c_pos",
+        "c_traj",
+        "c_root.x"
+      ],
+      "visible": true
+    },
+    {
+      "name": "Secondary",
+      "bones": [],
+      "visible": true
+    },
+    {
+      "name": "Deform",
+      "bones": [
+        "root.x"
+      ],
+      "visible": false
+    },
+    {
+      "name": "Reference",
+      "bones": [
+        "root_ref.x"
+      ],
+      "visible": false
+    },
+    {
+      "name": "color_x",
+      "bones": [
+        "root.x",
+        "c_root.x"
+      ],
+      "visible": true
+    }
+  ]
+}

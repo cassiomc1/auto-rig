@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Auto-Rig Clone — clean-room, open-source auto-rig core in Rust.
+//!
+//! Re-implements the public behavior of Auto-Rig Pro (Lucky3D) from official
+//! documentation only: rig presets (Human/Dog/Horse/Bird/Empty), reference
+//! bones, Match-to-Rig deform/control skeleton derivation, deterministic
+//! Smart markers (no AI), skinning weight operations (clean/limit/normalize,
+//! twist smoothing, voxel transfer), facial rig derivation, Remap/retarget,
+//! Quick Rig detection, and Universal/Humanoid export profiles including
+//! the ecosystem profiles `dumal_gltf` (DuMalEngine) and `lampiao_gltf`
+//! (lampiao Rust renderer).
+//!
+//! Everything is in English. The crate is std-only: it builds and tests
+//! fully offline, and is decoupled from any host application — Blender
+//! realizes the derived skeletons/constraints through its Python API,
+//! while headless consumers (lampiao, DuMalEngine tooling, CI) use the
+//! GLB + JSON manifest artifacts directly.
+
+pub mod export_profiles;
+pub mod facial;
+pub mod gltf;
+pub mod json;
+pub mod kinematics;
+pub mod mathx;
+pub mod naming;
+pub mod presets;
+pub mod quickrig;
+pub mod remap;
+pub mod rigdef;
+pub mod skeleton;
+pub mod skin;
+pub mod smart;
+
+pub use export_profiles::ExportProfile;
+pub use rigdef::RigDef;

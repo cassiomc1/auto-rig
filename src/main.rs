@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `arp-clone` CLI — headless driver for the auto-rig core.
+//!
+//! Commands:
+//!   preset <human|dog|horse|bird|empty> [--name N] [--out FILE]
+//!   validate <rig.json>
+//!   profile <dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|universal>
+//!   solve <markers.json> --preset <p> [--mirror] [--out FILE]
+//!   fingers <points.json> [--voxel F] [--origin x,y,z]
+//!   export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
+//!   quickrig <bones.json>
+
+use arp_clone::export_profiles;
+use arp_clone::gltf::{sidecar_manifest, skeleton_glb, ActionRange};
+use arp_clone::json::Json;
+use arp_clone::mathx::Vec3;
+use arp_clone::presets;
+use arp_clone::quickrig;
+use arp_clone::rigdef::RigDef;
+use arp_clone::smart::{self, Marker};
+use std::process::exit;
+
+const HELP: &str = "\
+arp-clone — clean-room auto-rig core (Rust)
+
+USAGE:
+  arp-clone preset <human|dog|horse|bird|empty> [--name N] [--out FILE]
+  arp-clone validate <rig.json>
+  arp-clone profile <profile-name>
+  arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
+  arp-clone fingers <points.json> [--voxel F] [--origin x,y,z]
+  arp-clone export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
+  arp-clone quickrig <bones.json>
+  arp-clone skeleton <rig.json> [--out FILE]
+  arp-clone gen-data <output-dir>
+  arp-clone help
+";
+
+fn fail(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    exit(1);
+}
+
+struct Args {
+    positional: Vec<String>,
+    flags: Vec<(String, String)>,
+    switches: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Args {
+    let mut positional = Vec::new();
+    let mut flags = Vec::new();
+    let mut switches = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(key) = a.strip_prefix("--") {
+            if FLAG_LIKE.contains(&key) {
+                let value = args.get(i + 1).cloned().unwrap_or_default();
+                flags.push((key.to_string(), value));
+                i += 2;
+            } else {
+                switches.push(key.to_string());
+                i += 1;
+            }
+        } else {
+            positional.push(a.clone());
+            i += 1;
+        }
+    }
+    Args {
+        positional,
+        flags,
+        switches,
+    }
+}
+
+const FLAG_LIKE: [&str; 8] = [
+    "name",
+    "out",
+    "preset",
+    "profile",
+    "voxel",
+    "origin",
+    "action",
+    "spine-count",
+];
+
+impl Args {
+    fn flag(&self, key: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+    fn flags_all(&self, key: &str) -> Vec<&str> {
+        self.flags
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+    fn has_switch(&self, key: &str) -> bool {
+        self.switches.iter().any(|s| s == key)
+    }
+    fn pos(&self, idx: usize, what: &str) -> String {
+        self.positional
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| fail(&format!("missing {what}")))
+    }
+}
+
+fn emit(text: &str, out: Option<&str>) {
+    match out {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, text) {
+                fail(&format!("cannot write {path}: {e}"));
+            }
+            eprintln!("wrote {path}");
+        }
+        None => print!("{text}"),
+    }
+}
+
+fn read_file(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")))
+}
+
+fn parse_vec3(v: &Json, what: &str) -> Vec3 {
+    let arr = v
+        .as_arr()
+        .unwrap_or_else(|| fail(&format!("{what} must be [x,y,z]")));
+    if arr.len() != 3 {
+        fail(&format!("{what} must have 3 components"));
+    }
+    Vec3::new(
+        arr[0].as_f64().unwrap_or(0.0) as f32,
+        arr[1].as_f64().unwrap_or(0.0) as f32,
+        arr[2].as_f64().unwrap_or(0.0) as f32,
+    )
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() || argv[0] == "help" || argv[0] == "--help" || argv[0] == "-h" {
+        print!("{HELP}");
+        return;
+    }
+    let command = argv[0].clone();
+    let args = parse_args(&argv[1..]);
+
+    match command.as_str() {
+        "preset" => {
+            let preset = args.pos(0, "preset name");
+            let name = args.flag("name").unwrap_or("character1");
+            let rig = if preset == "human" {
+                match args.flag("spine-count") {
+                    Some(n) => {
+                        let count: usize = n
+                            .parse()
+                            .unwrap_or_else(|_| fail("--spine-count must be a number (1..=64)"));
+                        presets::human_with_spine_count(name, count)
+                    }
+                    None => presets::human(name),
+                }
+            } else {
+                presets::by_name(&preset, name).unwrap_or_else(|e| fail(&e))
+            };
+            let errors = rig.validate();
+            if !errors.is_empty() {
+                fail(&format!("preset is invalid: {}", errors.join("; ")));
+            }
+            emit(&rig.to_json_string(), args.flag("out"));
+        }
+        "validate" => {
+            let path = args.pos(0, "rig.json path");
+            let rig = RigDef::from_json_str(&read_file(&path))
+                .unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+            let errors = rig.validate();
+            if errors.is_empty() {
+                println!(
+                    "ok: '{}' is a valid {} rig with {} reference bones",
+                    rig.name,
+                    rig.preset,
+                    rig.bones.len()
+                );
+            } else {
+                for e in &errors {
+                    eprintln!("error: {e}");
+                }
+                exit(1);
+            }
+        }
+        "profile" => {
+            let name = args.pos(0, "profile name");
+            let profile = export_profiles::builtin(&name).unwrap_or_else(|e| fail(&e));
+            emit(&profile.to_json_string(), args.flag("out"));
+        }
+        "solve" => {
+            let path = args.pos(0, "markers.json path");
+            let preset_name = args.flag("preset").unwrap_or("human");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .get("markers")
+                .and_then(|x| x.as_arr())
+                .or_else(|| v.as_arr())
+                .unwrap_or_else(|| fail("markers.json must be an array or {\"markers\": [...]}"));
+            let mut markers: Vec<Marker> = Vec::new();
+            for item in arr {
+                let joint = item.get("joint").and_then(|x| x.as_str()).unwrap_or("");
+                if joint.is_empty() {
+                    fail("marker without 'joint'");
+                }
+                let mut m = Marker::new(
+                    joint,
+                    item.get("position")
+                        .map(|p| parse_vec3(p, "marker position"))
+                        .unwrap_or_else(|| fail("marker without 'position'")),
+                );
+                if let Some(n) = item.get("normal") {
+                    m.normal = parse_vec3(n, "marker normal");
+                }
+                m.depth = item.get("depth").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                m.locked = item
+                    .get("locked")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                markers.push(m);
+            }
+            if args.has_switch("mirror") {
+                markers = smart::mirror_markers(&markers);
+            }
+            let template = presets::by_name(preset_name, "character1").unwrap_or_else(|e| fail(&e));
+            let solved = smart::solve_body(&template, &markers);
+            let errors = solved.validate();
+            if !errors.is_empty() {
+                fail(&format!("solved rig is invalid: {}", errors.join("; ")));
+            }
+            emit(&solved.to_json_string(), args.flag("out"));
+        }
+        "fingers" => {
+            let path = args.pos(0, "points.json path");
+            let voxel: f32 = args
+                .flag("voxel")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.008);
+            let origin = args
+                .flag("origin")
+                .map(|s| {
+                    let parts: Vec<&str> = s.split(',').collect();
+                    if parts.len() != 3 {
+                        fail("--origin must be x,y,z");
+                    }
+                    Vec3::new(
+                        parts[0].parse().unwrap_or(0.0),
+                        parts[1].parse().unwrap_or(0.0),
+                        parts[2].parse().unwrap_or(0.0),
+                    )
+                })
+                .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
+            let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
+            let fingers = smart::detect_fingers(&points, voxel, origin);
+            let out = Json::Arr(
+                fingers
+                    .iter()
+                    .map(|f| {
+                        Json::obj(vec![
+                            (
+                                "centroid".into(),
+                                Json::Arr(
+                                    f.centroid
+                                        .to_array()
+                                        .iter()
+                                        .map(|x| Json::num(*x as f64))
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "tip".into(),
+                                Json::Arr(
+                                    f.tip
+                                        .to_array()
+                                        .iter()
+                                        .map(|x| Json::num(*x as f64))
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "direction".into(),
+                                Json::Arr(
+                                    f.direction
+                                        .to_array()
+                                        .iter()
+                                        .map(|x| Json::num(*x as f64))
+                                        .collect(),
+                                ),
+                            ),
+                            ("voxel_count".into(), Json::num(f.voxel_count as f64)),
+                            ("is_thumb".into(), Json::Bool(f.is_thumb)),
+                        ])
+                    })
+                    .collect(),
+            );
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
+        }
+        "export-skeleton" => {
+            let path = args.pos(0, "rig.json path");
+            let profile_name = args.flag("profile").unwrap_or("dumal_gltf");
+            let profile = export_profiles::builtin(profile_name).unwrap_or_else(|e| fail(&e));
+            let out_path = args
+                .flag("out")
+                .unwrap_or_else(|| fail("missing --out <file.glb>"));
+            let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            if !rig.validate().is_empty() {
+                fail("rig.json is invalid");
+            }
+            let glb = skeleton_glb(&rig, &profile);
+            if let Err(e) = std::fs::write(out_path, &glb) {
+                fail(&format!("cannot write {out_path}: {e}"));
+            }
+            let mut actions = Vec::new();
+            for a in args.flags_all("action") {
+                let parts: Vec<&str> = a.split(':').collect();
+                if parts.len() != 3 {
+                    fail("--action must be name:start:end");
+                }
+                actions.push(ActionRange {
+                    name: parts[0].to_string(),
+                    frame_start: parts[1].parse().unwrap_or(0),
+                    frame_end: parts[2].parse().unwrap_or(0),
+                });
+            }
+            let file_name = out_path.rsplit('/').next().unwrap_or(out_path).to_string();
+            let manifest = sidecar_manifest(&rig, &profile, &actions, &file_name);
+            let manifest_path = format!(
+                "{}.manifest.json",
+                out_path.strip_suffix(".glb").unwrap_or(out_path)
+            );
+            emit(&arp_clone::json::stringify(&manifest), Some(&manifest_path));
+            eprintln!("wrote {out_path} ({} bytes)", glb.len());
+        }
+        "skeleton" => {
+            let path = args.pos(0, "rig.json path");
+            let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let doc = arp_clone::skeleton::skeleton_json(&rig);
+            emit(&arp_clone::json::stringify(&doc), args.flag("out"));
+        }
+        "gen-data" => {
+            // Regenerate the Blender host binding's bundled data files:
+            // <preset>.json (RigDef) and <preset>_skeleton.json (arpc.skeleton).
+            let dir = args.pos(0, "output directory");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                fail(&format!("cannot create {dir}: {e}"));
+            }
+            for preset in presets::PRESET_NAMES {
+                let rig = presets::by_name(preset, "character1").unwrap_or_else(|e| fail(&e));
+                let rig_path = format!("{dir}/{preset}.json");
+                let skel_path = format!("{dir}/{preset}_skeleton.json");
+                if let Err(e) = std::fs::write(&rig_path, rig.to_json_string()) {
+                    fail(&format!("cannot write {rig_path}: {e}"));
+                }
+                let doc = arp_clone::skeleton::skeleton_json(&rig);
+                if let Err(e) = std::fs::write(&skel_path, arp_clone::json::stringify(&doc)) {
+                    fail(&format!("cannot write {skel_path}: {e}"));
+                }
+                eprintln!("wrote {rig_path} and {skel_path}");
+            }
+            // Spine-count variants for the Blender binding's spine selector.
+            for count in [1usize, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64] {
+                let rig = presets::human_with_spine_count("character1", count);
+                let rig_path = format!("{dir}/human_spine{count}.json");
+                let skel_path = format!("{dir}/human_spine{count}_skeleton.json");
+                if let Err(e) = std::fs::write(&rig_path, rig.to_json_string()) {
+                    fail(&format!("cannot write {rig_path}: {e}"));
+                }
+                let doc = arp_clone::skeleton::skeleton_json(&rig);
+                if let Err(e) = std::fs::write(&skel_path, arp_clone::json::stringify(&doc)) {
+                    fail(&format!("cannot write {skel_path}: {e}"));
+                }
+                eprintln!("wrote {rig_path} and {skel_path}");
+            }
+        }
+        "quickrig" => {
+            let path = args.pos(0, "bones.json path");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("bones.json must be [\"bone\",...]"));
+            let bones: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect();
+            let report = quickrig::analyze(&bones);
+            let out = Json::obj(vec![
+                (
+                    "mapped".into(),
+                    Json::Arr(
+                        report
+                            .mapped
+                            .iter()
+                            .map(|(a, b)| {
+                                Json::obj(vec![
+                                    ("source".into(), Json::s(a)),
+                                    ("target".into(), Json::s(b)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "orphans".into(),
+                    Json::Arr(report.orphans.iter().map(|s| Json::s(s)).collect()),
+                ),
+                (
+                    "limbs_detected".into(),
+                    Json::Arr(report.limbs_detected.iter().map(|s| Json::s(s)).collect()),
+                ),
+                (
+                    "twist_scheme".into(),
+                    Json::Arr(
+                        report
+                            .twist_scheme
+                            .iter()
+                            .map(|(a, b)| {
+                                Json::obj(vec![
+                                    ("limb".into(), Json::s(a)),
+                                    ("scheme".into(), Json::s(b)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
+        }
+        other => {
+            eprintln!("error: unknown command '{other}'\n\n{HELP}");
+            exit(1);
+        }
+    }
+}

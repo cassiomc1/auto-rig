@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+id = "arp_host"
+version = "0.1.0"
+name = "Auto-Rig Clone (Host Binding)"
+tagline = "Blender binding for the Rust clean-room auto-rig core"
+blurb = """Realizes Rust-derived rig data (presets, Match-to-Rig deform/control
+skeletons, IK definitions, export profiles) as Blender armatures with
+constraints, drivers, custom shapes and a control picker. Supports heat
+skinning and dumal_gltf / lampiao_gltf glTF export for DuMalEngine and
+lampiao. Pure host layer; rig logic lives in the arp-clone Rust crate."""
+author = "Auto-Rig Clone Contributors"
+maintainer = "Auto-Rig Clone Contributors"
+license = ["SPDX:GPL-3.0-or-later"]
+blender_version_min = "4.2.0"
+type = "add-on"

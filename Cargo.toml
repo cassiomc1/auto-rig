@@ -1,0 +1,18 @@
+[package]
+name = "arp-clone"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room, open-source auto-rig core in Rust: presets, deterministic Smart markers, skinning weight ops, remap/retarget, Quick Rig detection, and dumal_gltf/lampiao_gltf export profiles"
+license = "GPL-3.0-or-later"
+repository = "https://example.invalid/auto-rig"
+
+[lib]
+name = "arp_clone"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arp-clone"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

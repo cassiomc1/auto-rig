@@ -1,0 +1,180 @@
+# Auto-Rig Clone — clean-room ARP-compatible rig core in Rust
+
+A standalone, open-source **Rust crate + CLI** that re-implements the public
+behavior of Auto-Rig Pro (Lucky3D) from official documentation, changelogs,
+third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
+
+- **100% Rust, std-only** — zero external crates; builds and tests offline.
+- **No AI** — "Smart" placement is deterministic geometry only.
+- **No proprietary binaries, assets, presets, icons, or text copied** from the
+  original addon.
+- **License:** GPL-3.0-or-later.
+- **Standalone repository** — decoupled from DuMalEngine (C++) and lampiao
+  (Rust); integration happens only through `.glb` artifacts and JSON manifests.
+- **Native ecosystem export profiles:** `dumal_gltf` (DuMalEngine) and
+  `lampiao_gltf` (lampiao headless renderer), plus Unity, Unreal Engine, and
+  Godot profiles.
+- **Everything is in English:** code, CLI, docs, and tests.
+
+> Clean-room note: this project was specified from public documentation only.
+> No binary reverse engineering, no reading of the original addon's source
+> code, and no copying of its `.blend` files took place.
+
+## Repository layout
+
+```text
+Cargo.toml                  package definition (lib + bin, no dependencies)
+src/
+  lib.rs                    crate root and module map
+  main.rs                   arp-clone CLI
+  naming.rs                 bone naming conventions + engine name maps
+  mathx.rs                  Vec3/Quat/Mat4, bone roll, mirroring, projection
+  rigdef.rs                 RigDef schema arpc.rig v1 (JSON in/out, validation)
+  presets.rs                Human / Dog / Horse / Bird / Empty templates
+  skeleton.rs               Match-to-Rig derivation: deform bones, controls,
+                            IK definitions, bone collections, pole anchors
+  smart.rs                  deterministic Smart markers: raycast projection,
+                            geometric body solver, voxel-centroid fingers
+  skin.rs                   weight clean/limit(4)/normalize, twist smoothing,
+                            rigidify, nearest-neighbor (voxel) transfer
+  facial.rs                 facial bone derivation + shape-key naming
+  remap.rs                  auto-mapping (synonyms) + world-delta retarget
+  quickrig.rs               existing-skeleton detection + name conversion
+  export_profiles.rs        dumal_gltf / lampiao_gltf / unity / ue / godot
+  gltf.rs                   GLB skeleton writer + ecosystem sidecar manifest
+  json.rs                   minimal JSON parser/serializer (std-only)
+blender/
+  arp_host/                 Blender host binding (realizes Rust data in Blender)
+    __init__.py             addon registration (bl_info + manifest)
+    blender_manifest.toml   Blender 4.2+ Extensions manifest
+    build.py                reference armatures, Match to Rig, IK/drivers,
+                            custom shapes, Smart snap/mirror
+    skin_ops.py             bone-heat binding + weight finalization
+    export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
+    ui.py                   N-panel tabs (ARP), operators, control picker
+    data/                   Rust-generated preset + skeleton JSON (gen-data)
+tests/
+  integration.rs            end-to-end pipeline tests (Rust)
+  test_blender_host.py      headless Blender acceptance test for the binding
+docs/
+  SPEC.md                   full English implementation specification
+  IMPLEMENTATION.md         module traceability and phase status
+```
+
+## Build and test
+
+```bash
+cargo test            # 72 tests: unit + end-to-end integration
+cargo clippy --all-targets
+cargo build --release # produces target/release/arp-clone
+```
+
+## Blender host binding
+
+`blender/arp_host` is a thin Blender addon that realizes the Rust-derived
+data (bundled in `blender/arp_host/data/`, regenerated with
+`arp-clone gen-data blender/arp_host/data`) as a live rig:
+
+1. Enable the addon (or add the `blender/` folder to Blender's Python path).
+2. N-Panel → **ARP** tab → add a preset (Human/Dog/Horse/Bird/Empty)
+   reference armature, pose the `*_ref` bones onto your mesh
+   (or use **Smart: Snap References to Surface** / **Mirror References**).
+3. **Match to Rig** — builds deform + control rigs, bone collections,
+   custom shapes, IK, and IK/FK switch drivers (`arp_ik_fk` property).
+4. Select the mesh(es) → **Bind (Heat)** (clean/limit-4/normalize included).
+5. Animate with the **Control Picker** or directly on `c_*` controls.
+6. **Export** with profile `dumal_gltf`, `lampiao_gltf`, Unity, UE5, Godot,
+   or Universal (GLB/FBX via Blender's native exporters).
+
+Advanced systems: parameterized spine (1–64 segments via
+`arp-clone preset human --spine-count N` or the binding's spine selector),
+live Soft IK (driver-driven soft target bones) + stretch drivers,
+Bendy Bones (segments, tangent handles, ease), additive controls
+(`c_*_add`) layered on FK chains, Spline IK curves (e.g. bird neck),
+kilt bones with Limit-Distance, foot roll (heel/bank/toe break/overshoot),
+wing fold, breast bones + controls, facial shape keys with blink pose,
+auto-eyelids and corrective keys, Smart markers with Go solver and voxel
+fingers, extended skinning (Split Parts / Scale Fix / Optimize High Res /
+head-hips-heel refinements), live Remap and Quick Rig operators,
+Check/Fix Rig, custom limbs, data-driven picker layouts (plus user JSON
+override), and export-time visual-key baking with root-motion extraction
+and Fix-Rig/Soft-Link stretch modes.
+
+Headless verification of the binding:
+
+```bash
+blender --background --factory-startup --python tests/test_blender_host.py
+```
+
+## CLI guide
+
+```bash
+# Emit a preset rig definition (schema arpc.rig)
+arp-clone preset human --name character1 --out human.json
+arp-clone preset dog --name rex --out dog.json
+
+# Validate a rig definition
+arp-clone validate human.json
+
+# Print an export profile (schema arpc.export)
+arp-clone profile dumal_gltf
+arp-clone profile lampiao_gltf
+
+# Solve a rig from Smart markers (deterministic; --mirror mirrors .l -> .r)
+arp-clone solve markers.json --preset human --mirror --out solved.json
+
+# Export a skeleton GLB + sidecar manifest for DuMalEngine / lampiao
+arp-clone export-skeleton human.json --profile dumal_gltf \
+          --out character1.glb --action Walk:0:24 --action Idle:25:50
+arp-clone export-skeleton human.json --profile lampiao_gltf \
+          --out character1_lampiao.glb
+
+# Detect fingers from hand-surface points (voxel centroid, no AI)
+arp-clone fingers points.json --voxel 0.008 --origin 0,0,0.84
+
+# Analyze an existing skeleton for Quick Rig conversion
+arp-clone quickrig bones.json
+```
+
+`export-skeleton` writes `<out>.manifest.json` next to the GLB with the
+profile, joint names, rest bounds, and animation frame ranges — the exact
+artifact the lampiao bridge (`py/lampiao_blender.py` hook) and DuMalEngine
+Studio consume.
+
+## Coordinate and naming conventions
+
+- Character faces **−Y**, up is **+Z**, `.l` = **+X**, `.r` = **−X**, `.x` = center.
+- `c_*` = control bone, `*_ref` = reference bone, `cc_*` = custom export bone,
+  `mch_*` = internal mechanics bone.
+- Bone collections (for hosts): `Main`, `Secondary`, `Deform` (hidden),
+  `Reference` (hidden until edited), plus per-side color sub-collections.
+
+## Host integration
+
+This crate is the headless core. Host applications realize the derived data:
+
+- **Blender** (via a thin Python binding, a separate host project) creates
+  armatures, bone collections, constraints (IK, Copy Transforms, Child Of),
+  drivers, custom shapes, and the picker UI from `SkeletonBone`/`IkDef`
+  values, and runs `parent_set(ARMATURE_AUTO)` / `voxel_remesh` for binding.
+- **DuMalEngine / lampiao** consume the exported `.glb` + manifest directly.
+
+See `docs/IMPLEMENTATION.md` for the per-module contract and status.
+
+## Build plan
+
+See `docs/SPEC.md` §13 and `docs/IMPLEMENTATION.md`. The Rust core (presets,
+skeleton derivation, Smart solving, skinning math, facial derivation,
+remap, quick rig detection, export profiles, GLB skeleton export) is
+implemented and tested, and the Blender host binding is implemented and
+verified headlessly (92 Blender checks: reference creation, Match to Rig,
+IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
+Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
+Optimize + head/hips/heel refinements, dumal/lampiao GLB and UE FBX
+export, Bendy Bones, additive controls, Spline IK, kilt, foot roll,
+wing fold, facial shape keys/blink/correctives, breast controls, custom
+limbs, live Remap and Quick Rig, Check/Fix Rig, action assignment, and
+bake/root-motion/Soft-Link animation export). CI (`.github/workflows`)
+and extension packaging (`scripts/package_extension.sh`) are included;
+engine-import validation (E-07) remains an external checklist
+(`docs/VALIDATION.md`).

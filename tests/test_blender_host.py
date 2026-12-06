@@ -1,0 +1,601 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Headless acceptance test for the Blender host binding.
+
+Run: blender --background --factory-startup --python tests/test_blender_host.py
+
+Builds the human preset, matches the rig, generates a watertight character
+mesh from metaballs laid along the deform skeleton, heat-binds it, checks
+IK/FK switching moves the deform hand, and exports dumal_gltf + lampiao_gltf
+GLBs and a UE5 FBX, validating the results.
+"""
+
+import json
+import os
+import struct
+import sys
+
+import bpy
+from mathutils import Vector
+
+FAILURES = []
+OUT_DIR = "/tmp/arpc-blender-test"
+
+
+def check(condition, message):
+    status = "PASS" if condition else "FAIL"
+    print(f"[{status}] {message}")
+    if not condition:
+        FAILURES.append(message)
+
+
+def main():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.join(repo_root, "blender"))
+    os.makedirs(OUT_DIR, exist_ok=True)
+
+    import arp_host
+    from arp_host import build, export_ops, skin_ops
+
+    arp_host.register()
+
+    # Clean factory scene leftovers.
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+    # --- Reference armature + Match to Rig ---------------------------------
+    arm = build.create_reference_armature("human", "character1")
+    check(arm is not None, "reference armature created")
+    ref_count = sum(1 for b in arm.data.bones if build.is_ref_name(b.name))
+    check(ref_count >= 50, f"reference bones present ({ref_count} >= 50)")
+    ref_col = arm.data.collections.get("Reference")
+    check(ref_col is not None and not ref_col.is_visible, "Reference collection hidden by default")
+
+    build.match_to_rig(arm)
+    bone_names = set(arm.data.bones.keys())
+    for expected in ("arm_stretch.l", "forearm_twist.l", "thigh_stretch.r", "hand.l",
+                     "c_hand_ik.l", "c_foot_roll_cursor.l", "c_root_master.x"):
+        check(expected in bone_names, f"bone '{expected}' exists after Match to Rig")
+    check(arm.data.bones["arm_stretch.l"].use_deform, "arm_stretch.l is a deform bone")
+    check(not arm.data.bones["c_hand_ik.l"].use_deform, "c_hand_ik.l is not deforming")
+    for col_name in ("Main", "Secondary", "Deform", "Reference"):
+        check(col_name in arm.data.collections, f"collection '{col_name}' exists")
+    check(not arm.data.collections["Deform"].is_visible, "Deform collection hidden")
+    check(not arm.data.collections["Reference"].is_visible, "Reference collection hidden after match")
+
+    hand_pb = arm.pose.bones["hand.l"]
+    copy_cons = [c for c in hand_pb.constraints if c.type == "COPY_TRANSFORMS"]
+    check(len(copy_cons) >= 2, f"hand.l has FK+IK Copy Transforms ({len(copy_cons)} >= 2)")
+    forearm_ik = arm.pose.bones["c_forearm_ik.l"]
+    ik_cons = [c for c in forearm_ik.constraints if c.type == "IK"]
+    check(len(ik_cons) == 1 and ik_cons[0].subtarget == "mch_hand_soft.l",
+          "IK constraint on c_forearm_ik.l targeting soft hand bone")
+    check("arp_ik_fk" in arm.pose.bones["c_arm_ik.l"], "IK/FK switch property exists")
+    driver_paths = []
+    if arm.animation_data:
+        driver_paths = [d.data_path for d in arm.animation_data.drivers]
+    has_driver = any('ARP_' in p and 'influence' in p for p in driver_paths)
+    check(has_driver, f"IK/FK switch drivers present on Copy Transforms ({len(driver_paths)} drivers)")
+
+    # --- IK/FK switching actually moves the deform bone --------------------
+    def hand_pos():
+        bpy.context.view_layer.update()
+        return arm.pose.bones["hand.l"].matrix.to_translation().copy()
+
+    rest = hand_pos()
+    arm.pose.bones["c_hand_fk.l"].location = Vector((0.25, 0.0, 0.0))
+    fk_pos = hand_pos()
+    check((fk_pos - rest).length > 0.05, f"FK moves deform hand ({(fk_pos-rest).length:.3f} m)")
+    arm.pose.bones["c_hand_fk.l"].location = Vector((0.0, 0.0, 0.0))
+
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 1.0
+    arm.pose.bones["c_hand_ik.l"].location = Vector((0.25, 0.0, 0.0))
+    ik_pos = hand_pos()
+    check((ik_pos - rest).length > 0.05, f"IK moves deform hand ({(ik_pos-rest).length:.3f} m)")
+    arm.pose.bones["c_hand_ik.l"].location = Vector((0.0, 0.0, 0.0))
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 0.0
+    bpy.context.view_layer.update()
+
+    # --- Watertight character from metaballs along the deform skeleton -----
+    skeleton = build.load_skeleton("human")
+    bpy.ops.object.metaball_add(type="BALL", location=(0.0, 0.0, 0.0))
+    meta_obj = bpy.context.active_object
+    meta_obj.name = "character1_meta"
+    meta = meta_obj.data
+    meta.resolution = 0.05
+    try:
+        meta.render_resolution = 0.05
+    except Exception:
+        pass
+
+    def radius_for(name):
+        if name.startswith(("thumb", "index", "middle", "ring", "pinky")):
+            return 0.030
+        if name.startswith("spine") or name == "root.x":
+            return 0.175
+        if name == "head.x":
+            return 0.125
+        if name.startswith(("arm", "forearm", "shoulder")):
+            return 0.075
+        if name.startswith(("thigh", "leg")):
+            return 0.095
+        if name.startswith("hand"):
+            return 0.060
+        if name.startswith("foot") or name.startswith("toes"):
+            return 0.055
+        return 0.080
+
+    first = True
+    for entry in skeleton["deform"]:
+        head = Vector(entry["head"])
+        tail = Vector(entry["tail"])
+        for step in range(5):
+            point = head.lerp(tail, step / 4.0)
+            if first:
+                element = meta.elements[0]
+                first = False
+            else:
+                element = meta.elements.new()
+            element.co = point
+            element.radius = radius_for(entry["name"])
+            element.stiffness = 2.0
+    bpy.context.view_layer.objects.active = meta_obj
+    bpy.ops.object.convert(target="MESH")
+    mesh_obj = bpy.context.active_object
+    mesh_obj.name = "character1_mesh"
+    check(mesh_obj.type == "MESH" and len(mesh_obj.data.vertices) > 100,
+          f"metaball character converted to mesh ({len(mesh_obj.data.vertices)} verts)")
+
+    # --- Heat bind + weight finalization ------------------------------------
+    try:
+        skin_ops.bind_heat(arm, [mesh_obj])
+        skin_ops.bind_heat.__wrapped__ if hasattr(skin_ops.bind_heat, "__wrapped__") else None
+    except Exception as exc:
+        check(False, f"heat binding raised: {exc}")
+    skin_ops.post_process_weights([mesh_obj], max_influences=4)
+    deform_names = {b.name for b in arm.data.bones if b.use_deform}
+    group_names = [g.name for g in mesh_obj.vertex_groups]
+    weighted = set()
+    max_per_vertex = 0
+    for vertex in mesh_obj.data.vertices:
+        active = [g for g in vertex.groups if g.weight > 0.01]
+        max_per_vertex = max(max_per_vertex, len(active))
+        for g in active:
+            weighted.add(group_names[g.group])
+    skinned = weighted & deform_names
+    check(len(skinned) >= 10, f"vertices weighted to {len(skinned)} deform bones (>= 10)")
+    check(max_per_vertex <= 4, f"max influences per vertex <= 4 ({max_per_vertex})")
+
+    # --- Exports --------------------------------------------------------------
+    for profile, filename, magic in (
+        ("dumal_gltf", "character1_dumal.glb", b"glTF"),
+        ("lampiao_gltf", "character1_lampiao.glb", b"glTF"),
+    ):
+        path = os.path.join(OUT_DIR, filename)
+        try:
+            export_ops.export_character(arm, [mesh_obj], profile, "UNIVERSAL", path)
+        except Exception as exc:
+            check(False, f"{profile} export raised: {exc}")
+            continue
+        exists = os.path.exists(path) and os.path.getsize(path) > 1000
+        check(exists, f"{profile} GLB written ({os.path.getsize(path) if exists else 0} bytes)")
+        if exists:
+            data = open(path, "rb").read()
+            check(data[:4] == magic, f"{profile} GLB magic header")
+            json_len = struct.unpack_from("<I", data, 12)[0]
+            doc = json.loads(data[20:20 + json_len])
+            node_names = [n.get("name") for n in doc.get("nodes", [])]
+            check("arm_stretch.l" in node_names, f"{profile} GLB contains arm_stretch.l node")
+            check("c_hand_ik.l" not in node_names, f"{profile} GLB exports deform bones only")
+
+    ue_path = os.path.join(OUT_DIR, "character1_ue.fbx")
+    try:
+        export_ops.export_character(arm, [mesh_obj], "ue5_mannequin", "HUMANOID", ue_path)
+        fbx_ok = os.path.exists(ue_path) and open(ue_path, "rb").read(21) == b"Kaydara FBX Binary  \x00"
+        check(fbx_ok, "ue5_mannequin FBX written with binary header")
+    except Exception as exc:
+        check(False, f"ue5 FBX export raised: {exc}")
+
+    # --- Phase 2 systems ------------------------------------------------------
+    def mat_diff(a, b):
+        return sum(abs(a[r][c] - b[r][c]) for r in range(4) for c in range(4))
+
+    # Bendy bones.
+    bendy_count = build.apply_bendy(arm)
+    check(bendy_count > 0, f"apply_bendy set segments on {bendy_count} bones")
+    check(arm.data.bones["spine_01.x"].bbone_segments == 8, "spine_01.x has 8 bendy segments")
+
+    # Additive control adds motion on top of the base pose.
+    check("c_spine_01_add.x" in arm.data.bones, "additive spine control exists")
+    bpy.context.view_layer.update()
+    spine_before = arm.pose.bones["spine_01.x"].matrix.copy()
+    arm.pose.bones["c_spine_01_add.x"].rotation_euler.z = 0.35
+    bpy.context.view_layer.update()
+    spine_after = arm.pose.bones["spine_01.x"].matrix.copy()
+    check(mat_diff(spine_before, spine_after) > 0.001, "additive control bends the deform spine")
+    arm.pose.bones["c_spine_01_add.x"].rotation_euler.z = 0.0
+    bpy.context.view_layer.update()
+
+    # Kilt bones with Limit Distance to their leg.
+    check("kilt_01.l" in arm.data.bones and arm.data.bones["kilt_01.l"].use_deform,
+          "kilt bone exists as deform bone")
+    kilt_cons = [c for c in arm.pose.bones["kilt_01.l"].constraints if c.type == "LIMIT_DISTANCE"]
+    check(len(kilt_cons) == 1 and kilt_cons[0].subtarget == "thigh_stretch.l",
+          "kilt_01.l limited to thigh_stretch.l")
+
+    # Foot roll moves the deform foot.
+    bpy.context.view_layer.update()
+    foot_before = arm.pose.bones["foot.l"].matrix.copy()
+    build.apply_foot_roll(arm, "l", heel_roll=0.3)
+    foot_after = arm.pose.bones["foot.l"].matrix.copy()
+    check(mat_diff(foot_before, foot_after) > 0.001, "foot roll moves the deform foot")
+    arm.pose.bones["c_foot_01.l"].rotation_euler = (0.0, 0.0, 0.0)
+    arm.pose.bones["c_foot_fk.l"].rotation_euler = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+
+    # Soft IK pulls an over-extended target back.
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 1.0
+    arm.pose.bones["c_hand_ik.l"].location = Vector((1.2, 0.0, 0.0))
+    bpy.context.view_layer.update()
+    root_pos = arm.pose.bones["c_arm_ik.l"].matrix.to_translation()
+    before_dist = (arm.pose.bones["c_hand_ik.l"].matrix.to_translation() - root_pos).length
+    max_len = arm.data.bones["c_arm_ik.l"].length + arm.data.bones["c_forearm_ik.l"].length
+    adjusted_count = build.apply_soft_ik(arm, 0.3)
+    after_dist = (arm.pose.bones["c_hand_ik.l"].matrix.to_translation() - root_pos).length
+    allowed = build.soft_ik_distance(before_dist, max_len, 0.3)
+    check(adjusted_count >= 1 and after_dist < before_dist - 0.01,
+          f"soft IK pulled hand target back ({before_dist:.2f} -> {after_dist:.2f} m)")
+    check(after_dist <= allowed + 0.03, f"soft IK respects limit ({after_dist:.2f} <= {allowed:.2f})")
+    arm.pose.bones["c_hand_ik.l"].location = Vector((0.0, 0.0, 0.0))
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 0.0
+    # apply_soft_ik posed targets via matrix assignment; fully clear basis.
+    for target_name in ("c_hand_ik.l", "c_hand_ik.r", "c_foot_ik.l", "c_foot_ik.r"):
+        pb_target = arm.pose.bones[target_name]
+        pb_target.location = Vector((0.0, 0.0, 0.0))
+        pb_target.rotation_euler = (0.0, 0.0, 0.0)
+        pb_target.scale = (1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    # Live driver Soft IK: raw target beyond reach, mch bone stays in limits.
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 1.0
+    arm.pose.bones["c_hand_ik.l"]["arp_soft_ik"] = 0.3
+    arm.pose.bones["c_hand_ik.l"].location = Vector((1.2, 0.0, 0.0))
+    bpy.context.view_layer.update()
+    root_pos = arm.pose.bones["c_arm_ik.l"].matrix.to_translation()
+    raw_dist = (arm.pose.bones["c_hand_ik.l"].matrix.to_translation() - root_pos).length
+    mch_dist = (arm.pose.bones["mch_hand_soft.l"].matrix.to_translation() - root_pos).length
+    allowed_live = build.soft_ik_distance(raw_dist, max_len, 0.3)
+    check(mch_dist <= allowed_live + 0.03 and mch_dist < raw_dist - 0.05,
+          f"live soft IK limits mch bone ({mch_dist:.2f} <= {allowed_live:.2f} < raw {raw_dist:.2f})")
+    # Stretch driver scales the IK chain under over-extension.
+    arm.pose.bones["c_hand_ik.l"]["arp_soft_ik"] = 0.0
+    arm.pose.bones["c_arm_stretch.l"]["arp_stretch_amount"] = 1.0
+    arm.update_tag()  # custom-prop writes need an explicit tag in background mode
+    bpy.context.view_layer.update()
+    evaluated = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    stretch_scale = evaluated.pose.bones["c_arm_ik.l"].scale.y
+    check(stretch_scale > 1.05, f"stretch driver scales IK chain (scale.y={stretch_scale:.2f})")
+    arm.pose.bones["c_hand_ik.l"].location = Vector((0.0, 0.0, 0.0))
+    arm.pose.bones["c_arm_stretch.l"]["arp_stretch_amount"] = 0.0
+    arm.pose.bones["c_arm_ik.l"]["arp_ik_fk"] = 0.0
+    bpy.context.view_layer.update()
+
+    # Facial shape keys + picker layout (incl. user override).
+    created_keys = build.ensure_facial_shape_keys(mesh_obj)
+    check("blink_l" in created_keys
+          and "blink_l" in mesh_obj.data.shape_keys.key_blocks,
+          "facial shape keys created (blink_l)")
+    groups = build.load_picker_layout(arm)
+    arm_group = next((g for g in groups if g["name"] == "Arm L"), None)
+    check(arm_group is not None and any(b["bone"] == "c_hand_ik.l" for b in arm_group["buttons"]),
+          "picker layout has Arm L group with c_hand_ik.l")
+    override_path = os.path.join(OUT_DIR, "picker_override.json")
+    with open(override_path, "w", encoding="utf-8") as fh:
+        json.dump([{"name": "Custom", "buttons": [{"label": "Hand", "bone": "c_hand_ik.l"}]}], fh)
+    override_groups = build.load_picker_layout(arm, override_path)
+    check(override_groups and override_groups[0]["name"] == "Custom",
+          "picker user-layout override loads")
+
+    # Spline IK on the bird neck.
+    bird_arm = build.create_reference_armature("bird", "bird1")
+    build.match_to_rig(bird_arm)
+    curve_obj = bpy.data.objects.get("bird1_neck_01_curve")
+    check(curve_obj is not None and curve_obj.type == "CURVE", "bird spline curve object created")
+    spline_cons = [c for c in bird_arm.pose.bones["neck_01.x"].constraints if c.type == "SPLINE_IK"]
+    check(len(spline_cons) == 1 and spline_cons[0].chain_count == 3,
+          "neck_01.x has SPLINE_IK constraint (chain 3)")
+    for obj in (curve_obj, bird_arm):
+        if obj is not None:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    # Breast deform bones.
+    check("breast.l" in arm.data.bones and arm.data.bones["breast.l"].use_deform,
+          "breast.l deform bone exists")
+    check(arm.data.bones["breast.l"].parent.name.startswith("spine_"),
+          "breast.l parented to top spine bone")
+
+    # Smart host subset: frame, turn, markers, mirror, Go solver, fingers.
+    build.frame_selected_front([mesh_obj])
+    check(mesh_obj.select_get(), "smart frame-selected selects the mesh")
+    rot_before = arm.rotation_euler.z
+    build.turn_armature(arm, 1)
+    check(abs(arm.rotation_euler.z - rot_before - 1.5708) < 0.01, "smart turn rotates 90 degrees")
+    arm.rotation_euler.z = rot_before
+    bpy.context.view_layer.update()
+    marker = build.add_marker(arm, "elbow.l", Vector((0.5, 0.0, 1.05)))
+    check(marker is not None and marker.get("arp_joint") == "elbow.l", "smart marker placed")
+    mirrored = build.mirror_markers(arm)
+    check(any(m.get("arp_joint") == "elbow.r" for m in mirrored), "smart markers mirrored to .r")
+    tail_before = arm.data.bones["arm_ref.l"].tail_local.copy()
+    build.solve_from_markers(arm)
+    tail_after = arm.data.bones["arm_ref.l"].tail_local.copy()
+    check((tail_after - tail_before).length > 0.01, "smart Go! moves elbow reference toward marker")
+    fingers_found = build.detect_fingers_on_mesh(arm, mesh_obj)
+    check(fingers_found >= 1, f"smart voxel fingers found components ({fingers_found})")
+
+    # Extended skinning: split parts, scale fix, optimize, refinements.
+    try:
+        skin_ops.bind_heat_extended(arm, [mesh_obj], split_parts=True)
+        check(mesh_obj.name in bpy.data.objects, "split-parts bind keeps a joined mesh")
+        skin_ops.bind_heat_extended(arm, [mesh_obj], scale_fix=True)
+        skin_ops.bind_heat_extended(arm, [mesh_obj], optimize_high_res=True, optimize_threshold=100)
+        skin_ops.refine_head_weights(arm, [mesh_obj])
+        skin_ops.improve_hips_weights(arm, [mesh_obj])
+        skin_ops.improve_heel_weights(arm, [mesh_obj])
+        skin_ops.post_process_weights([mesh_obj], max_influences=4)
+        check(True, "extended skinning (split/scale/optimize/refine) ran without error")
+    except Exception as exc:
+        check(False, f"extended skinning raised: {exc}")
+
+    # Spine-count variant (5 segments) through the binding.
+    try:
+        arm5 = build.create_reference_armature("human", "spineref", spine_count=5)
+        check("spine_05_ref.x" in arm5.data.bones, "spine5 reference spine_05_ref.x exists")
+        build.match_to_rig(arm5)
+        check("spine_05.x" in arm5.data.bones and "c_spine_05.x" in arm5.pose.bones,
+              "spine5 deform + control derived")
+        bpy.data.objects.remove(arm5, do_unlink=True)
+    except Exception as exc:
+        check(False, f"spine5 variant raised: {exc}")
+
+    # Wing fold on a bird rig.
+    try:
+        bird2 = build.create_reference_armature("bird", "bird2")
+        build.match_to_rig(bird2)
+        bpy.context.view_layer.update()
+        wing_before = bird2.pose.bones["wing_forearm.l"].matrix.copy()
+        build.apply_wing_fold(bird2, "l", 0.5)
+        wing_after = bird2.pose.bones["wing_forearm.l"].matrix.copy()
+        check(mat_diff(wing_before, wing_after) > 0.001, "wing fold moves wing forearm")
+        wing_drivers = bird2.animation_data.drivers if bird2.animation_data else []
+        check(any("c_wing_forearm.l" in fc.data_path for fc in wing_drivers),
+              "wing fold is driver-based (arp_wing_fold prop)")
+        for obj_name in ("bird2_neck_01_curve", "bird2"):
+            obj = bpy.data.objects.get(obj_name)
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+    except Exception as exc:
+        check(False, f"wing fold test raised: {exc}")
+
+    # Check/Fix rig.
+    head_pb = arm.pose.bones["head.x"]
+    bogus_name = "ARP_BOGUS_TEST"
+    bogus = head_pb.constraints.new("COPY_TRANSFORMS")
+    bogus.name = bogus_name
+    bogus.target = arm
+    bogus.subtarget = "no_such_bone"
+    issues = build.check_rig(arm)
+    check(any("no_such_bone" in issue for issue in issues), "check_rig finds missing-bone constraint")
+    removed = build.fix_rig(arm)
+    check(removed >= 1 and bogus_name not in [c.name for c in head_pb.constraints],
+          "fix_rig removes broken constraint")
+
+    # Breast controls, bendy tangent handles, auto-eyelids, blink, correctives.
+    check("c_breast.l" in arm.pose.bones, "breast control exists")
+    breast_cons = [c for c in arm.pose.bones["breast.l"].constraints if c.type == "COPY_TRANSFORMS"]
+    check(len(breast_cons) >= 1, "breast deform driven by its control")
+    check(getattr(arm.data.bones["spine_01.x"], "bbone_handle_type_start", "") == "TANGENT",
+          "bendy tangent handles applied")
+    eye_cons = [c for c in arm.pose.bones["c_eye.l"].constraints if c.type == "DAMPED_TRACK"]
+    check(len(eye_cons) >= 1, "auto-eyelid damped track on eye control")
+    blinked = build.apply_blink(arm, 1.0)
+    evaluated_arm = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    lid_angle = evaluated_arm.pose.bones["c_eyelid_top.l"].rotation_euler.x
+    check(blinked >= 1 and lid_angle > 0.4,
+          f"blink pose closes eyelids (evaluated lid angle={lid_angle:.2f})")
+    build.apply_blink(arm, 0.0)
+    corrective = build.add_corrective_shape_key(mesh_obj, arm, "jaw_corrective", "c_jawbone.x", "c_head.x", 20.0)
+    check(corrective is not None and corrective.name == "jaw_corrective",
+          "corrective shape key created")
+    if corrective is not None:
+        arm.pose.bones["c_jawbone.x"].rotation_euler.x = 0.6
+        arm.update_tag()
+        bpy.context.view_layer.update()
+        evaluated_mesh = mesh_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        corr_value = evaluated_mesh.data.shape_keys.key_blocks["jaw_corrective"].value
+        check(corr_value > 0.2, f"corrective key driven by jaw angle (value={corr_value:.2f})")
+        arm.pose.bones["c_jawbone.x"].rotation_euler.x = 0.0
+        arm.update_tag()
+        bpy.context.view_layer.update()
+
+    # Lip emphasis + muzzle helpers.
+    rolled = build.apply_lip_roll(arm, top=0.2, bottom=0.0)
+    check(rolled >= 1 and abs(arm.pose.bones["c_lips_top.x"].rotation_euler.x) > 0.1,
+          "lip roll rotates top lip")
+    build.apply_lip_roll(arm, top=-0.2)
+    stickied = build.apply_lip_sticky(arm, 0.8)
+    check(stickied >= 1, "lip sticky applied")
+    build.apply_lip_roll(arm, top=-0.08, bottom=-0.2)
+    squished = build.apply_lip_squishy(arm, 0.5)
+    check(squished >= 1 and arm.pose.bones["c_lips_top.x"].scale.x < 0.95,
+          "lip squishy scales lip controls")
+    arm.pose.bones["c_lips_top.x"].scale = (1.0, 1.0, 1.0)
+    arm.pose.bones["c_lips_bottom.x"].scale = (1.0, 1.0, 1.0)
+    muzzled = build.apply_muzzle(arm, 0.5)
+    check(muzzled >= 1, "muzzle emphasis applied")
+    arm.pose.bones["c_jawbone.x"].rotation_euler = (0.0, 0.0, 0.0)
+    arm.pose.bones["c_lips_bottom.x"].rotation_euler = (0.0, 0.0, 0.0)
+    arm.pose.bones["c_lips_top.x"].rotation_euler = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+
+    # Bake + root-motion extraction into a GLB animation.
+    scene = bpy.context.scene
+    if not arm.animation_data:
+        arm.animation_data_create()
+    traj = arm.pose.bones["c_traj"]
+    hand_fk = arm.pose.bones["c_hand_fk.l"]
+    scene.frame_set(1)
+    traj.location = Vector((0.0, 0.0, 0.0))
+    traj.keyframe_insert(data_path="location", frame=1)
+    hand_fk.rotation_euler.x = 0.0
+    hand_fk.keyframe_insert(data_path="rotation_euler", frame=1)
+    scene.frame_set(10)
+    traj.location.x = 0.5
+    traj.keyframe_insert(data_path="location", frame=10)
+    hand_fk.rotation_euler.x = 0.4
+    hand_fk.keyframe_insert(data_path="rotation_euler", frame=10)
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+
+    for label, root_motion, filename in (
+        ("bake", False, "character1_bake.glb"),
+        ("bake+root-motion", True, "character1_bake_root.glb"),
+    ):
+        path = os.path.join(OUT_DIR, filename)
+        try:
+            export_ops.export_character(
+                arm, [mesh_obj], "dumal_gltf", "UNIVERSAL", path,
+                bake=True, root_motion=root_motion, frame_start=1, frame_end=10,
+            )
+            data = open(path, "rb").read()
+            json_len = struct.unpack_from("<I", data, 12)[0]
+            doc = json.loads(data[20:20 + json_len])
+            anims = doc.get("animations", [])
+            channels = sum(len(a.get("channels", [])) for a in anims)
+            check(len(anims) >= 1 and channels >= 1,
+                  f"{label} GLB has animation ({len(anims)} clip(s), {channels} channels)")
+        except Exception as exc:
+            check(False, f"{label} export raised: {exc}")
+
+    # Soft-Link export mode (flattened, scale=1, baked animation).
+    try:
+        softlink_path = os.path.join(OUT_DIR, "character1_softlink.glb")
+        export_ops.export_character(
+            arm, [mesh_obj], "dumal_gltf", "UNIVERSAL", softlink_path,
+            bake=True, root_motion=False, frame_start=1, frame_end=10,
+            stretch_mode="SOFT_LINK",
+        )
+        sl_data = open(softlink_path, "rb").read()
+        sl_len = struct.unpack_from("<I", sl_data, 12)[0]
+        sl_doc = json.loads(sl_data[20:20 + sl_len])
+        check(len(sl_doc.get("animations", [])) >= 1, "soft-link GLB has animation")
+    except Exception as exc:
+        check(False, f"soft-link export raised: {exc}")
+
+    # Action assignment (action manager primitive).
+    if arm.animation_data and arm.animation_data.action:
+        check(build.assign_action(arm, arm.animation_data.action.name),
+              "assign_action reassigns the baked source action")
+
+    # Custom limbs: add, duplicate, toggle.
+    try:
+        record = build.add_custom_limb(arm, "tail", "x")
+        check(record["deform"][0] in arm.data.bones, "custom limb deform bone created")
+        record2 = build.duplicate_custom_limb(arm)
+        check(record2["index"] > record["index"], "custom limb duplicated with new index")
+        enabled = build.toggle_custom_limb(arm, -1)
+        check(enabled is False and arm.pose.bones[record2["deform"][0]].hide,
+              "custom limb toggle hides bones")
+        build.toggle_custom_limb(arm, -1)
+    except Exception as exc:
+        check(False, f"custom limb test raised: {exc}")
+
+    # Remap bake: source arm (trajectory action) -> fresh target rig.
+    try:
+        dst = build.create_reference_armature("human", "character2")
+        build.match_to_rig(dst)
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        remap_start = dst.pose.bones["root.x"].matrix.to_translation().copy()
+        mapped_count = build.remap_bake(arm, dst, 1, 10)
+        scene.frame_set(10)
+        bpy.context.view_layer.update()
+        remap_end = dst.pose.bones["root.x"].matrix.to_translation().copy()
+        check(mapped_count > 10, f"remap mapped {mapped_count} bones")
+        check((remap_end - remap_start).length > 0.1,
+              f"remap transferred root motion ({(remap_end-remap_start).length:.2f} m)")
+        scene.frame_set(1)
+        bpy.data.objects.remove(dst, do_unlink=True)
+    except Exception as exc:
+        check(False, f"remap test raised: {exc}")
+
+    # Quick Rig convert + preserve on simple test armatures.
+    try:
+        qr_data = bpy.data.armatures.new("qr_arm")
+        qr = bpy.data.objects.new("qr", qr_data)
+        bpy.context.scene.collection.objects.link(qr)
+        build.set_mode(qr, "EDIT")
+        for bone_name, head, tail, parent in (
+            ("pelvis", (0, 0, 0), (0, 0, 0.5), None),
+            ("spine", (0, 0, 0.5), (0, 0, 1.0), "pelvis"),
+            ("upperarm_l", (0.1, 0, 1.0), (0.35, 0, 1.0), "spine"),
+        ):
+            eb = qr.data.edit_bones.new(bone_name)
+            eb.head = head
+            eb.tail = tail
+            eb.use_deform = True
+            if parent:
+                eb.parent = qr.data.edit_bones[parent]
+        build.set_mode(qr, "OBJECT")
+        bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0, 0, 0.5))
+        qr_cube = bpy.context.active_object
+        qr_cube.name = "qr_mesh"
+        for group_name in ("pelvis", "spine", "upperarm_l"):
+            group = qr_cube.vertex_groups.new(name=group_name)
+            group.add(list(range(len(qr_cube.data.vertices))), 1.0, "REPLACE")
+        converted = build.quickrig_convert(qr, [qr_cube])
+        check(converted >= 2 and "root.x" in qr.data.bones
+              and qr_cube.vertex_groups.get("root.x") is not None,
+              "quickrig convert renames bones and vertex groups")
+        bpy.data.objects.remove(qr_cube, do_unlink=True)
+        bpy.data.objects.remove(qr, do_unlink=True)
+
+        qr2_data = bpy.data.armatures.new("qr2_arm")
+        qr2 = bpy.data.objects.new("qr2", qr2_data)
+        bpy.context.scene.collection.objects.link(qr2)
+        build.set_mode(qr2, "EDIT")
+        eb = qr2.data.edit_bones.new("basebone")
+        eb.head = (0, 0, 0)
+        eb.tail = (0, 0, 1.0)
+        eb.use_deform = True
+        build.set_mode(qr2, "OBJECT")
+        added = build.quickrig_preserve(qr2)
+        check(added >= 1 and "c_basebone" in qr2.data.bones, "quickrig preserve adds controls")
+        bpy.context.view_layer.update()
+        base_before = qr2.pose.bones["basebone"].matrix.copy()
+        qr2.pose.bones["c_basebone"].rotation_mode = "XYZ"
+        qr2.pose.bones["c_basebone"].rotation_euler.x = 0.3
+        bpy.context.view_layer.update()
+        check(mat_diff(base_before, qr2.pose.bones["basebone"].matrix) > 0.001,
+              "quickrig preserve control drives deform bone")
+        bpy.data.objects.remove(qr2, do_unlink=True)
+    except Exception as exc:
+        check(False, f"quickrig test raised: {exc}")
+
+    # Idempotent re-match (spec: deterministic rebuild).
+    try:
+        build.match_to_rig(arm)
+        again = "arm_stretch.l" in arm.data.bones and "arm_stretch.l.001" not in arm.data.bones
+        check(again, "re-match is idempotent (no .001 duplicates)")
+    except Exception as exc:
+        check(False, f"re-match raised: {exc}")
+
+    print(f"\n=== Blender host test finished: {len(FAILURES)} failure(s) ===")
+    for failure in FAILURES:
+        print(f"FAILED: {failure}")
+    if FAILURES:
+        sys.exit(1)
+    print("BLENDER_HOST_TEST_PASS")
+
+
+if __name__ == "__main__":
+    main()

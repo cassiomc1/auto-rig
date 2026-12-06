@@ -1,0 +1,54 @@
+{
+  "schema": "arpc.rig",
+  "version": 1,
+  "name": "character1",
+  "preset": "empty",
+  "forward": "-Y",
+  "up": "Z",
+  "unit_scale": 1,
+  "bones": [
+    {
+      "name": "root_ref.x",
+      "head": [
+        0,
+        0,
+        0.949999988079071
+      ],
+      "tail": [
+        0,
+        0,
+        1.0499999523162842
+      ],
+      "parent": null,
+      "limb": "spine"
+    }
+  ],
+  "limbs": [],
+  "facial": {
+    "enabled": true,
+    "mode": "BONES",
+    "features": [
+      "Eyebrows",
+      "Eyes",
+      "Nose",
+      "Lips",
+      "Tongue",
+      "Teeth",
+      "Chin"
+    ]
+  },
+  "custom_bones": [],
+  "bind": {
+    "engine": "HEAT",
+    "split_parts": true,
+    "preserve_volume": false,
+    "max_influences": 4
+  },
+  "export_profiles": [
+    "dumal_gltf",
+    "lampiao_gltf",
+    "unity_humanoid",
+    "ue5_mannequin",
+    "godot_humanoid"
+  ]
+}
