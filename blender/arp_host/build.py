@@ -169,6 +169,7 @@ def create_reference_armature(preset: str, char_name: str = "character1", spine_
         eb.head = Vector(entry["head"])
         eb.tail = Vector(entry["tail"])
         eb.use_connect = False
+        eb.use_deform = False
         created[entry["name"]] = eb
     for entry in rig["bones"]:
         eb = created[entry["name"]]
