@@ -8,6 +8,7 @@
 //! Protocol: JSON-RPC 2.0 line-delimited frames on stdin/stdout (also accepts
 //! `Content-Length:` framed input). Diagnostics go to stderr only.
 
+use crate::audit;
 use crate::export_profiles;
 use crate::facial;
 use crate::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
@@ -19,6 +20,7 @@ use crate::quickrig;
 use crate::remap;
 use crate::rigdef::{FacialSettings, RigDef};
 use crate::skeleton;
+use crate::skeletonize;
 use crate::skin;
 use crate::smart::{self, Marker};
 use std::io::{self, BufRead, Write};
@@ -419,6 +421,91 @@ pub fn tools_list() -> Json {
                     ("blender_bin", prop_str("Optional blender executable path (default: 'blender')")),
                 ],
                 &["input_mesh", "out_path"],
+            ),
+        ),
+        tool_def(
+            "audit_rig",
+            "Run the pure-Rust Rig Perfection Auditor (G1..G6 gates: RigDef integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export validation, and optional skin-weights quality) returning a 0..100 score and actionable recommendations.",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Or audit a built-in preset directly")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    (
+                        "weights",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Optional array of per-vertex [[bone_name, weight], ...] pairs to include G6 skin-weight quality gate")),
+                        ]),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "classify_creature",
+            "Deterministic anatomy classifier from a 3D mesh point cloud (no AI): classifies as biped, quadruped, bird, serpentine, or generic, detects ground-contact clusters, and recommends a rig preset.",
+            schema_obj(
+                vec![(
+                    "points",
+                    obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Array of [x, y, z] 3D mesh surface points (+Z up)")),
+                    ]),
+                )],
+                &["points"],
+            ),
+        ),
+        tool_def(
+            "extract_curve_skeleton",
+            "Extract a deterministic 1D curve-skeleton / medial-axis tree from any arbitrary 3D mesh point cloud (26-connected voxel graph + Laplacian contraction + BFS tree + extremity detection).",
+            schema_obj(
+                vec![
+                    (
+                        "points",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Array of [x, y, z] 3D mesh surface points")),
+                        ]),
+                    ),
+                    ("voxel_size", prop_num("Voxel grid resolution in meters (default: 0.06)")),
+                ],
+                &["points"],
+            ),
+        ),
+        tool_def(
+            "normalize_rig_pose",
+            "Unfold an asymmetric or dynamically posed humanoid RigDef into a canonical A-Pose (default 45 deg) or T-Pose (0 deg) while preserving exact bone lengths.",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Or normalize a built-in preset")),
+                    ("arm_angle_deg", prop_num("Target arm abduction angle below horizontal in degrees (default: 45.0 = A-Pose; 0.0 = T-Pose)")),
+                    ("out_path", prop_str("Optional file path to write the normalized RigDef JSON")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "solve_foot_locking",
+            "Anti-foot-sliding IK grounding solver: pins foot positions that are near the ground plane with low horizontal velocity and smoothly blends out on lift-off.",
+            schema_obj(
+                vec![
+                    (
+                        "positions",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Per-frame foot world positions [[x, y, z], ...]")),
+                        ]),
+                    ),
+                    ("ground_z", prop_num("Ground plane height in Z (default: 0.0)")),
+                    ("lock_height_threshold", prop_num("Max height above ground_z to lock (default: 0.03)")),
+                    ("lock_vel_threshold", prop_num("Max horizontal XY speed per frame to lock (default: 0.03)")),
+                    ("blend_frames", prop_int("Smoothstep blend-out frames on lift-off (default: 3)")),
+                ],
+                &["positions"],
             ),
         ),
         tool_def(
@@ -1167,6 +1254,133 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
 
         "blender_auto_rig_one_click" => run_blender_one_click(args),
 
+        "audit_rig" => {
+            let rig = load_rig_from_args(args)?;
+            let parsed_weights: Option<Vec<skin::VertexWeights>> = match args.get("weights") {
+                Some(wval) => {
+                    let arr = wval
+                        .as_arr()
+                        .ok_or("'weights' must be an array of per-vertex [[bone, weight], ...] arrays")?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (vi, v) in arr.iter().enumerate() {
+                        let pairs = v
+                            .as_arr()
+                            .ok_or_else(|| format!("weights[{vi}] must be an array"))?;
+                        let mut vw = Vec::with_capacity(pairs.len());
+                        for p in pairs {
+                            let pa = p
+                                .as_arr()
+                                .ok_or_else(|| format!("weights[{vi}] item must be [bone, weight]"))?;
+                            if pa.len() != 2 {
+                                return Err(format!("weights[{vi}] item must have 2 elements"));
+                            }
+                            let b = pa[0]
+                                .as_str()
+                                .ok_or_else(|| format!("weights[{vi}] bone must be a string"))?
+                                .to_string();
+                            let w = pa[1]
+                                .as_f64()
+                                .ok_or_else(|| format!("weights[{vi}] weight must be a number"))?
+                                as f32;
+                            vw.push((b, w));
+                        }
+                        out.push(vw);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let report = audit::audit_rig(&rig, parsed_weights.as_deref());
+            Ok(report.to_json())
+        }
+
+        "classify_creature" => {
+            let arr = args
+                .get("points")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'points'")?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+            }
+            Ok(skeletonize::classify_creature(&pts).to_json())
+        }
+
+        "extract_curve_skeleton" => {
+            let arr = args
+                .get("points")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'points'")?;
+            let voxel = args
+                .get("voxel_size")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.06) as f32;
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+            }
+            Ok(skeletonize::extract_curve_skeleton(&pts, voxel).to_json())
+        }
+
+        "normalize_rig_pose" => {
+            let rig = load_rig_from_args(args)?;
+            let angle = args
+                .get("arm_angle_deg")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(45.0) as f32;
+            let res = skeletonize::normalize_to_a_pose(&rig, angle);
+            if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
+                std::fs::write(out, res.rig.to_json_string())
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(obj(vec![
+                ("arm_angle_deg", Json::num(res.arm_angle_deg as f64)),
+                ("adjusted_bone_count", Json::num(res.deltas.len() as f64)),
+                ("rig", res.rig.to_json()),
+            ]))
+        }
+
+        "solve_foot_locking" => {
+            let arr = args
+                .get("positions")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'positions'")?;
+            let ground_z = args
+                .get("ground_z")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as f32;
+            let h_thr = args
+                .get("lock_height_threshold")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.03) as f32;
+            let v_thr = args
+                .get("lock_vel_threshold")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.03) as f32;
+            let blend = args
+                .get("blend_frames")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(3.0) as usize;
+            let mut positions = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                positions.push(parse_vec3(p, &format!("positions[{i}]"))?);
+            }
+            let (out_pos, locked) =
+                kinematics::solve_foot_locking(&positions, ground_z, h_thr, v_thr, blend);
+            let locked_count = locked.iter().filter(|&&b| b).count();
+            Ok(obj(vec![
+                ("locked_frame_count", Json::num(locked_count as f64)),
+                (
+                    "locked",
+                    Json::Arr(locked.iter().map(|&b| Json::Bool(b)).collect()),
+                ),
+                (
+                    "positions",
+                    Json::Arr(out_pos.iter().map(|&p| vec3_json(p)).collect()),
+                ),
+            ]))
+        }
+
         "blender_run_pipeline" => run_blender_pipeline(args),
 
         other => Err(format!("unknown tool '{other}'")),
@@ -1641,6 +1855,49 @@ mod tests {
             ]),
         );
         assert_eq!(ik.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // audit_rig
+        let aud = call_tool("audit_rig", &obj(vec![("preset", Json::s("human"))]));
+        assert_eq!(aud.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // classify_creature & extract_curve_skeleton
+        let pts = Json::Arr(vec![
+            vec3_json(Vec3::new(-0.1, 0.0, 0.0)),
+            vec3_json(Vec3::new(0.1, 0.0, 0.0)),
+            vec3_json(Vec3::new(0.0, 0.0, 0.9)),
+            vec3_json(Vec3::new(0.0, 0.0, 1.75)),
+            vec3_json(Vec3::new(-0.6, 0.0, 1.4)),
+            vec3_json(Vec3::new(0.6, 0.0, 1.4)),
+        ]);
+        let cls = call_tool("classify_creature", &obj(vec![("points", pts.clone())]));
+        assert_eq!(cls.get("isError").and_then(|x| x.as_bool()), Some(false));
+        let sk = call_tool("extract_curve_skeleton", &obj(vec![("points", pts)]));
+        assert_eq!(sk.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // normalize_rig_pose
+        let np = call_tool(
+            "normalize_rig_pose",
+            &obj(vec![
+                ("preset", Json::s("human")),
+                ("arm_angle_deg", Json::num(0.0)),
+            ]),
+        );
+        assert_eq!(np.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // solve_foot_locking
+        let fl = call_tool(
+            "solve_foot_locking",
+            &obj(vec![(
+                "positions",
+                Json::Arr(vec![
+                    vec3_json(Vec3::new(0.0, 0.0, 0.01)),
+                    vec3_json(Vec3::new(0.005, 0.002, 0.005)),
+                    vec3_json(Vec3::new(0.01, 0.005, 0.002)),
+                    vec3_json(Vec3::new(0.05, 0.10, 0.15)),
+                ]),
+            )]),
+        );
+        assert_eq!(fl.get("isError").and_then(|x| x.as_bool()), Some(false));
     }
 
     #[test]
