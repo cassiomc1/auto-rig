@@ -524,6 +524,58 @@ def improve_heel_weights(arm, mesh_objects) -> None:
         _blend_toward(obj, obj.data, targets)
 
 
+def rigidify_hand_prop(
+    arm,
+    mesh_obj,
+    side: str = "l",
+    hand_radius: float = 0.08,
+    prop_radius: float = 0.65,
+    body_exclusion_radius: float = 0.22,
+    target_bone: str | None = None,
+) -> int:
+    """Auto-detect handheld weapon/prop vertices protruding from a hand bone
+    and rigidify them (100% weight on ``cc_weapon_{side}`` or ``hand.{side}``)
+    so rigid props never deform like rubber during animation.
+
+    Returns the number of vertices rigidified.
+    """
+    if mesh_obj.type != "MESH":
+        return 0
+    hand = arm.data.bones.get(f"hand.{side}")
+    if hand is None:
+        return 0
+    root = arm.data.bones.get("root.x")
+    body_cx = root.head_local.x if root is not None else 0.0
+    body_cy = root.head_local.y if root is not None else 0.0
+
+    if target_bone is None:
+        custom = f"cc_weapon_{side}"
+        target_bone = custom if arm.data.bones.get(custom) is not None else f"hand.{side}"
+
+    hand_center = (hand.head_local + hand.tail_local) * 0.5
+    prop_verts: list[int] = []
+    for vertex in mesh_obj.data.vertices:
+        p = _armature_point(arm, mesh_obj, vertex.co)
+        d_hand = (p - hand_center).length
+        d_body_xy = ((p.x - body_cx) ** 2 + (p.y - body_cy) ** 2) ** 0.5
+        if hand_radius < d_hand <= prop_radius and d_body_xy > body_exclusion_radius:
+            prop_verts.append(vertex.index)
+
+    if not prop_verts:
+        return 0
+
+    vg_target = mesh_obj.vertex_groups.get(target_bone)
+    if vg_target is None:
+        vg_target = mesh_obj.vertex_groups.new(name=target_bone)
+
+    for vg in mesh_obj.vertex_groups:
+        if vg.name != target_bone:
+            vg.remove(prop_verts)
+    vg_target.add(prop_verts, 1.0, "REPLACE")
+    mesh_obj.data.update()
+    return len(prop_verts)
+
+
 def active_meshes(arm=None):
     """Selected meshes, else all scene meshes outside custom-shape collections."""
     selected = [o for o in bpy.context.selected_objects if o.type == "MESH"]

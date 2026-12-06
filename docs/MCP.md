@@ -60,7 +60,7 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (18)
+### Tools (23)
 
 | Tool | Description |
 |---|---|
@@ -81,6 +81,11 @@ args = ["mcp"]
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check). |
 | `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`) for multi-stage motion chaining. |
 | `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
+| `audit_rig` | Pure-Rust Rig Perfection Auditor (`G1`–`G6` quality gates: integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export, and optional skin-weight quality) with 0–100 score and recommendations. |
+| `classify_creature` | Deterministic anatomy classifier from a 3D point cloud (`biped`, `quadruped`, `bird`, `serpentine`, `generic`) with ground-contact clusters and recommended preset. |
+| `extract_curve_skeleton` | Extract a 1D curve-skeleton / medial-axis tree from any arbitrary 3D mesh point cloud (voxelization + Laplacian contraction + BFS tree + extremities). |
+| `normalize_rig_pose` | Unfold an asymmetric or dynamically posed humanoid `RigDef` into a canonical A-Pose (`45°`) or T-Pose (`0°`) while preserving exact bone lengths. |
+| `solve_foot_locking` | Anti-foot-sliding IK grounding solver that pins ground-contact foot frames and smoothly blends out on lift-off. |
 | `blender_run_pipeline` | Optional headless Blender bridge: builds a live rig via `blender/arp_host`, binds a mesh (or procedural character), and exports a full skinned `.glb`/`.fbx`. |
 
 ### Resources (18)
