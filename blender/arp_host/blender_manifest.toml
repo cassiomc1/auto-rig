@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "arp_host"
-version = "0.1.0"
+version = "0.2.0"
 name = "Auto-Rig Clone (Host Binding)"
 tagline = "Blender binding for the Rust clean-room auto-rig core"
 blurb = """Realizes Rust-derived rig data (presets, Match-to-Rig deform/control

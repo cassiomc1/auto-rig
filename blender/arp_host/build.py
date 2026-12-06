@@ -1808,6 +1808,27 @@ def duplicate_custom_limb(arm) -> dict:
     return add_custom_limb(arm, last["kind"], last["side"])
 
 
+def set_pose_bone_select(pb, selected: bool) -> None:
+    """Blender 4.2–4.5 (`pb.bone.select`) and 5.x (`pb.select`) compatible setter."""
+    if hasattr(pb, "select"):
+        pb.select = selected
+    else:
+        pb.bone.select = selected
+
+
+def set_pose_bone_hide(pb, hidden: bool) -> None:
+    """Blender 4.2–4.5 (`pb.bone.hide`) and 5.x (`pb.hide`) compatible setter."""
+    if hasattr(pb, "hide"):
+        pb.hide = hidden
+    else:
+        pb.bone.hide = hidden
+
+
+def is_pose_bone_hidden(pb) -> bool:
+    """Blender 4.2–4.5 (`pb.bone.hide`) and 5.x (`pb.hide`) compatible getter."""
+    return bool(pb.hide) if hasattr(pb, "hide") else bool(pb.bone.hide)
+
+
 def toggle_custom_limb(arm, record_index: int = -1) -> bool:
     limbs = _custom_limbs(arm)
     if not limbs:
@@ -1819,7 +1840,7 @@ def toggle_custom_limb(arm, record_index: int = -1) -> bool:
     for name in record["deform"] + record["controls"]:
         pb = arm.pose.bones.get(name)
         if pb is not None:
-            pb.hide = not record["enabled"]
+            set_pose_bone_hide(pb, not record["enabled"])
     set_mode(arm, "OBJECT")
     return bool(record["enabled"])
 

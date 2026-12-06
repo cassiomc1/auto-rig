@@ -445,9 +445,7 @@ pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
         if pts.is_empty() {
             fallback
         } else {
-            pts.iter()
-                .fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p)
-                * (1.0 / pts.len() as f32)
+            pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / pts.len() as f32)
         }
     };
 
@@ -473,7 +471,10 @@ pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
         &slice((neck_frac + 0.03).min(0.92), 0.02),
         Vec3::new(cx, cy, z_min + (neck_frac + 0.03) * h),
     );
-    let neck = mean_pt(&slice(neck_frac, 0.02), Vec3::new(cx, cy, z_min + neck_frac * h));
+    let neck = mean_pt(
+        &slice(neck_frac, 0.02),
+        Vec3::new(cx, cy, z_min + neck_frac * h),
+    );
 
     // 2. Pelvis / crotch split: adaptively placed below torso (~0.45..0.52 H).
     let root_frac = (neck_frac * 0.58).clamp(0.40, 0.54);
@@ -481,10 +482,22 @@ pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
     let spine2_frac = root_frac + (spine3_frac - root_frac) * 0.65;
     let spine1_frac = root_frac + (spine3_frac - root_frac) * 0.32;
 
-    let root = mean_pt(&slice(root_frac, 0.025), Vec3::new(cx, cy, z_min + root_frac * h));
-    let spine_01 = mean_pt(&slice(spine1_frac, 0.025), Vec3::new(cx, cy, z_min + spine1_frac * h));
-    let spine_02 = mean_pt(&slice(spine2_frac, 0.025), Vec3::new(cx, cy, z_min + spine2_frac * h));
-    let spine_03 = mean_pt(&slice(spine3_frac, 0.025), Vec3::new(cx, cy, z_min + spine3_frac * h));
+    let root = mean_pt(
+        &slice(root_frac, 0.025),
+        Vec3::new(cx, cy, z_min + root_frac * h),
+    );
+    let spine_01 = mean_pt(
+        &slice(spine1_frac, 0.025),
+        Vec3::new(cx, cy, z_min + spine1_frac * h),
+    );
+    let spine_02 = mean_pt(
+        &slice(spine2_frac, 0.025),
+        Vec3::new(cx, cy, z_min + spine2_frac * h),
+    );
+    let spine_03 = mean_pt(
+        &slice(spine3_frac, 0.025),
+        Vec3::new(cx, cy, z_min + spine3_frac * h),
+    );
 
     // 3. Shoulders, elbows, wrists from lateral quantiles of each side.
     let shoulder_frac = neck_frac - 0.07;
@@ -498,14 +511,19 @@ pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
             .filter(|p| if left { p.x >= cx } else { p.x <= cx })
             .collect();
         if side_pts.is_empty() {
-            return Vec3::new(cx + if left { fallback_x } else { -fallback_x }, cy, z_min + z_frac * h);
+            return Vec3::new(
+                cx + if left { fallback_x } else { -fallback_x },
+                cy,
+                z_min + z_frac * h,
+            );
         }
         side_pts.sort_by(|a, b| {
             let da = (a.x - cx).abs();
             let db = (b.x - cx).abs();
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let idx = ((side_pts.len() as f32) * (1.0 - inset)).clamp(0.0, (side_pts.len() - 1) as f32) as usize;
+        let idx = ((side_pts.len() as f32) * (1.0 - inset)).clamp(0.0, (side_pts.len() - 1) as f32)
+            as usize;
         let p = side_pts[idx];
         Vec3::new(p.x, p.y, z_min + z_frac * h)
     };
@@ -515,11 +533,21 @@ pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
         let sl = slice(z_frac, 0.03);
         let side_pts: Vec<Vec3> = sl
             .into_iter()
-            .filter(|p| if left { p.x > cx + 0.01 * h } else { p.x < cx - 0.01 * h })
+            .filter(|p| {
+                if left {
+                    p.x > cx + 0.01 * h
+                } else {
+                    p.x < cx - 0.01 * h
+                }
+            })
             .collect();
         mean_pt(
             &side_pts,
-            Vec3::new(cx + if left { fallback_x } else { -fallback_x }, cy, z_min + z_frac * h),
+            Vec3::new(
+                cx + if left { fallback_x } else { -fallback_x },
+                cy,
+                z_min + z_frac * h,
+            ),
         )
     };
 

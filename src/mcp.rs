@@ -133,10 +133,7 @@ fn tool_err(msg: &str) -> Json {
 }
 
 fn schema_obj(props: Vec<(&str, Json)>, required: &[&str]) -> Json {
-    let mut pairs = vec![
-        ("type", Json::s("object")),
-        ("properties", obj(props)),
-    ];
+    let mut pairs = vec![("type", Json::s("object")), ("properties", obj(props))];
     if !required.is_empty() {
         pairs.push((
             "required",
@@ -147,19 +144,31 @@ fn schema_obj(props: Vec<(&str, Json)>, required: &[&str]) -> Json {
 }
 
 fn prop_str(desc: &str) -> Json {
-    obj(vec![("type", Json::s("string")), ("description", Json::s(desc))])
+    obj(vec![
+        ("type", Json::s("string")),
+        ("description", Json::s(desc)),
+    ])
 }
 
 fn prop_num(desc: &str) -> Json {
-    obj(vec![("type", Json::s("number")), ("description", Json::s(desc))])
+    obj(vec![
+        ("type", Json::s("number")),
+        ("description", Json::s(desc)),
+    ])
 }
 
 fn prop_int(desc: &str) -> Json {
-    obj(vec![("type", Json::s("integer")), ("description", Json::s(desc))])
+    obj(vec![
+        ("type", Json::s("integer")),
+        ("description", Json::s(desc)),
+    ])
 }
 
 fn prop_bool(desc: &str) -> Json {
-    obj(vec![("type", Json::s("boolean")), ("description", Json::s(desc))])
+    obj(vec![
+        ("type", Json::s("boolean")),
+        ("description", Json::s(desc)),
+    ])
 }
 
 fn prop_arr(desc: &str, item_type: &str) -> Json {
@@ -989,18 +998,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         }
 
         "solve_two_bone_ik" => {
-            let root = parse_vec3(
-                args.get("root").ok_or("missing 'root'")?,
-                "root",
-            )?;
-            let target = parse_vec3(
-                args.get("target").ok_or("missing 'target'")?,
-                "target",
-            )?;
-            let pole = parse_vec3(
-                args.get("pole").ok_or("missing 'pole'")?,
-                "pole",
-            )?;
+            let root = parse_vec3(args.get("root").ok_or("missing 'root'")?, "root")?;
+            let target = parse_vec3(args.get("target").ok_or("missing 'target'")?, "target")?;
+            let pole = parse_vec3(args.get("pole").ok_or("missing 'pole'")?, "pole")?;
             let len1 = args
                 .get("len1")
                 .and_then(|x| x.as_f64())
@@ -1009,10 +1009,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("len2")
                 .and_then(|x| x.as_f64())
                 .ok_or("missing 'len2'")? as f32;
-            let softness = args
-                .get("softness")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0) as f32;
+            let softness = args.get("softness").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             let eff_target = kinematics::soft_ik_adjust(root, target, len1 + len2, softness);
             let joint = kinematics::two_bone_ik(root, pole, eff_target, len1, len2)
                 .ok_or("degenerate IK configuration")?;
@@ -1095,9 +1092,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                         report
                             .mapped
                             .iter()
-                            .map(|(a, b)| {
-                                obj(vec![("source", Json::s(a)), ("target", Json::s(b))])
-                            })
+                            .map(|(a, b)| obj(vec![("source", Json::s(a)), ("target", Json::s(b))]))
                             .collect(),
                     ),
                 ),
@@ -1208,8 +1203,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("strict_lampiao")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
-            let data =
-                std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
             Ok(validate_glb_bytes(&data, strict).to_json())
         }
 
@@ -1258,9 +1252,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let rig = load_rig_from_args(args)?;
             let parsed_weights: Option<Vec<skin::VertexWeights>> = match args.get("weights") {
                 Some(wval) => {
-                    let arr = wval
-                        .as_arr()
-                        .ok_or("'weights' must be an array of per-vertex [[bone, weight], ...] arrays")?;
+                    let arr = wval.as_arr().ok_or(
+                        "'weights' must be an array of per-vertex [[bone, weight], ...] arrays",
+                    )?;
                     let mut out = Vec::with_capacity(arr.len());
                     for (vi, v) in arr.iter().enumerate() {
                         let pairs = v
@@ -1268,9 +1262,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                             .ok_or_else(|| format!("weights[{vi}] must be an array"))?;
                         let mut vw = Vec::with_capacity(pairs.len());
                         for p in pairs {
-                            let pa = p
-                                .as_arr()
-                                .ok_or_else(|| format!("weights[{vi}] item must be [bone, weight]"))?;
+                            let pa = p.as_arr().ok_or_else(|| {
+                                format!("weights[{vi}] item must be [bone, weight]")
+                            })?;
                             if pa.len() != 2 {
                                 return Err(format!("weights[{vi}] item must have 2 elements"));
                             }
@@ -1345,10 +1339,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("positions")
                 .and_then(|x| x.as_arr())
                 .ok_or("missing required array 'positions'")?;
-            let ground_z = args
-                .get("ground_z")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0) as f32;
+            let ground_z = args.get("ground_z").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             let h_thr = args
                 .get("lock_height_threshold")
                 .and_then(|x| x.as_f64())
@@ -1445,10 +1436,15 @@ print("ARP_ONE_CLICK_JSON:" + json.dumps(res))
     if !output.status.success() {
         return Err(format!("blender one-click failed:\n{stderr}\n{stdout}"));
     }
-    if let Some(line) = stdout.lines().find_map(|l| l.strip_prefix("ARP_ONE_CLICK_JSON:")) {
+    if let Some(line) = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("ARP_ONE_CLICK_JSON:"))
+    {
         return json::parse(line);
     }
-    Err(format!("blender one-click produced no JSON output:\n{stdout}"))
+    Err(format!(
+        "blender one-click produced no JSON output:\n{stdout}"
+    ))
 }
 
 fn run_blender_pipeline(args: &Json) -> Result<Json, String> {
@@ -1464,7 +1460,10 @@ fn run_blender_pipeline(args: &Json) -> Result<Json, String> {
         .get("out_path")
         .and_then(|x| x.as_str())
         .ok_or("missing required argument 'out_path'")?;
-    let input_mesh = args.get("input_mesh").and_then(|x| x.as_str()).unwrap_or("");
+    let input_mesh = args
+        .get("input_mesh")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     let spine_count = args
         .get("spine_count")
         .and_then(|x| x.as_f64())
@@ -1823,7 +1822,10 @@ mod tests {
         assert_eq!(val.get("isError").and_then(|x| x.as_bool()), Some(false));
 
         // auto_map_retarget with preset
-        let rm = call_tool("auto_map_retarget", &obj(vec![("preset", Json::s("mixamo"))]));
+        let rm = call_tool(
+            "auto_map_retarget",
+            &obj(vec![("preset", Json::s("mixamo"))]),
+        );
         assert_eq!(rm.get("isError").and_then(|x| x.as_bool()), Some(false));
 
         // clean_skin_weights
