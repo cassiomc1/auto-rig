@@ -24,12 +24,20 @@ installed; they cannot be completed from this repository alone.
 ## How to run the automated parts
 
 ```bash
-cargo test                                                     # Rust core (72 tests)
+cargo fmt --check                                              # Rust formatting
+cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
+cargo test                                                     # Rust core (93 tests: 90 unit + 3 integration)
+./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
+./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \
-  --python tests/test_blender_host.py                          # Blender binding (92 checks)
-python3 scripts/validate_glb.py --lampiao <file.glb>           # glTF structural validation
+  --python tests/test_blender_host.py                          # Blender binding (92 checks, 4.2–5.x)
+python3 scripts/validate_glb.py --lampiao <file.glb>           # Python glTF structural validation
 blender --background --factory-startup \
   --python scripts/benchmark_blender.py                        # bind/export timings
+INPUT_GLB=/path/to/char.glb blender --background --factory-startup \
+  --python scripts/evaluate_rig_perfection.py                  # 10-gate extreme-pose perfection evaluator
+INPUT_GLB=/path/to/char.glb blender --background --factory-startup \
+  --python scripts/test_30s_animation.py                       # 30s (900-frame) multi-stage animation benchmark
 ```
 
 ## External checklist (per engine)
@@ -39,3 +47,5 @@ blender --background --factory-startup \
 - [ ] Configure Unity Humanoid avatar from `unity_humanoid` GLB; check T-pose mapping
 - [ ] Import UE5 FBX (`ue5_mannequin`); verify mannequin bone names + IK bones
 - [ ] Import Godot humanoid GLB; verify `SkeletonProfileHumanoid` auto-mapping
+- [ ] Load `vrm_humanoid` GLB in a VRM 1.0 viewer (VSeeFace / Three-VRM / UniVRM)
+- [ ] Upload `mixamo` FBX to Mixamo; verify `mixamorig:*` auto-recognition & retargeting

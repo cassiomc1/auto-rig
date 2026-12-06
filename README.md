@@ -23,7 +23,8 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
 ## Repository layout
 
 ```text
-Cargo.toml                  package definition (lib + bin, no dependencies)
+Cargo.toml                  package definition (lib + bin, no dependencies, strict [lints])
+clippy.toml                 BeautifulRust / ohmyrust clippy rules (zero raw bool params)
 src/
   lib.rs                    crate root and module map
   main.rs                   arp-clone CLI
@@ -70,6 +71,7 @@ tests/
 docs/
   SPEC.md                   full English implementation specification
   IMPLEMENTATION.md         module traceability and phase status
+  VALIDATION.md             experimental validation plan & automated commands
   MCP.md                    universal MCP server guide (any AI agent)
 ```
 
