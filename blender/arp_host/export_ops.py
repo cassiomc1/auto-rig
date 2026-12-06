@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Export host operations: deform-skeleton copy, engine renaming, and
 native FBX/glTF export driven by the Rust `ExportProfile` definitions.
 

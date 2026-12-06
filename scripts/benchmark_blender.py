@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Performance harness for the Blender host binding (validation E-08).
 
 Run: blender --background --factory-startup --python scripts/benchmark_blender.py

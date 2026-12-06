@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Kinematic helpers shared by advanced rig systems (SPEC §6, §9.5).
 //!
 //! - Soft IK: pull the IK target back before the chain fully straightens.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Universal Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0).
 //!
 //! Works with any MCP-compatible AI agent (Antigravity, Claude Code, Claude

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Skeleton derivation from a `RigDef` (SPEC sections 2.5–2.7, 4.1).
 //!
 //! This is the Rust-native representation of "Match to Rig": given the

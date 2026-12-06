@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Rig presets: Human, Dog, Horse, Bird, Empty (SPEC section 2).
 //!
 //! Presets are *initial reference-bone sets plus limb definitions* only.

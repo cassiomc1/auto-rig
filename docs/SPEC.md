@@ -833,8 +833,8 @@ the Rust unit/integration suites in §13's phases.)*
 
 ## 16. Licensing
 
-- **Standalone repository license:** **`GPL-3.0-or-later`**, with
-  `SPDX-License-Identifier: GPL-3.0-or-later` headers in every Rust file.
+- **Standalone repository license:** **`PolyForm-Noncommercial-1.0.0`** (<https://polyformproject.org/licenses/noncommercial/1.0.0>), with
+  `SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0` headers in every source file.
   (Chosen for compatibility with Blender-facing hosts; the Rust core itself
   has no dependencies.)
 - **Repository-isolation advantage:**
