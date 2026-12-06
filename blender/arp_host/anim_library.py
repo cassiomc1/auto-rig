@@ -17,7 +17,46 @@ from mathutils import Vector
 
 from . import build, export_ops, skin_ops
 
-ANIMATION_PRESETS = ("idle", "walk", "wave", "jump", "crouch", "hero_aim")
+ANIMATION_PRESETS = (
+    "idle",
+    "walk",
+    "wave",
+    "jump",
+    "crouch",
+    "hero_aim",
+    "wing_flap",
+    "wing_glide",
+    "wing_fold",
+    "wing_unfold",
+    "wing_hover",
+)
+
+
+def _wing_chains(pb) -> list[tuple[str, str, str, str]]:
+    """Return discovered wing control chains as `(side, root, mid, tip)`.
+
+    Supports both the `bird` preset (`c_wing_arm/forearm/hand.{l,r}`) and
+    custom wing limbs attached to any rig (`c_custom_wings01_01/02/03.{l,r}`).
+    """
+    chains: list[tuple[str, str, str, str]] = []
+    for side in ("l", "r"):
+        if f"c_wing_arm.{side}" in pb:
+            chains.append((
+                side,
+                f"c_wing_arm.{side}",
+                f"c_wing_forearm.{side}",
+                f"c_wing_hand.{side}",
+            ))
+        for idx in range(1, 5):
+            r = f"c_custom_wings{idx:02}_01.{side}"
+            if r in pb:
+                chains.append((
+                    side,
+                    r,
+                    f"c_custom_wings{idx:02}_02.{side}",
+                    f"c_custom_wings{idx:02}_03.{side}",
+                ))
+    return chains
 
 
 def auto_orient_and_normalize_mesh(mesh_obj, target_height: float = 1.75,
@@ -258,7 +297,8 @@ def _key_pose_bones(arm, names: list[str], frame: int):
 def apply_animation_preset(arm, preset: str, frame_start: int = 1,
                            duration: int = 60) -> tuple[int, int]:
     """Keyframe a built-in procedural animation (`idle`, `walk`, `wave`, `jump`,
-    `crouch`, `hero_aim`) onto `arm` starting at `frame_start`.
+    `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`,
+    `wing_hover`) onto `arm` starting at `frame_start`.
     Returns `(frame_start, frame_end)`.
     """
     if preset not in ANIMATION_PRESETS:
@@ -267,12 +307,73 @@ def apply_animation_preset(arm, preset: str, frame_start: int = 1,
     build.set_mode(arm, "POSE")
     pb = arm.pose.bones
     frame_end = frame_start + max(4, int(duration)) - 1
+    wing_chains = _wing_chains(pb)
     tracked = [
         "c_root_master.x", "c_spine_01.x", "c_spine_02.x", "c_spine_02_add.x",
         "c_neck.x", "c_head.x", "c_arm_fk.l", "c_forearm_fk.l", "c_arm_fk.r",
         "c_forearm_fk.r", "c_hand_ik.l", "c_thigh_fk.l", "c_leg_fk.l",
         "c_foot_roll_cursor.l", "c_thigh_fk.r", "c_leg_fk.r", "c_foot_roll_cursor.r",
     ]
+    for _side, w0, w1, w2 in wing_chains:
+        for wn in (w0, w1, w2):
+            if wn not in tracked:
+                tracked.append(wn)
+
+    def _smoothstep(x: float) -> float:
+        x = max(0.0, min(1.0, x))
+        return x * x * (3.0 - 2.0 * x)
+
+    def _pose_wing_wave(phase: float, amp: float = 1.0) -> None:
+        w0_ang = math.sin(phase) * 38.0 * amp
+        w0_swp = math.cos(phase) * 10.0 * amp
+        w1_ang = math.sin(phase - 0.75) * 28.0 * amp
+        w1_tuck = max(0.0, math.sin(phase - 0.3)) * 14.0 * amp
+        w2_ang = math.sin(phase - 1.50) * 24.0 * amp
+        for side, w0, w1, w2 in wing_chains:
+            sgn = 1.0 if side == "l" else -1.0
+            if w0 in pb:
+                pb[w0].rotation_euler = (
+                    math.radians(w0_swp),
+                    math.radians(sgn * w0_ang),
+                    math.radians(sgn * w0_swp * 0.5),
+                )
+            if w1 in pb:
+                pb[w1].rotation_euler = (
+                    math.radians(w1_tuck),
+                    math.radians(sgn * w1_ang),
+                    0.0,
+                )
+            if w2 in pb:
+                pb[w2].rotation_euler = (
+                    0.0,
+                    math.radians(sgn * w2_ang),
+                    0.0,
+                )
+
+    def _pose_wing_fold(amount: float) -> None:
+        amt = max(0.0, min(1.0, amount))
+        for side, w0, w1, w2 in wing_chains:
+            sgn = 1.0 if side == "l" else -1.0
+            if w0 in pb:
+                if "arp_wing_fold" in pb[w0]:
+                    pb[w0]["arp_wing_fold"] = amt
+                pb[w0].rotation_euler = (
+                    math.radians(-18.0 * amt),
+                    math.radians(sgn * -24.0 * amt),
+                    math.radians(sgn * -62.0 * amt),
+                )
+            if w1 in pb:
+                pb[w1].rotation_euler = (
+                    math.radians(12.0 * amt),
+                    math.radians(sgn * 18.0 * amt),
+                    math.radians(sgn * 75.0 * amt),
+                )
+            if w2 in pb:
+                pb[w2].rotation_euler = (
+                    0.0,
+                    math.radians(sgn * -14.0 * amt),
+                    math.radians(sgn * -55.0 * amt),
+                )
 
     for f in range(frame_start, frame_end + 1):
         bpy.context.scene.frame_set(f)
@@ -362,6 +463,87 @@ def apply_animation_preset(arm, preset: str, frame_start: int = 1,
                 pb["c_forearm_fk.r"].rotation_euler = (math.radians(-28.0 * env), 0.0, 0.0)
             if "c_head.x" in pb:
                 pb["c_head.x"].rotation_euler = (math.radians(3.0 * env), 0.0, math.radians(-12.0 * env))
+
+        elif preset == "wing_flap":
+            phase = t * 4.0 * math.pi  # 2 organic flap cycles per clip
+            _pose_wing_wave(phase, amp=1.0)
+            if "c_spine_02.x" in pb:
+                pb["c_spine_02.x"].rotation_euler = (math.radians(-4.0 * math.sin(phase - 0.5)), 0.0, 0.0)
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.0, 0.0, 0.03 * math.sin(phase - 0.8))
+
+        elif preset == "wing_glide":
+            s6 = math.sin(t * 6.0 * math.pi)
+            for side, w0, w1, w2 in wing_chains:
+                sgn = 1.0 if side == "l" else -1.0
+                asym = 1.0 if side == "l" else -1.0
+                if w0 in pb:
+                    pb[w0].rotation_euler = (
+                        math.radians(-4.0),
+                        math.radians(sgn * (14.0 + 3.0 * s2)),
+                        math.radians(sgn * -8.0),
+                    )
+                if w1 in pb:
+                    pb[w1].rotation_euler = (
+                        0.0,
+                        math.radians(sgn * (4.0 + 3.5 * s4 + 1.5 * asym * s6)),
+                        0.0,
+                    )
+                if w2 in pb:
+                    pb[w2].rotation_euler = (
+                        0.0,
+                        math.radians(sgn * (5.0 * s6)),
+                        0.0,
+                    )
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.04 * s2, 0.0, 0.28 + 0.03 * s2)
+                pb["c_root_master.x"].rotation_euler = (math.radians(14.0), math.radians(5.0 * s2), 0.0)
+            if "c_spine_01.x" in pb:
+                pb["c_spine_01.x"].rotation_euler = (math.radians(-8.0), 0.0, 0.0)
+            for s in ("l", "r"):
+                if f"c_thigh_fk.{s}" in pb:
+                    pb[f"c_thigh_fk.{s}"].rotation_euler = (math.radians(14.0), 0.0, 0.0)
+                if f"c_leg_fk.{s}" in pb:
+                    pb[f"c_leg_fk.{s}"].rotation_euler = (math.radians(18.0), 0.0, 0.0)
+
+        elif preset == "wing_fold":
+            k = _smoothstep(t)
+            _pose_wing_fold(k)
+            if "c_spine_02.x" in pb:
+                pb["c_spine_02.x"].rotation_euler = (math.radians(3.0 * k), 0.0, 0.0)
+
+        elif preset == "wing_unfold":
+            k = 1.0 - _smoothstep(t)
+            # Subtle heroic chest lift & spread overshoot near the end of unfold
+            overshoot = math.sin(max(0.0, (t - 0.65) / 0.35) * math.pi) if t > 0.65 else 0.0
+            _pose_wing_fold(k)
+            if overshoot > 0.0:
+                for side, w0, _w1, _w2 in wing_chains:
+                    sgn = 1.0 if side == "l" else -1.0
+                    if w0 in pb:
+                        e = pb[w0].rotation_euler
+                        pb[w0].rotation_euler = (e.x, e.y + math.radians(sgn * 12.0 * overshoot), e.z)
+            if "c_spine_02.x" in pb:
+                pb["c_spine_02.x"].rotation_euler = (math.radians(-6.0 * (1.0 - k)), 0.0, 0.0)
+
+        elif preset == "wing_hover":
+            phase = t * 6.0 * math.pi  # 3 rhythmic hover beats per clip
+            _pose_wing_wave(phase, amp=0.92)
+            bob = 0.26 + 0.08 * math.sin(phase - 0.9)
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.015 * s2, 0.0, bob)
+                pb["c_root_master.x"].rotation_euler = (math.radians(6.0 + 3.0 * math.sin(phase - 0.5)), 0.0, 0.0)
+            if "c_spine_02.x" in pb:
+                pb["c_spine_02.x"].rotation_euler = (math.radians(-5.0 * math.sin(phase - 0.4)), 0.0, 0.0)
+            for s, ph_off in (("l", 0.0), ("r", 0.6)):
+                if f"c_thigh_fk.{s}" in pb:
+                    pb[f"c_thigh_fk.{s}"].rotation_euler = (
+                        math.radians(-10.0 + 5.0 * math.sin(phase - 1.2 + ph_off)), 0.0, 0.0
+                    )
+                if f"c_leg_fk.{s}" in pb:
+                    pb[f"c_leg_fk.{s}"].rotation_euler = (
+                        math.radians(22.0 + 6.0 * math.sin(phase - 1.5 + ph_off)), 0.0, 0.0
+                    )
 
         _key_pose_bones(arm, tracked, f)
 
