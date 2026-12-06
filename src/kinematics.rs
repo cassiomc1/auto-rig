@@ -122,7 +122,7 @@ pub fn simplify_keys(samples: &[Mat4], epsilon: f32) -> Vec<usize> {
         }
     }
     let last_idx = samples.len() - 1;
-    if *kept.last().unwrap() != last_idx {
+    if kept.last().copied() != Some(last_idx) {
         kept.push(last_idx);
     }
     kept
@@ -231,10 +231,11 @@ pub fn simulate_spring_chain(
     }
     let lengths: Vec<f32> = rest_offsets.iter().map(|v| v.length().max(1e-4)).collect();
     let mut cur = Vec::with_capacity(m + 1);
-    cur.push(root_trajectory[0]);
+    let mut prev = root_trajectory[0];
+    cur.push(prev);
     for off in rest_offsets {
-        let prev = *cur.last().unwrap();
-        cur.push(prev + *off);
+        prev = prev + *off;
+        cur.push(prev);
     }
     let mut prev_pos = cur.clone();
     let damp = (1.0 - damping.clamp(0.0, 0.99)).clamp(0.01, 1.0);

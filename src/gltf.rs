@@ -323,9 +323,16 @@ impl GlbValidationReport {
     }
 }
 
+/// Validation strictness for [`validate_glb_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlbValidationMode {
+    Standard,
+    StrictLampiao,
+}
+
 /// Structurally validate a GLB 2.0 binary in pure Rust (header, chunks, JSON,
 /// skins, leaked control/ref bones, and optional strict lampiao LINEAR check).
-pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationReport {
+pub fn validate_glb_bytes(data: &[u8], mode: GlbValidationMode) -> GlbValidationReport {
     let mut report = GlbValidationReport {
         valid: false,
         errors: Vec::new(),
@@ -462,7 +469,7 @@ pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationRep
     }
     if let Some(anims) = doc.get("animations").and_then(|x| x.as_arr()) {
         report.animation_count = anims.len();
-        if strict_lampiao {
+        if mode == GlbValidationMode::StrictLampiao {
             for (ai, anim) in anims.iter().enumerate() {
                 if let Some(samplers) = anim.get("samplers").and_then(|x| x.as_arr()) {
                     for (si, s) in samplers.iter().enumerate() {
@@ -559,13 +566,13 @@ mod tests {
     fn validate_glb_bytes_accepts_valid_and_rejects_corrupt() {
         let rig = presets::human("hero");
         let glb = skeleton_glb(&rig, &export_profiles::lampiao_gltf());
-        let ok = validate_glb_bytes(&glb, true);
+        let ok = validate_glb_bytes(&glb, GlbValidationMode::StrictLampiao);
         assert!(ok.valid, "errors: {:?}", ok.errors);
         assert_eq!(ok.profile.as_deref(), Some("lampiao_gltf"));
         assert!(ok.node_count > 30);
         assert_eq!(ok.skin_count, 1);
 
-        let bad = validate_glb_bytes(b"not a glb", false);
+        let bad = validate_glb_bytes(b"not a glb", GlbValidationMode::Standard);
         assert!(!bad.valid);
         assert!(!bad.errors.is_empty());
     }

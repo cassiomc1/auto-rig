@@ -11,7 +11,9 @@
 use crate::audit;
 use crate::export_profiles;
 use crate::facial;
-use crate::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
+use crate::gltf::{
+    sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange, GlbValidationMode,
+};
 use crate::json::{self, Json};
 use crate::kinematics;
 use crate::mathx::Vec3;
@@ -1204,7 +1206,12 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
             let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
-            Ok(validate_glb_bytes(&data, strict).to_json())
+            let mode = if strict {
+                GlbValidationMode::StrictLampiao
+            } else {
+                GlbValidationMode::Standard
+            };
+            Ok(validate_glb_bytes(&data, mode).to_json())
         }
 
         "auto_detect_joints" => {

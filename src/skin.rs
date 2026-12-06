@@ -36,17 +36,14 @@ fn normalize_in_place(w: &mut VertexWeights) {
 
 fn merge_duplicates(w: &VertexWeights) -> VertexWeights {
     let mut map: HashMap<&str, f32> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut order: Vec<&str> = Vec::new();
     for (name, value) in w {
         if !map.contains_key(name.as_str()) {
-            order.push(name.clone());
+            order.push(name.as_str());
         }
         *map.entry(name.as_str()).or_insert(0.0) += *value;
     }
-    order
-        .into_iter()
-        .map(|n| (n.clone(), map[n.as_str()]))
-        .collect()
+    order.into_iter().map(|n| (n.to_string(), map[n])).collect()
 }
 
 /// Remove negligible influences and renormalize.

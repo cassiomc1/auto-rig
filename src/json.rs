@@ -108,7 +108,7 @@ impl<'a> Parser<'a> {
             .copied()
             .ok_or_else(|| "unexpected end of input".to_string())
     }
-    fn expect(&mut self, b: u8) -> Result<(), String> {
+    fn expect_byte(&mut self, b: u8) -> Result<(), String> {
         if self.peek()? == b {
             self.pos += 1;
             Ok(())
@@ -134,7 +134,7 @@ impl<'a> Parser<'a> {
                         _ => return Err("object key must be a string".into()),
                     };
                     self.skip_ws();
-                    self.expect(b':')?;
+                    self.expect_byte(b':')?;
                     let val = self.value()?;
                     pairs.push((key, val));
                     self.skip_ws();
@@ -203,7 +203,7 @@ impl<'a> Parser<'a> {
             .map_err(|e| format!("invalid number '{text}': {e}"))
     }
     fn string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
+        self.expect_byte(b'"')?;
         let mut out = String::new();
         loop {
             let b = self.peek()?;
