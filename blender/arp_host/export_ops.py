@@ -26,6 +26,8 @@ PROFILES = {
     "unity_humanoid": {"format": "GLB", "rig_type": "HUMANOID", "engine": "UNITY"},
     "ue5_mannequin": {"format": "FBX", "rig_type": "HUMANOID", "engine": "UNREAL"},
     "godot_humanoid": {"format": "GLB", "rig_type": "HUMANOID", "engine": "GODOT"},
+    "vrm_humanoid": {"format": "GLB", "rig_type": "HUMANOID", "engine": "VRM"},
+    "mixamo": {"format": "FBX", "rig_type": "HUMANOID", "engine": "MIXAMO"},
     "universal": {"format": "GLTF_SEPARATE", "rig_type": "UNIVERSAL", "engine": "OTHER"},
 }
 
@@ -69,6 +71,41 @@ def _unity_name(base: str, side: str):
     return left.replace("Left", "Right", 1) if side == "r" else left
 
 
+def _vrm_name(base: str, side: str):
+    left = {
+        "root": "hips", "spine_01": "spine", "spine_02": "chest",
+        "spine_03": "upperChest", "neck": "neck", "head": "head",
+        "jawbone": "jaw", "eye": "leftEye",
+        "shoulder": "leftShoulder", "arm_stretch": "leftUpperArm",
+        "arm": "leftUpperArm", "forearm_stretch": "leftLowerArm",
+        "forearm": "leftLowerArm", "hand": "leftHand",
+        "thigh_stretch": "leftUpperLeg", "thigh": "leftUpperLeg",
+        "leg_stretch": "leftLowerLeg", "leg": "leftLowerLeg",
+        "foot": "leftFoot", "toes_01": "leftToes", "toes": "leftToes",
+    }.get(base)
+    if left is None:
+        return None
+    return left.replace("left", "right", 1) if side == "r" else left
+
+
+def _mixamo_name(base: str, side: str):
+    left = {
+        "root": "mixamorig:Hips", "spine_01": "mixamorig:Spine",
+        "spine_02": "mixamorig:Spine1", "spine_03": "mixamorig:Spine2",
+        "neck": "mixamorig:Neck", "head": "mixamorig:Head",
+        "shoulder": "mixamorig:LeftShoulder", "arm_stretch": "mixamorig:LeftArm",
+        "arm": "mixamorig:LeftArm", "forearm_stretch": "mixamorig:LeftForeArm",
+        "forearm": "mixamorig:LeftForeArm", "hand": "mixamorig:LeftHand",
+        "thigh_stretch": "mixamorig:LeftUpLeg", "thigh": "mixamorig:LeftUpLeg",
+        "leg_stretch": "mixamorig:LeftLeg", "leg": "mixamorig:LeftLeg",
+        "foot": "mixamorig:LeftFoot", "toes_01": "mixamorig:LeftToeBase",
+        "toes": "mixamorig:LeftToeBase",
+    }.get(base)
+    if left is None:
+        return None
+    return left.replace("Left", "Right", 1) if side == "r" else left
+
+
 def rename_for_profile(profile_name: str, rig_type: str, bone_name: str) -> str:
     engine = PROFILES[profile_name]["engine"]
     base, side = _split_side(bone_name)
@@ -78,6 +115,10 @@ def rename_for_profile(profile_name: str, rig_type: str, bone_name: str) -> str:
             mapped = _ue_name(base, side)
         elif engine in ("UNITY", "GODOT"):
             mapped = _unity_name(base, side)
+        elif engine == "VRM":
+            mapped = _vrm_name(base, side)
+        elif engine == "MIXAMO":
+            mapped = _mixamo_name(base, side)
         if mapped:
             return mapped
     # Universal / ecosystem profiles: clean names without the c_ prefix.

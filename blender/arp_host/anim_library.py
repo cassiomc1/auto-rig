@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Clean-room one-click auto-rigging helpers and procedural animation library.
+
+Inspired by modern zero-marker auto-rigging workflows (upload -> auto-orient ->
+auto-place joints -> bind -> preview/chain animations -> export), implemented
+100% deterministically with pure geometry and Blender's native Python API
+(no AI, no proprietary assets).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import bpy
+from mathutils import Vector
+
+from . import build, export_ops, skin_ops
+
+ANIMATION_PRESETS = ("idle", "walk", "wave", "jump", "crouch", "hero_aim")
+
+
+def auto_orient_and_normalize_mesh(mesh_obj, target_height: float = 1.75,
+                                   max_verts: int = 55000) -> dict:
+    """Auto-orient a humanoid mesh to face -Y (+Z up), normalize height, center
+    X/Y with feet at Z=0, remove stale modifiers, and decimate ultra-high-res
+    meshes while preserving UVs and PBR textures.
+    """
+    bpy.context.view_layer.objects.active = mesh_obj
+    mesh_obj.select_set(True)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Detect if mesh is wider along Y than X (rotated +-90 deg around Z)
+    def world_bounds():
+        pts = [mesh_obj.matrix_world @ Vector(v) for v in mesh_obj.bound_box]
+        mins = [min(p[i] for p in pts) for i in range(3)]
+        maxs = [max(p[i] for p in pts) for i in range(3)]
+        return mins, maxs
+
+    mins, maxs = world_bounds()
+    dx = maxs[0] - mins[0]
+    dy = maxs[1] - mins[1]
+    dz = maxs[2] - mins[2]
+    rotated_deg = 0.0
+    if dy > dx * 1.15 and dz > 0.0:
+        mesh_obj.rotation_mode = "XYZ"
+        mesh_obj.rotation_euler = (0.0, 0.0, math.radians(-90.0))
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        rotated_deg = -90.0
+        mins, maxs = world_bounds()
+        dz = maxs[2] - mins[2]
+
+    # Normalize height to target_height
+    scale_f = float(target_height) / max(1e-4, dz)
+    mesh_obj.scale = (scale_f, scale_f, scale_f)
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Center X/Y and place feet on Z=0
+    mins, maxs = world_bounds()
+    mesh_obj.location = (
+        -(mins[0] + maxs[0]) * 0.5,
+        -(mins[1] + maxs[1]) * 0.5,
+        -mins[2],
+    )
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Remove stale pre-existing modifiers before optional decimation
+    for mod in list(mesh_obj.modifiers):
+        mesh_obj.modifiers.remove(mod)
+
+    raw_verts = len(mesh_obj.data.vertices)
+    if max_verts > 0 and raw_verts > max_verts:
+        dec = mesh_obj.modifiers.new("ARP_OptimizeHighRes", "DECIMATE")
+        dec.ratio = max(0.01, float(max_verts) / float(raw_verts))
+        bpy.ops.object.modifier_apply(modifier=dec.name)
+
+    return {
+        "raw_verts": raw_verts,
+        "final_verts": len(mesh_obj.data.vertices),
+        "rotated_deg": rotated_deg,
+        "height": float(target_height),
+    }
+
+
+def auto_detect_human_markers(mesh_obj) -> dict[str, tuple[float, float, float]]:
+    """Deterministic zero-marker geometric joint detector from mesh vertex cloud.
+
+    Adapts automatically to both realistic and stylized/chibi proportions by
+    measuring the neck pinch, shoulder span, lateral arm contours, and left/right
+    leg centroids across horizontal Z slices.
+    """
+    import numpy as np
+
+    n = len(mesh_obj.data.vertices)
+    coords = np.empty(n * 3, dtype=np.float32)
+    mesh_obj.data.vertices.foreach_get("co", coords)
+    pts = coords.reshape((n, 3))
+    mw = np.array(mesh_obj.matrix_world, dtype=np.float32)
+    pts = pts @ mw[:3, :3].T + mw[:3, 3]
+
+    z_min = float(pts[:, 2].min())
+    z_max = float(pts[:, 2].max())
+    h = max(1e-4, z_max - z_min)
+    cx = float(np.median(pts[:, 0]))
+    cy = float(np.median(pts[:, 1]))
+
+    def z_slice(z_frac: float, band: float = 0.025):
+        z0 = z_min + z_frac * h
+        return pts[np.abs(pts[:, 2] - z0) <= band * h]
+
+    def mean_or(arr, fallback):
+        if len(arr) == 0:
+            return fallback
+        m = arr.mean(axis=0)
+        return (float(m[0]), float(m[1]), float(m[2]))
+
+    # 1. Detect neck pinch (narrowest X-span in [0.70, 0.88] H)
+    neck_frac = 0.81
+    min_span = 1e9
+    for step in range(19):
+        f = 0.70 + step * 0.01
+        sl = z_slice(f, 0.015)
+        if len(sl) >= 10:
+            span = float(np.percentile(sl[:, 0], 95) - np.percentile(sl[:, 0], 5))
+            if 0.03 * h < span < min_span:
+                min_span = span
+                neck_frac = f
+
+    root_frac = max(0.40, min(0.54, neck_frac * 0.58))
+    spine3_frac = neck_frac - 0.05
+    spine2_frac = root_frac + (spine3_frac - root_frac) * 0.65
+    spine1_frac = root_frac + (spine3_frac - root_frac) * 0.32
+    shoulder_frac = neck_frac - 0.07
+    elbow_frac = root_frac + (shoulder_frac - root_frac) * 0.45
+    wrist_frac = max(0.32, root_frac - 0.03)
+
+    markers = {
+        "root.x": mean_or(z_slice(root_frac), (cx, cy, z_min + root_frac * h)),
+        "spine_01.x": mean_or(z_slice(spine1_frac), (cx, cy, z_min + spine1_frac * h)),
+        "spine_02.x": mean_or(z_slice(spine2_frac), (cx, cy, z_min + spine2_frac * h)),
+        "spine_03.x": mean_or(z_slice(spine3_frac), (cx, cy, z_min + spine3_frac * h)),
+        "neck.x": mean_or(z_slice(neck_frac, 0.02), (cx, cy, z_min + neck_frac * h)),
+        "head_base.x": mean_or(z_slice(min(0.92, neck_frac + 0.03), 0.02), (cx, cy, z_min + (neck_frac + 0.03) * h)),
+        "head_top.x": (cx, cy, z_max - 0.015 * h),
+    }
+
+    def side_quantile(z_frac: float, left: bool, q: float, fb_x: float):
+        sl = z_slice(z_frac, 0.03)
+        sub = sl[sl[:, 0] >= cx] if left else sl[sl[:, 0] <= cx]
+        if len(sub) < 5:
+            return (cx + (fb_x if left else -fb_x), cy, z_min + z_frac * h)
+        dx = np.abs(sub[:, 0] - cx)
+        thresh = float(np.percentile(dx, q))
+        band = sub[np.abs(dx - thresh) <= 0.02 * h]
+        if len(band) == 0:
+            band = sub
+        m = band.mean(axis=0)
+        return (float(m[0]), float(m[1]), z_min + z_frac * h)
+
+    def side_centroid(z_frac: float, left: bool, fb_x: float):
+        sl = z_slice(z_frac, 0.03)
+        sub = sl[sl[:, 0] > cx + 0.01 * h] if left else sl[sl[:, 0] < cx - 0.01 * h]
+        return mean_or(sub, (cx + (fb_x if left else -fb_x), cy, z_min + z_frac * h))
+
+    for suf, is_left in (("l", True), ("r", False)):
+        sh = side_quantile(shoulder_frac, is_left, 70.0, 0.11 * h)
+        el = side_quantile(elbow_frac, is_left, 82.0, 0.16 * h)
+        wr = side_quantile(wrist_frac, is_left, 88.0, 0.19 * h)
+        ht = (wr[0], wr[1], max(z_min + 0.05 * h, wr[2] - 0.05 * h))
+        hip = side_centroid(root_frac - 0.02, is_left, 0.06 * h)
+        knee = side_centroid(root_frac * 0.52, is_left, 0.06 * h)
+        ankle = side_centroid(0.06, is_left, 0.06 * h)
+        ball = (ankle[0], ankle[1] - 0.05 * h, z_min + 0.022 * h)
+        toes = (ankle[0], ankle[1] - 0.09 * h, z_min + 0.012 * h)
+
+        markers[f"shoulder.{suf}"] = sh
+        markers[f"elbow.{suf}"] = el
+        markers[f"wrist.{suf}"] = wr
+        markers[f"hand_tip.{suf}"] = ht
+        markers[f"hip.{suf}"] = hip
+        markers[f"knee.{suf}"] = knee
+        markers[f"ankle.{suf}"] = ankle
+        markers[f"ball.{suf}"] = ball
+        markers[f"toes.{suf}"] = toes
+
+    return markers
+
+
+def auto_place_human_refs(arm, mesh_obj) -> dict[str, tuple[float, float, float]]:
+    """Detect joints geometrically and snap all human `*_ref` bones in place."""
+    m = auto_detect_human_markers(mesh_obj)
+    build.set_mode(arm, "EDIT")
+    eb = arm.data.edit_bones
+
+    def set_b(name: str, h, t):
+        b = eb.get(name)
+        if b is not None:
+            b.head = Vector(h)
+            b.tail = Vector(t)
+
+    set_b("root_ref.x", m["root.x"], m["spine_01.x"])
+    set_b("spine_01_ref.x", m["spine_01.x"], m["spine_02.x"])
+    set_b("spine_02_ref.x", m["spine_02.x"], m["spine_03.x"])
+    set_b("spine_03_ref.x", m["spine_03.x"], m["neck.x"])
+    set_b("neck_ref.x", m["neck.x"], m["head_base.x"])
+    set_b("head_ref.x", m["head_base.x"], m["head_top.x"])
+
+    for s in ("l", "r"):
+        set_b(f"shoulder_ref.{s}", m["spine_03.x"], m[f"shoulder.{s}"])
+        set_b(f"arm_ref.{s}", m[f"shoulder.{s}"], m[f"elbow.{s}"])
+        set_b(f"forearm_ref.{s}", m[f"elbow.{s}"], m[f"wrist.{s}"])
+        set_b(f"hand_ref.{s}", m[f"wrist.{s}"], m[f"hand_tip.{s}"])
+        set_b(f"thigh_ref.{s}", m[f"hip.{s}"], m[f"knee.{s}"])
+        set_b(f"leg_ref.{s}", m[f"knee.{s}"], m[f"ankle.{s}"])
+        set_b(f"foot_ref.{s}", m[f"ankle.{s}"], m[f"ball.{s}"])
+        set_b(f"toes_ref.{s}", m[f"ball.{s}"], m[f"toes.{s}"])
+        heel = Vector(m[f"ankle.{s}"]) + Vector((0.0, 0.05, -0.08))
+        set_b(f"foot_heel_ref.{s}", heel, heel + Vector((0.0, 0.04, 0.0)))
+
+    head_delta = Vector(m["head_base.x"]) - Vector((0.0, 0.0, 1.54))
+    for b in eb:
+        if any(k in b.name for k in ("eye", "jaw", "lip", "brow", "cheek", "nose", "ear", "chin", "tongue", "teeth")):
+            b.head += head_delta
+            b.tail += head_delta
+        for s in ("l", "r"):
+            if b.name.endswith(f".{s}") and any(
+                f in b.name for f in ("thumb", "index", "middle", "ring", "pinky")
+            ):
+                hr = eb.get(f"hand_ref.{s}")
+                if hr is not None:
+                    off = hr.tail - Vector((0.68 if s == "l" else -0.68, 0.0, 1.38))
+                    b.head += off
+                    b.tail += off
+    build.set_mode(arm, "OBJECT")
+    return m
+
+
+def _reset_pose_bones(arm):
+    for pb in arm.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+        if "arp_ik_fk" in pb:
+            pb["arp_ik_fk"] = 0.0
+        if "arp_soft_ik" in pb:
+            pb["arp_soft_ik"] = 0.0
+
+
+def _key_pose_bones(arm, names: list[str], frame: int):
+    for n in names:
+        pb = arm.pose.bones.get(n)
+        if pb is not None:
+            pb.keyframe_insert(data_path="location", frame=frame)
+            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+
+def apply_animation_preset(arm, preset: str, frame_start: int = 1,
+                           duration: int = 60) -> tuple[int, int]:
+    """Keyframe a built-in procedural animation (`idle`, `walk`, `wave`, `jump`,
+    `crouch`, `hero_aim`) onto `arm` starting at `frame_start`.
+    Returns `(frame_start, frame_end)`.
+    """
+    if preset not in ANIMATION_PRESETS:
+        raise ValueError(f"unknown animation preset '{preset}' (expected {ANIMATION_PRESETS})")
+
+    build.set_mode(arm, "POSE")
+    pb = arm.pose.bones
+    frame_end = frame_start + max(4, int(duration)) - 1
+    tracked = [
+        "c_root_master.x", "c_spine_01.x", "c_spine_02.x", "c_spine_02_add.x",
+        "c_neck.x", "c_head.x", "c_arm_fk.l", "c_forearm_fk.l", "c_arm_fk.r",
+        "c_forearm_fk.r", "c_hand_ik.l", "c_thigh_fk.l", "c_leg_fk.l",
+        "c_foot_roll_cursor.l", "c_thigh_fk.r", "c_leg_fk.r", "c_foot_roll_cursor.r",
+    ]
+
+    for f in range(frame_start, frame_end + 1):
+        bpy.context.scene.frame_set(f)
+        _reset_pose_bones(arm)
+        t = (f - frame_start) / max(1.0, float(frame_end - frame_start))
+        s2 = math.sin(t * 2.0 * math.pi)
+        s4 = math.sin(t * 4.0 * math.pi)
+        env = math.sin(t * math.pi)
+
+        if preset == "idle":
+            if "c_spine_02.x" in pb:
+                pb["c_spine_02.x"].rotation_euler = (math.radians(2.5 * s2), 0.0, math.radians(3.0 * s2))
+            if "c_head.x" in pb:
+                pb["c_head.x"].rotation_euler = (math.radians(3.0 * s2), 0.0, math.radians(8.0 * s2))
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.015 * s2, 0.0, -0.01 * abs(s2))
+
+        elif preset == "walk":
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.02 * s2, 0.0, -0.03 * abs(s2))
+            if "c_spine_01.x" in pb:
+                pb["c_spine_01.x"].rotation_euler = (0.0, math.radians(4.0 * s2), math.radians(-8.0 * s2))
+            if "c_thigh_fk.l" in pb:
+                pb["c_thigh_fk.l"].rotation_euler = (math.radians(-22.0 * s2), 0.0, 0.0)
+            if "c_leg_fk.l" in pb:
+                pb["c_leg_fk.l"].rotation_euler = (math.radians(28.0 * max(0.0, s2)), 0.0, 0.0)
+            if "c_foot_roll_cursor.l" in pb:
+                pb["c_foot_roll_cursor.l"].rotation_euler = (math.radians(16.0 * max(0.0, -s2)), 0.0, 0.0)
+            if "c_thigh_fk.r" in pb:
+                pb["c_thigh_fk.r"].rotation_euler = (math.radians(22.0 * s2), 0.0, 0.0)
+            if "c_leg_fk.r" in pb:
+                pb["c_leg_fk.r"].rotation_euler = (math.radians(28.0 * max(0.0, -s2)), 0.0, 0.0)
+            if "c_foot_roll_cursor.r" in pb:
+                pb["c_foot_roll_cursor.r"].rotation_euler = (math.radians(16.0 * max(0.0, s2)), 0.0, 0.0)
+            if "c_arm_fk.l" in pb:
+                pb["c_arm_fk.l"].rotation_euler = (math.radians(16.0 * s2), 0.0, 0.0)
+            if "c_arm_fk.r" in pb:
+                pb["c_arm_fk.r"].rotation_euler = (math.radians(-16.0 * s2), 0.0, 0.0)
+
+        elif preset == "wave":
+            if "c_arm_fk.r" in pb:
+                pb["c_arm_fk.r"].rotation_euler = (math.radians(-20.0 * env), 0.0, math.radians(-35.0 * env))
+            if "c_forearm_fk.r" in pb:
+                pb["c_forearm_fk.r"].rotation_euler = (math.radians((-45.0 + 18.0 * s4) * env), 0.0, 0.0)
+            if "c_head.x" in pb:
+                pb["c_head.x"].rotation_euler = (math.radians(5.0 * env), math.radians(6.0 * env), math.radians(-10.0 * env))
+
+        elif preset == "jump":
+            if t < 0.25:
+                k = t / 0.25
+                dz = -0.10 * k
+                knee = 28.0 * k
+            elif t < 0.75:
+                k = math.sin(((t - 0.25) / 0.5) * math.pi)
+                dz = 0.24 * k - 0.05 * (1.0 - k)
+                knee = 22.0 * k
+            else:
+                k = 1.0 - (t - 0.75) / 0.25
+                dz = -0.06 * k
+                knee = 18.0 * k
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.0, 0.0, dz)
+            for s in ("l", "r"):
+                if f"c_thigh_fk.{s}" in pb:
+                    pb[f"c_thigh_fk.{s}"].rotation_euler = (math.radians(-knee * 0.7), 0.0, 0.0)
+                if f"c_leg_fk.{s}" in pb:
+                    pb[f"c_leg_fk.{s}"].rotation_euler = (math.radians(knee), 0.0, 0.0)
+
+        elif preset == "crouch":
+            if "c_root_master.x" in pb:
+                pb["c_root_master.x"].location = (0.0, 0.0, -0.12 * env)
+            for s in ("l", "r"):
+                if f"c_thigh_fk.{s}" in pb:
+                    pb[f"c_thigh_fk.{s}"].rotation_euler = (math.radians(-22.0 * env), 0.0, 0.0)
+                if f"c_leg_fk.{s}" in pb:
+                    pb[f"c_leg_fk.{s}"].rotation_euler = (math.radians(34.0 * env), 0.0, 0.0)
+
+        elif preset == "hero_aim":
+            if "c_arm_ik.l" in pb:
+                pb["c_arm_ik.l"]["arp_ik_fk"] = 1.0
+            if "c_hand_ik.l" in pb:
+                pb["c_hand_ik.l"]["arp_soft_ik"] = 0.15
+                pb["c_hand_ik.l"].location = (0.05 * env, -0.14 * env, 0.16 * env)
+            if "c_arm_fk.r" in pb:
+                pb["c_arm_fk.r"].rotation_euler = (math.radians(-16.0 * env), 0.0, math.radians(-12.0 * env))
+            if "c_forearm_fk.r" in pb:
+                pb["c_forearm_fk.r"].rotation_euler = (math.radians(-28.0 * env), 0.0, 0.0)
+            if "c_head.x" in pb:
+                pb["c_head.x"].rotation_euler = (math.radians(3.0 * env), 0.0, math.radians(-12.0 * env))
+
+        _key_pose_bones(arm, tracked, f)
+
+    build.set_mode(arm, "OBJECT")
+    return frame_start, frame_end
+
+
+def chain_animations(arm, presets: list[str], frames_per_clip: int = 45) -> tuple[int, int]:
+    """Multi-Stage Motion chaining: concatenate up to N procedural animation
+    presets into one continuous timeline Action.
+    """
+    cur = 1
+    end = 1
+    for p in presets:
+        _, end = apply_animation_preset(arm, p, frame_start=cur, duration=frames_per_clip)
+        cur = end + 1
+    bpy.context.scene.frame_start = 1
+    bpy.context.scene.frame_end = end
+    return 1, end
+
+
+def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "dumal_gltf",
+                       animations: list[str] | None = None,
+                       target_height: float = 1.75) -> dict:
+    """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ext = os.path.splitext(input_mesh)[1].lower()
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=input_mesh)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=input_mesh)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=input_mesh)
+    else:
+        raise ValueError(f"unsupported mesh extension '{ext}'")
+
+    meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("no mesh found in input file")
+    mesh = max(meshes, key=lambda o: len(o.data.vertices))
+    for o in list(bpy.data.objects):
+        if o != mesh:
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    norm_info = auto_orient_and_normalize_mesh(mesh, target_height=target_height)
+    arm = build.create_reference_armature("human", char_name=mesh.name)
+    auto_place_human_refs(arm, mesh)
+    build.match_to_rig(arm)
+    build.apply_bendy(arm)
+    build.auto_eyelids(arm)
+    skin_ops.bind_voxel(arm, [mesh], max_influences=4)
+    build.ensure_facial_shape_keys(mesh)
+
+    bake = False
+    f_start, f_end = 1, 1
+    if animations:
+        f_start, f_end = chain_animations(arm, animations, frames_per_clip=45)
+        bake = True
+
+    rig_type = export_ops.PROFILES[profile]["rig_type"]
+    export_ops.export_character(
+        arm, [mesh], profile, rig_type, out_path,
+        bake=bake, frame_start=f_start, frame_end=f_end,
+        add_ik_bones=(profile == "ue5_mannequin"),
+    )
+    return {
+        "out_path": out_path,
+        "profile": profile,
+        "bones": len(arm.data.bones),
+        "check_rig_issues": len(build.check_rig(arm)),
+        "animations": animations or [],
+        "frames": [f_start, f_end] if bake else None,
+        **norm_info,
+    }
