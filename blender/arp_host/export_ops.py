@@ -510,6 +510,10 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     if baked_action is not None:
         _rename_action_channels(baked_action, rename_map)
         _prune_stale_action_channels(baked_action, bone_names)
+        if profile_name == "lampiao_gltf":
+            for fc in _collect_fcurves(baked_action):
+                for kp in getattr(fc, "keyframe_points", []):
+                    kp.interpolation = "LINEAR"
 
     # Vertex groups must follow bone renames.
     for mesh_obj in export_meshes:
@@ -558,6 +562,8 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             "export_extras": bool(is_dumal or is_lampiao),
             "export_animations": bool(bake),
             "export_bake_animation": bool(bake) and baked_action is None,
+            "export_force_sampling": bool(is_lampiao),
+            "export_optimize_animation_size": not bool(is_lampiao),
             "export_anim_slide_to_zero": bool(is_lampiao),
             "export_nla_strips": True,
             "export_morph": bool(is_lampiao or is_dumal),
