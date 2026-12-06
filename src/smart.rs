@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Deterministic Smart markers (SPEC section 3). No AI, no guessing from a
 //! learned model: markers are placed by the user (or by raycast helpers),
 //! projected onto the mesh surface, mirrored for symmetry, and solved

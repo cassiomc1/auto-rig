@@ -10,6 +10,6 @@ skinning and dumal_gltf / lampiao_gltf glTF export for DuMalEngine and
 lampiao. Pure host layer; rig logic lives in the arp-clone Rust crate."""
 author = "Auto-Rig Clone Contributors"
 maintainer = "Auto-Rig Clone Contributors"
-license = ["SPDX:GPL-3.0-or-later"]
+license = ["SPDX:PolyForm-Noncommercial-1.0.0"]
 blender_version_min = "4.2.0"
 type = "add-on"

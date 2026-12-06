@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Quick Rig (SPEC section 10): detect limbs in an existing skinned
 //! skeleton and convert it to this addon's naming/rig conventions.
 //!

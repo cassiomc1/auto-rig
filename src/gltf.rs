@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Minimal glTF 2.0 skeleton export: GLB writer + ecosystem sidecar manifest.
 //!
 //! Meshes, materials, and animation channels are produced by the host

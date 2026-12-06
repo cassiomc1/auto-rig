@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Blender host binding: realizes Rust-derived rig data as a live armature.
 
 The Rust core (`arp-clone gen-data`) emits, per preset:

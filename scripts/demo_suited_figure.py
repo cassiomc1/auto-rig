@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Headless Blender showcase demo for `generic suited figure 3d model.glb`:
 Smart Turn (-90 deg), symmetric Smart Markers, Match to Rig, UV-seam-welded
 NumPy Capsule-Diffusion skinning, 9-gate perfection verification, multi-engine

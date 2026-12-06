@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Quantitative Rig Perfection Evaluator (10 Hard Gates + Visual QA Contact Sheet).
 
 Evaluates an `arp_host` rigged character (default: Elf Archer GLB) across

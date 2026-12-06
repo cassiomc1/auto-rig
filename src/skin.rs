@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Skinning weight processing (SPEC section 5).
 //!
 //! Heat binding itself is a host operation (Blender's `ARMATURE_AUTO` bone

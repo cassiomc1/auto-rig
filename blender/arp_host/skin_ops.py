@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Skinning host operations: Blender bone-heat binding + weight finalization.
 
 Heat binding itself is Blender-native (`parent_set(type='ARMATURE_AUTO')`);
