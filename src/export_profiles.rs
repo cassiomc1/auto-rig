@@ -12,7 +12,8 @@
 
 use crate::json::Json;
 use crate::naming::{
-    godot_humanoid_name, split_side, strip_control, ue_mannequin_name, unity_humanoid_name,
+    godot_humanoid_name, mixamo_name, split_side, strip_control, ue_mannequin_name,
+    unity_humanoid_name, vrm_humanoid_name,
 };
 
 pub const SCHEMA: &str = "arpc.export";
@@ -200,6 +201,38 @@ pub fn godot_humanoid() -> ExportProfile {
     }
 }
 
+pub fn vrm_humanoid() -> ExportProfile {
+    ExportProfile {
+        name: "vrm_humanoid".into(),
+        format: "GLB".into(),
+        rig_type: "HUMANOID".into(),
+        engine: "VRM".into(),
+        settings: obj(vec![
+            ("export_def_bones", b(true)),
+            ("export_all_influences", b(false)),
+            ("max_influences", n(4.0)),
+            ("export_yup", b(true)),
+            ("bake_animations", b(true)),
+            ("export_morph", b(true)),
+        ]),
+    }
+}
+
+pub fn mixamo() -> ExportProfile {
+    ExportProfile {
+        name: "mixamo".into(),
+        format: "FBX".into(),
+        rig_type: "HUMANOID".into(),
+        engine: "MIXAMO".into(),
+        settings: obj(vec![
+            ("export_def_bones", b(true)),
+            ("export_all_influences", b(false)),
+            ("max_influences", n(4.0)),
+            ("bake_animations", b(true)),
+        ]),
+    }
+}
+
 pub fn universal() -> ExportProfile {
     ExportProfile {
         name: "universal".into(),
@@ -223,19 +256,23 @@ pub fn builtin(name: &str) -> Result<ExportProfile, String> {
         "unity_humanoid" => Ok(unity_humanoid()),
         "ue5_mannequin" => Ok(ue5_mannequin()),
         "godot_humanoid" => Ok(godot_humanoid()),
+        "vrm_humanoid" => Ok(vrm_humanoid()),
+        "mixamo" => Ok(mixamo()),
         "universal" => Ok(universal()),
         other => Err(format!(
-            "unknown export profile '{other}' (expected dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|universal)"
+            "unknown export profile '{other}' (expected dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal)"
         )),
     }
 }
 
-pub const PROFILE_NAMES: [&str; 6] = [
+pub const PROFILE_NAMES: [&str; 8] = [
     "dumal_gltf",
     "lampiao_gltf",
     "unity_humanoid",
     "ue5_mannequin",
     "godot_humanoid",
+    "vrm_humanoid",
+    "mixamo",
     "universal",
 ];
 
@@ -253,6 +290,8 @@ pub fn rename_for_profile(profile: &ExportProfile, deform_name: &str) -> String 
             "UNITY" => unity_humanoid_name(&base, side_char),
             "UNREAL" => ue_mannequin_name(&base, side_char),
             "GODOT" => godot_humanoid_name(&base, side_char),
+            "VRM" => vrm_humanoid_name(&base, side_char),
+            "MIXAMO" => mixamo_name(&base, side_char),
             _ => None,
         };
         if let Some(m) = mapped {

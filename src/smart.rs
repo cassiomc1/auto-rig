@@ -407,6 +407,153 @@ pub fn finger_joints(points: &[Vec3], base: Vec3, tip: Vec3, segments: usize) ->
         .collect()
 }
 
+/// Deterministic zero-marker humanoid joint detector from a 3D mesh point cloud
+/// (no AI). Assumes +Z up, character centered near X=0, facing -Y.
+///
+/// Uses horizontal Z-slices to detect the neck pinch, shoulder span, elbow/wrist
+/// lateral contours, hip/pelvis split, knee centroids, and ankle/foot centroids,
+/// adapting automatically to both realistic and stylized/chibi proportions.
+pub fn auto_detect_human_joints(points: &[Vec3]) -> Vec<Marker> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut z_min = f32::MAX;
+    let mut z_max = f32::MIN;
+    let mut cx_sum = 0.0f32;
+    let mut cy_sum = 0.0f32;
+    for p in points {
+        z_min = z_min.min(p.z);
+        z_max = z_max.max(p.z);
+        cx_sum += p.x;
+        cy_sum += p.y;
+    }
+    let h = (z_max - z_min).max(1e-4);
+    let cx = cx_sum / points.len() as f32;
+    let cy = cy_sum / points.len() as f32;
+
+    let slice = |z_frac: f32, half_band: f32| -> Vec<Vec3> {
+        let z0 = z_min + z_frac * h;
+        let dz = half_band * h;
+        points
+            .iter()
+            .copied()
+            .filter(|p| (p.z - z0).abs() <= dz)
+            .collect()
+    };
+
+    let mean_pt = |pts: &[Vec3], fallback: Vec3| -> Vec3 {
+        if pts.is_empty() {
+            fallback
+        } else {
+            pts.iter()
+                .fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p)
+                * (1.0 / pts.len() as f32)
+        }
+    };
+
+    // 1. Detect neck pinch: narrowest X-span in Z in [0.70, 0.88] of height.
+    let mut neck_frac = 0.81f32;
+    let mut min_span = f32::MAX;
+    for step in 0..=18 {
+        let f = 0.70 + (step as f32) * 0.01;
+        let sl = slice(f, 0.015);
+        if sl.len() >= 4 {
+            let xlo = sl.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let xhi = sl.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let span = xhi - xlo;
+            if span < min_span && span > 0.02 * h {
+                min_span = span;
+                neck_frac = f;
+            }
+        }
+    }
+
+    let head_top = Vec3::new(cx, cy, z_max - 0.015 * h);
+    let head_base = mean_pt(
+        &slice((neck_frac + 0.03).min(0.92), 0.02),
+        Vec3::new(cx, cy, z_min + (neck_frac + 0.03) * h),
+    );
+    let neck = mean_pt(&slice(neck_frac, 0.02), Vec3::new(cx, cy, z_min + neck_frac * h));
+
+    // 2. Pelvis / crotch split: adaptively placed below torso (~0.45..0.52 H).
+    let root_frac = (neck_frac * 0.58).clamp(0.40, 0.54);
+    let spine3_frac = neck_frac - 0.05;
+    let spine2_frac = root_frac + (spine3_frac - root_frac) * 0.65;
+    let spine1_frac = root_frac + (spine3_frac - root_frac) * 0.32;
+
+    let root = mean_pt(&slice(root_frac, 0.025), Vec3::new(cx, cy, z_min + root_frac * h));
+    let spine_01 = mean_pt(&slice(spine1_frac, 0.025), Vec3::new(cx, cy, z_min + spine1_frac * h));
+    let spine_02 = mean_pt(&slice(spine2_frac, 0.025), Vec3::new(cx, cy, z_min + spine2_frac * h));
+    let spine_03 = mean_pt(&slice(spine3_frac, 0.025), Vec3::new(cx, cy, z_min + spine3_frac * h));
+
+    // 3. Shoulders, elbows, wrists from lateral quantiles of each side.
+    let shoulder_frac = neck_frac - 0.07;
+    let elbow_frac = root_frac + (shoulder_frac - root_frac) * 0.45;
+    let wrist_frac = (root_frac - 0.03).max(0.32);
+
+    let side_extremum = |z_frac: f32, left: bool, inset: f32, fallback_x: f32| -> Vec3 {
+        let sl = slice(z_frac, 0.03);
+        let mut side_pts: Vec<Vec3> = sl
+            .into_iter()
+            .filter(|p| if left { p.x >= cx } else { p.x <= cx })
+            .collect();
+        if side_pts.is_empty() {
+            return Vec3::new(cx + if left { fallback_x } else { -fallback_x }, cy, z_min + z_frac * h);
+        }
+        side_pts.sort_by(|a, b| {
+            let da = (a.x - cx).abs();
+            let db = (b.x - cx).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let idx = ((side_pts.len() as f32) * (1.0 - inset)).clamp(0.0, (side_pts.len() - 1) as f32) as usize;
+        let p = side_pts[idx];
+        Vec3::new(p.x, p.y, z_min + z_frac * h)
+    };
+
+    // 4. Legs: centroid of each side at hip, knee, ankle, toes.
+    let side_centroid = |z_frac: f32, left: bool, fallback_x: f32| -> Vec3 {
+        let sl = slice(z_frac, 0.03);
+        let side_pts: Vec<Vec3> = sl
+            .into_iter()
+            .filter(|p| if left { p.x > cx + 0.01 * h } else { p.x < cx - 0.01 * h })
+            .collect();
+        mean_pt(
+            &side_pts,
+            Vec3::new(cx + if left { fallback_x } else { -fallback_x }, cy, z_min + z_frac * h),
+        )
+    };
+
+    let mut markers = vec![
+        Marker::new("root.x", root),
+        Marker::new("spine_01.x", spine_01),
+        Marker::new("spine_02.x", spine_02),
+        Marker::new("spine_03.x", spine_03),
+        Marker::new("neck.x", neck),
+        Marker::new("chin.x", head_base),
+        Marker::new("head_top.x", head_top),
+    ];
+
+    for (suf, is_left) in [("l", true), ("r", false)] {
+        let sh = side_extremum(shoulder_frac, is_left, 0.28, 0.11 * h);
+        let el = side_extremum(elbow_frac, is_left, 0.14, 0.16 * h);
+        let wr = side_extremum(wrist_frac, is_left, 0.08, 0.19 * h);
+        let hip = side_centroid(root_frac - 0.02, is_left, 0.06 * h);
+        let knee = side_centroid(root_frac * 0.52, is_left, 0.06 * h);
+        let ankle = side_centroid(0.06, is_left, 0.06 * h);
+        let toes = Vec3::new(ankle.x, ankle.y - 0.08 * h, z_min + 0.015 * h);
+
+        markers.push(Marker::new(&format!("shoulder.{suf}"), sh));
+        markers.push(Marker::new(&format!("elbow.{suf}"), el));
+        markers.push(Marker::new(&format!("wrist.{suf}"), wr));
+        markers.push(Marker::new(&format!("hip.{suf}"), hip));
+        markers.push(Marker::new(&format!("knee.{suf}"), knee));
+        markers.push(Marker::new(&format!("ankle.{suf}"), ankle));
+        markers.push(Marker::new(&format!("toes.{suf}"), toes));
+    }
+
+    markers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +730,34 @@ mod tests {
         );
         assert_eq!(joints.len(), 3);
         assert!(joints[0].z > joints[1].z && joints[1].z > joints[2].z);
+    }
+
+    #[test]
+    fn auto_detect_human_joints_produces_ordered_anatomy() {
+        let mut pts = Vec::new();
+        for i in 0..36 {
+            let z = (i as f32) * 0.05;
+            let half_w = if z > 1.50 {
+                0.09
+            } else if z > 1.40 {
+                0.05
+            } else if z > 0.90 {
+                0.28
+            } else {
+                0.14
+            };
+            for &sx in &[-1.0f32, 1.0] {
+                pts.push(Vec3::new(sx * half_w, 0.0, z));
+                pts.push(Vec3::new(sx * half_w * 0.5, -0.04, z));
+            }
+        }
+        let markers = auto_detect_human_joints(&pts);
+        assert!(markers.len() >= 20);
+        let get = |j: &str| markers.iter().find(|m| m.joint == j).unwrap().position;
+        assert!(get("head_top.x").z > get("neck.x").z);
+        assert!(get("neck.x").z > get("root.x").z);
+        assert!(get("root.x").z > get("knee.l").z);
+        assert!(get("knee.l").z > get("ankle.l").z);
+        assert!(get("shoulder.l").x > 0.0 && get("shoulder.r").x < 0.0);
     }
 }

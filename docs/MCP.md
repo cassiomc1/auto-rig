@@ -60,24 +60,27 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (15)
+### Tools (18)
 
 | Tool | Description |
 |---|---|
-| `list_catalog` | List all rig presets, export profiles, and remap presets. |
+| `list_catalog` | List all rig presets, export profiles (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`), and remap presets. |
 | `generate_preset` | Generate a validated `RigDef` (`arpc.rig` v1) for `human` (with optional `spine_count` 1–64), `dog`, `horse`, `bird`, or `empty`. |
 | `validate_rig` | Validate a `RigDef` JSON (inline or file path). |
 | `derive_skeleton` | Run Match-to-Rig derivation: deform bones, control bones, IK chains, bone collections, bendy/additive/kilt/spline/breast metadata, and picker layout. |
 | `solve_smart_markers` | Deterministic geometric Smart marker solver (no AI), with optional X-mirroring. |
+| `auto_detect_joints` | Zero-marker deterministic humanoid joint detector from a 3D mesh point cloud (no AI), adapting to realistic and stylized/chibi proportions. |
 | `detect_fingers` | Deterministic Voxel Centroid finger detection from 3D hand-surface points. |
 | `derive_facial_rig` | Derive facial bones and shape keys (`BONES` / `SHAPE_KEYS` / `MIXED`) with per-feature toggles. |
 | `clean_skin_weights` | Clean, limit to max influences (default 4), and normalize per-vertex weights. |
 | `solve_two_bone_ik` | Analytic 2-bone IK + Soft IK target adjustment. |
 | `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). |
 | `analyze_quickrig` | Analyze an external skeleton for Quick Rig conversion (mapped bones, limbs, orphans, twist scheme). |
-| `get_export_profile` | Inspect an export profile (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `universal`) and preview bone renames. |
+| `get_export_profile` | Inspect an export profile (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`) and preview bone renames. |
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check). |
+| `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`) for multi-stage motion chaining. |
+| `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
 | `blender_run_pipeline` | Optional headless Blender bridge: builds a live rig via `blender/arp_host`, binds a mesh (or procedural character), and exports a full skinned `.glb`/`.fbx`. |
 
 ### Resources (18)
