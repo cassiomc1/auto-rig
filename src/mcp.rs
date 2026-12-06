@@ -388,6 +388,40 @@ pub fn tools_list() -> Json {
             ),
         ),
         tool_def(
+            "auto_detect_joints",
+            "Zero-marker deterministic humanoid joint detector from a 3D mesh point cloud (no AI). Adapts to both realistic and stylized/chibi proportions and returns Smart markers ready for solve_smart_markers.",
+            schema_obj(
+                vec![(
+                    "points",
+                    obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Array of [x, y, z] 3D mesh surface points (+Z up, facing -Y)")),
+                    ]),
+                )],
+                &["points"],
+            ),
+        ),
+        tool_def(
+            "list_animations",
+            "List all built-in one-click procedural animation presets (idle, walk, wave, jump, crouch, hero_aim) supported by multi-stage motion chaining.",
+            schema_obj(vec![], &[]),
+        ),
+        tool_def(
+            "blender_auto_rig_one_click",
+            "Zero-marker 1-click auto-rig pipeline via headless Blender: imports any raw .glb/.fbx/.obj, auto-orients to -Y, normalizes scale, geometrically places human reference bones, binds with UV-seam-welded diffusion skinning (100% coverage, <=4 influences), optionally chains multi-stage animations (e.g. ['idle','wave','walk']), and exports for dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, or mixamo.",
+            schema_obj(
+                vec![
+                    ("input_mesh", prop_str("Path to input .glb, .gltf, .fbx, or .obj mesh")),
+                    ("out_path", prop_str("Output .glb or .fbx file path")),
+                    ("profile", prop_str("Export profile: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | vrm_humanoid | mixamo | universal (default: dumal_gltf)")),
+                    ("animations", prop_arr("Optional multi-stage animation sequence to chain & bake (idle, walk, wave, jump, crouch, hero_aim)", "string")),
+                    ("target_height", prop_num("Normalized character height in meters (default: 1.75)")),
+                    ("blender_bin", prop_str("Optional blender executable path (default: 'blender')")),
+                ],
+                &["input_mesh", "out_path"],
+            ),
+        ),
+        tool_def(
             "blender_run_pipeline",
             "Optional headless Blender bridge: if 'blender' is installed on the host, builds a live rig from a preset (or optional input mesh), binds with heat/voxel skinning, and exports a full skinned GLB/FBX with optional baked animations.",
             schema_obj(
@@ -1092,10 +1126,115 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             Ok(validate_glb_bytes(&data, strict).to_json())
         }
 
+        "auto_detect_joints" => {
+            let arr = args
+                .get("points")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'points'")?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+            }
+            let markers = smart::auto_detect_human_joints(&pts);
+            Ok(obj(vec![
+                ("marker_count", Json::num(markers.len() as f64)),
+                (
+                    "markers",
+                    Json::Arr(
+                        markers
+                            .iter()
+                            .map(|m| {
+                                obj(vec![
+                                    ("joint", Json::s(&m.joint)),
+                                    ("position", vec3_json(m.position)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]))
+        }
+
+        "list_animations" => Ok(obj(vec![(
+            "animations",
+            Json::Arr(
+                ["idle", "walk", "wave", "jump", "crouch", "hero_aim"]
+                    .iter()
+                    .map(|s| Json::s(s))
+                    .collect(),
+            ),
+        )])),
+
+        "blender_auto_rig_one_click" => run_blender_one_click(args),
+
         "blender_run_pipeline" => run_blender_pipeline(args),
 
         other => Err(format!("unknown tool '{other}'")),
     }
+}
+
+fn run_blender_one_click(args: &Json) -> Result<Json, String> {
+    let input_mesh = args
+        .get("input_mesh")
+        .and_then(|x| x.as_str())
+        .ok_or("missing required argument 'input_mesh'")?;
+    let out_path = args
+        .get("out_path")
+        .and_then(|x| x.as_str())
+        .ok_or("missing required argument 'out_path'")?;
+    let profile = args
+        .get("profile")
+        .and_then(|x| x.as_str())
+        .unwrap_or("dumal_gltf");
+    let target_height = args
+        .get("target_height")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(1.75);
+    let blender_bin = args
+        .get("blender_bin")
+        .and_then(|x| x.as_str())
+        .unwrap_or("blender");
+    let anims: Vec<String> = args
+        .get("animations")
+        .and_then(|x| x.as_arr())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    export_profiles::builtin(profile)?;
+    let blender_dir = find_blender_addon_dir().ok_or(
+        "could not locate 'blender/arp_host' directory relative to current working directory or binary",
+    )?;
+    let anims_py = format!("{anims:?}");
+    let py = format!(
+        r#"import json, sys
+sys.path.insert(0, {blender_dir:?})
+import arp_host
+from arp_host import anim_library
+arp_host.register()
+res = anim_library.one_click_auto_rig(
+    {input_mesh:?}, {out_path:?}, profile={profile:?},
+    animations={anims_py} or None, target_height={target_height}
+)
+print("ARP_ONE_CLICK_JSON:" + json.dumps(res))
+"#,
+    );
+    let output = Command::new(blender_bin)
+        .args(["--background", "--factory-startup", "--python-expr", &py])
+        .output()
+        .map_err(|e| format!("failed to launch '{blender_bin}': {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!("blender one-click failed:\n{stderr}\n{stdout}"));
+    }
+    if let Some(line) = stdout.lines().find_map(|l| l.strip_prefix("ARP_ONE_CLICK_JSON:")) {
+        return json::parse(line);
+    }
+    Err(format!("blender one-click produced no JSON output:\n{stdout}"))
 }
 
 fn run_blender_pipeline(args: &Json) -> Result<Json, String> {

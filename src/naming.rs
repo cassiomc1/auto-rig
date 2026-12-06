@@ -271,6 +271,90 @@ pub fn godot_humanoid_name(deform_base: &str, side: char) -> Option<String> {
     })
 }
 
+/// VRM 1.0 Humanoid bone names (camelCase, used by VTuber/VRChat/WebXR/Three-VRM).
+pub fn vrm_humanoid_name(deform_base: &str, side: char) -> Option<String> {
+    let left = match deform_base {
+        "root" => "hips",
+        "spine_01" => "spine",
+        "spine_02" => "chest",
+        "spine_03" => "upperChest",
+        "neck" => "neck",
+        "head" => "head",
+        "jawbone" => "jaw",
+        "eye" => "leftEye",
+        "shoulder" => "leftShoulder",
+        "arm" | "arm_stretch" => "leftUpperArm",
+        "forearm" | "forearm_stretch" => "leftLowerArm",
+        "hand" => "leftHand",
+        "thigh" | "thigh_stretch" => "leftUpperLeg",
+        "leg" | "leg_stretch" => "leftLowerLeg",
+        "foot" => "leftFoot",
+        "toes_01" | "toes" => "leftToes",
+        "thumb1" => "leftThumbMetacarpal",
+        "thumb2" => "leftThumbProximal",
+        "thumb3" => "leftThumbDistal",
+        "index1" => "leftIndexProximal",
+        "index2" => "leftIndexIntermediate",
+        "index3" => "leftIndexDistal",
+        "middle1" => "leftMiddleProximal",
+        "middle2" => "leftMiddleIntermediate",
+        "middle3" => "leftMiddleDistal",
+        "ring1" => "leftRingProximal",
+        "ring2" => "leftRingIntermediate",
+        "ring3" => "leftRingDistal",
+        "pinky1" => "leftLittleProximal",
+        "pinky2" => "leftLittleIntermediate",
+        "pinky3" => "leftLittleDistal",
+        _ => return None,
+    };
+    Some(if side == 'r' {
+        left.replacen("left", "right", 1)
+    } else {
+        left.to_string()
+    })
+}
+
+/// Mixamo bone naming (`mixamorig:Hips`, `mixamorig:LeftArm`, ...).
+pub fn mixamo_name(deform_base: &str, side: char) -> Option<String> {
+    let left = match deform_base {
+        "root" => "mixamorig:Hips",
+        "spine_01" => "mixamorig:Spine",
+        "spine_02" => "mixamorig:Spine1",
+        "spine_03" => "mixamorig:Spine2",
+        "neck" => "mixamorig:Neck",
+        "head" => "mixamorig:Head",
+        "shoulder" => "mixamorig:LeftShoulder",
+        "arm" | "arm_stretch" => "mixamorig:LeftArm",
+        "forearm" | "forearm_stretch" => "mixamorig:LeftForeArm",
+        "hand" => "mixamorig:LeftHand",
+        "thigh" | "thigh_stretch" => "mixamorig:LeftUpLeg",
+        "leg" | "leg_stretch" => "mixamorig:LeftLeg",
+        "foot" => "mixamorig:LeftFoot",
+        "toes_01" | "toes" => "mixamorig:LeftToeBase",
+        "thumb1" => "mixamorig:LeftHandThumb1",
+        "thumb2" => "mixamorig:LeftHandThumb2",
+        "thumb3" => "mixamorig:LeftHandThumb3",
+        "index1" => "mixamorig:LeftHandIndex1",
+        "index2" => "mixamorig:LeftHandIndex2",
+        "index3" => "mixamorig:LeftHandIndex3",
+        "middle1" => "mixamorig:LeftHandMiddle1",
+        "middle2" => "mixamorig:LeftHandMiddle2",
+        "middle3" => "mixamorig:LeftHandMiddle3",
+        "ring1" => "mixamorig:LeftHandRing1",
+        "ring2" => "mixamorig:LeftHandRing2",
+        "ring3" => "mixamorig:LeftHandRing3",
+        "pinky1" => "mixamorig:LeftHandPinky1",
+        "pinky2" => "mixamorig:LeftHandPinky2",
+        "pinky3" => "mixamorig:LeftHandPinky3",
+        _ => return None,
+    };
+    Some(if side == 'r' {
+        left.replacen("Left", "Right", 1)
+    } else {
+        left.to_string()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
