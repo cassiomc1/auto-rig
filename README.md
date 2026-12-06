@@ -12,8 +12,8 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
 - **Standalone repository** — decoupled from DuMalEngine (C++) and lampiao
   (Rust); integration happens only through `.glb` artifacts and JSON manifests.
 - **Native ecosystem export profiles:** `dumal_gltf` (DuMalEngine) and
-  `lampiao_gltf` (lampiao headless renderer), plus Unity, Unreal Engine, and
-  Godot profiles.
+  `lampiao_gltf` (lampiao headless renderer), plus Unity, Unreal Engine,
+  Godot, VRM 1.0 (`vrm_humanoid`), Mixamo (`mixamo`), and Universal profiles.
 - **Everything is in English:** code, CLI, docs, and tests.
 
 > Clean-room note: this project was specified from public documentation only.
@@ -35,12 +35,18 @@ src/
                             IK definitions, bone collections, pole anchors
   smart.rs                  deterministic Smart markers: raycast projection,
                             geometric body solver, voxel-centroid fingers
-  skin.rs                   weight clean/limit(4)/normalize, twist smoothing,
-                            rigidify, nearest-neighbor (voxel) transfer
+  skin.rs                   weight clean/limit(4)/C0-continuous sparsification,
+                            twist smoothing, prop/weapon rigidify, voxel transfer
+  kinematics.rs             analytic 2-bone IK, Soft IK, foot-locking grounding,
+                            Verlet/XPBD spring-bone physics, root-motion delta
+  audit.rs                  pure-Rust Rig Perfection Auditor (G1..G6, 0-100 score)
+  skeletonize.rs            creature classifier, 1D medial-axis curve-skeleton,
+                            auto A-Pose/T-Pose rest-pose normalization
   facial.rs                 facial bone derivation + shape-key naming
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
-  export_profiles.rs        dumal_gltf / lampiao_gltf / unity / ue / godot
+  export_profiles.rs        dumal_gltf / lampiao_gltf / unity / ue / godot /
+                            vrm_humanoid / mixamo / universal
   gltf.rs                   GLB skeleton writer, structural GLB validator,
                             and ecosystem sidecar manifest
   json.rs                   minimal JSON parser/serializer (std-only)
@@ -52,7 +58,9 @@ blender/
     blender_manifest.toml   Blender 4.2+ Extensions manifest
     build.py                reference armatures, Match to Rig, IK/drivers,
                             custom shapes, Smart snap/mirror
-    skin_ops.py             bone-heat binding + weight finalization
+    skin_ops.py             UV-seam-welded capsule-diffusion + heat binding,
+                            C0 top-4 sparsification, prop rigidify
+    anim_library.py         zero-marker 1-click auto-rig & 6 procedural anims
     export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
     ui.py                   N-panel tabs (ARP), operators, control picker
     data/                   Rust-generated preset + skeleton JSON (gen-data)
@@ -83,19 +91,23 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **15 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
-`derive_skeleton`, `solve_smart_markers`, `detect_fingers`, `derive_facial_rig`,
-`clean_skin_weights`, `solve_two_bone_ik`, `auto_map_retarget`,
-`analyze_quickrig`, `get_export_profile`, `export_skeleton_glb`,
-`validate_glb`, and optional `blender_run_pipeline`), **18 resources**
+It exposes **23 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+`derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
+`detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
+`solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
+`get_export_profile`, `export_skeleton_glb`, `validate_glb`,
+`list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
+`classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
+`solve_foot_locking`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
 ## Build and test
 
 ```bash
-cargo test            # 72 tests: unit + end-to-end integration
-cargo clippy --all-targets
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test            # 93 tests: 90 unit + 3 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -164,6 +176,15 @@ arp-clone fingers points.json --voxel 0.008 --origin 0,0,0.84
 
 # Analyze an existing skeleton for Quick Rig conversion
 arp-clone quickrig bones.json
+
+# Run the pure-Rust Rig Perfection Auditor (0-100 score across G1..G5/G6)
+arp-clone audit human.json
+
+# Classify creature anatomy, extract 1D medial-axis skeleton, or normalize pose
+arp-clone classify points.json
+arp-clone skeletonize points.json --voxel 0.06
+arp-clone normalize-pose human.json --angle 45 --out a_pose.json
+arp-clone foot-lock positions.json --ground 0.0
 ```
 
 `export-skeleton` writes `<out>.manifest.json` next to the GLB with the

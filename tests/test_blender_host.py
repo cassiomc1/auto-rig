@@ -503,7 +503,7 @@ def main():
         record2 = build.duplicate_custom_limb(arm)
         check(record2["index"] > record["index"], "custom limb duplicated with new index")
         enabled = build.toggle_custom_limb(arm, -1)
-        check(enabled is False and arm.pose.bones[record2["deform"][0]].hide,
+        check(enabled is False and build.is_pose_bone_hidden(arm.pose.bones[record2["deform"][0]]),
               "custom limb toggle hides bones")
         build.toggle_custom_limb(arm, -1)
     except Exception as exc:

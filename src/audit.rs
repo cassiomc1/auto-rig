@@ -70,7 +70,10 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
     let val_errors = rig.validate();
     let g1 = val_errors.is_empty();
     if !g1 {
-        recs.push(format!("Fix RigDef validation errors: {}", val_errors.join("; ")));
+        recs.push(format!(
+            "Fix RigDef validation errors: {}",
+            val_errors.join("; ")
+        ));
     }
     gates.push(AuditGate {
         id: "G1_rigdef_integrity".into(),
@@ -93,7 +96,9 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
         .collect();
     let g2 = !deform.is_empty() && collisions.is_empty();
     if !g2 {
-        recs.push(format!("Resolve deform/control bone collisions: {collisions:?}"));
+        recs.push(format!(
+            "Resolve deform/control bone collisions: {collisions:?}"
+        ));
     }
     gates.push(AuditGate {
         id: "G2_skeleton_derivation".into(),
@@ -162,7 +167,10 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
     }
     let g5 = export_errors.is_empty();
     if !g5 {
-        recs.push(format!("Fix GLB export issues: {}", export_errors.join(" | ")));
+        recs.push(format!(
+            "Fix GLB export issues: {}",
+            export_errors.join(" | ")
+        ));
     }
     gates.push(AuditGate {
         id: "G5_multi_engine_glb_export".into(),

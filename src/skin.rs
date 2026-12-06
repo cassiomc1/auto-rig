@@ -264,7 +264,8 @@ pub fn detect_and_rigidify_prop(
     let mut count = 0usize;
     for (i, &p) in mesh.positions.iter().enumerate() {
         let d_hand = (p - hand_pos).length();
-        let d_body_xy = ((p.x - body_center_xy.0).powi(2) + (p.y - body_center_xy.1).powi(2)).sqrt();
+        let d_body_xy =
+            ((p.x - body_center_xy.0).powi(2) + (p.y - body_center_xy.1).powi(2)).sqrt();
         if d_hand >= hand_radius && d_hand <= prop_radius && d_body_xy >= body_exclusion_radius {
             if let Some(w) = mesh.weights.get_mut(i) {
                 *w = vec![(prop_bone.to_string(), 1.0)];
@@ -352,12 +353,27 @@ mod tests {
     #[test]
     fn continuous_limit_avoids_cliff() {
         // Two neighboring vertices where 4th and 5th weights swap by 0.002
-        let va = w(&[("a", 0.4), ("b", 0.3), ("c", 0.1), ("d", 0.101), ("e", 0.099)]);
-        let vb = w(&[("a", 0.4), ("b", 0.3), ("c", 0.1), ("d", 0.099), ("e", 0.101)]);
+        let va = w(&[
+            ("a", 0.4),
+            ("b", 0.3),
+            ("c", 0.1),
+            ("d", 0.101),
+            ("e", 0.099),
+        ]);
+        let vb = w(&[
+            ("a", 0.4),
+            ("b", 0.3),
+            ("c", 0.1),
+            ("d", 0.099),
+            ("e", 0.101),
+        ]);
         let oa = limit_total_continuous(&va, 4);
         let ob = limit_total_continuous(&vb, 4);
         let get = |ws: &VertexWeights, n: &str| {
-            ws.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap_or(0.0)
+            ws.iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| *v)
+                .unwrap_or(0.0)
         };
         // Both d and e are nearly 0 (< 0.01) instead of jumping 0.11 -> 0.0!
         assert!(get(&oa, "d") < 0.01 && get(&ob, "e") < 0.01);

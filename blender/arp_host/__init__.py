@@ -15,7 +15,7 @@ Regenerate `data/` after changing the Rust core:
 bl_info = {
     "name": "Auto-Rig Clone (Host Binding)",
     "author": "Auto-Rig Clone Contributors",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > ARP",
     "description": "Clean-room ARP-compatible host binding: reference bones, "

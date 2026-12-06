@@ -49,9 +49,15 @@ impl CreatureClassification {
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
             ("kind".into(), Json::s(self.kind.as_str())),
-            ("recommended_preset".into(), Json::s(&self.recommended_preset)),
+            (
+                "recommended_preset".into(),
+                Json::s(&self.recommended_preset),
+            ),
             ("confidence".into(), Json::num(self.confidence as f64)),
-            ("ground_contacts".into(), Json::num(self.ground_contacts as f64)),
+            (
+                "ground_contacts".into(),
+                Json::num(self.ground_contacts as f64),
+            ),
             (
                 "bounds_size".into(),
                 Json::Arr(vec![
@@ -220,9 +226,7 @@ pub fn extract_curve_skeleton(points: &[Vec3], voxel_size: f32) -> CurveSkeleton
         .iter()
         .map(|k| {
             let ps = &buckets[k];
-            ps.iter()
-                .fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p)
-                * (1.0 / ps.len() as f32)
+            ps.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / ps.len() as f32)
         })
         .collect();
 
@@ -259,10 +263,7 @@ pub fn extract_curve_skeleton(points: &[Vec3], voxel_size: f32) -> CurveSkeleton
     }
 
     // Root = voxel closest to the overall centroid
-    let centroid = pos
-        .iter()
-        .fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p)
-        * (1.0 / n as f32);
+    let centroid = pos.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n as f32);
     let root = (0..n)
         .min_by(|&a, &b| {
             (pos[a] - centroid)
