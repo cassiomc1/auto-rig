@@ -22,6 +22,7 @@ pub mod gltf;
 pub mod json;
 pub mod kinematics;
 pub mod mathx;
+pub mod mcp;
 pub mod naming;
 pub mod presets;
 pub mod quickrig;
