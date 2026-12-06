@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Export profiles (SPEC section 9, schema `arpc.export` version 1).
 //!
 //! Two skeleton export types exist — **Universal** (any creature skeleton)

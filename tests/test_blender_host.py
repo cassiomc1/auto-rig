@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Headless acceptance test for the Blender host binding.
 
 Run: blender --background --factory-startup --python tests/test_blender_host.py

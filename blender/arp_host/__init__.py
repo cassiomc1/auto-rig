@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Auto-Rig Clone — Blender host binding.
 
 Thin Blender realization layer for the Rust `arp-clone` core: all rig

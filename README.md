@@ -8,7 +8,7 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
 - **No AI** — "Smart" placement is deterministic geometry only.
 - **No proprietary binaries, assets, presets, icons, or text copied** from the
   original addon.
-- **License:** GPL-3.0-or-later.
+- **License:** [PolyForm-Noncommercial-1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) (see [`LICENSE`](LICENSE)).
 - **Standalone repository** — decoupled from DuMalEngine (C++) and lampiao
   (Rust); integration happens only through `.glb` artifacts and JSON manifests.
 - **Native ecosystem export profiles:** `dumal_gltf` (DuMalEngine) and

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Pure-Rust Rig Perfection Auditor (`arp-clone audit` & MCP `audit_rig`).
 //!
 //! Runs quantitative quality gates on a `RigDef` (and optional skinned weights)

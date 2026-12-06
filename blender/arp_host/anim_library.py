@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Clean-room one-click auto-rigging helpers and procedural animation library.
 
 Inspired by modern zero-marker auto-rigging workflows (upload -> auto-orient ->

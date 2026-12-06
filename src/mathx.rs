@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Small vector/matrix/quaternion helpers and bone-roll math.
 //!
 //! Conventions: character faces -Y, up is +Z, `.l` = +X, `.r` = -X.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! `RigDef` data model and JSON schema (`arpc.rig`, version 1) — SPEC §11.
 //!
 //! `RigDef` is the single source of truth before Match-to-Rig; afterwards a

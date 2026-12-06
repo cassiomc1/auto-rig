@@ -1,6 +1,6 @@
 # Implementation status and traceability
 
-**Language:** Rust (std-only, edition 2021). **License:** GPL-3.0-or-later.
+**Language:** Rust (std-only, edition 2021). **License:** PolyForm-Noncommercial-1.0.0.
 **Spec:** `docs/SPEC.md` (English, adapted from the clean-room specification;
 implementation language changed from Python/Blender-addon to a Rust core with
 host bindings — see SPEC §1.1).
