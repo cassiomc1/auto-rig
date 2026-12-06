@@ -194,10 +194,10 @@ fn endpoints_for_joint(joint: &str) -> Vec<(String, bool)> {
 pub fn solve_body(template: &RigDef, markers: &[Marker]) -> RigDef {
     let mut solved = template.clone();
     // Joint key -> joint center (locked markers win over mirrored ones).
-    let mut centers: HashMap<String, Vec3> = HashMap::new();
+    let mut centers: HashMap<&str, Vec3> = HashMap::new();
     for m in markers {
         centers
-            .entry(m.joint.clone())
+            .entry(m.joint.as_str())
             .and_modify(|v| {
                 if m.locked {
                     *v = m.joint_center();
@@ -206,48 +206,51 @@ pub fn solve_body(template: &RigDef, markers: &[Marker]) -> RigDef {
             .or_insert_with(|| m.joint_center());
     }
 
-    let mut drives: HashMap<(String, bool), Vec3> = HashMap::new();
+    let mut head_drives: HashMap<String, Vec3> = HashMap::new();
+    let mut tail_drives: HashMap<String, Vec3> = HashMap::new();
     for (joint, center) in &centers {
-        for ep in endpoints_for_joint(joint) {
-            drives.insert(ep, *center);
+        for (bname, is_tail) in endpoints_for_joint(joint) {
+            if is_tail {
+                tail_drives.insert(bname, *center);
+            } else {
+                head_drives.insert(bname, *center);
+            }
         }
     }
 
     for bone in solved.bones.iter_mut() {
-        if let Some(p) = drives.get(&(bone.name.clone(), false)) {
+        if let Some(p) = head_drives.get(bone.name.as_str()) {
             bone.head = *p;
         }
-        if let Some(p) = drives.get(&(bone.name.clone(), true)) {
+        if let Some(p) = tail_drives.get(bone.name.as_str()) {
             bone.tail = *p;
         }
     }
     // Keep chained bones connected: if a bone's tail moved but the child
     // head was not driven directly, pull the child head along.
-    let mut by_name: HashMap<String, Vec3> = HashMap::new();
-    for b in &solved.bones {
-        by_name.insert(b.name.clone(), b.tail);
-    }
-    let parents: Vec<(String, Option<String>)> = solved
+    let mut tails: HashMap<String, Vec3> = solved
         .bones
         .iter()
-        .map(|b| (b.name.clone(), b.parent.clone()))
+        .map(|b| (b.name.clone(), b.tail))
         .collect();
-    let mut tails: HashMap<String, Vec3> = by_name.clone();
     for b in solved.bones.iter_mut() {
         if let Some(parent) = &b.parent {
-            if drives.contains_key(&(b.name.clone(), false)) {
+            if head_drives.contains_key(b.name.as_str()) {
                 continue;
             }
-            if let Some(parent_tail) = tails.get(parent) {
+            if let Some(&parent_tail) = tails.get(parent.as_str()) {
                 // Only follow if the parent tail was driven by a marker.
-                if drives.values().any(|v| *v == *parent_tail) {
-                    b.head = *parent_tail;
+                if tail_drives.values().any(|&v| v == parent_tail)
+                    || head_drives.values().any(|&v| v == parent_tail)
+                {
+                    b.head = parent_tail;
                 }
             }
         }
-        tails.insert(b.name.clone(), b.tail);
+        if let Some(entry) = tails.get_mut(b.name.as_str()) {
+            *entry = b.tail;
+        }
     }
-    let _ = parents;
     solved
 }
 
@@ -676,9 +679,7 @@ mod tests {
         let solved = solve_body(&template, &markers);
         assert!(solved.validate().is_empty(), "{:?}", solved.validate());
         let expect = |bone: &str, tail: bool, wanted: [f32; 3]| {
-            let b = solved
-                .bone(bone)
-                .unwrap_or_else(|| panic!("missing {bone}"));
+            let b = solved.bone(bone).expect("expected solved bone to exist");
             let got = if tail { b.tail } else { b.head };
             let want = Vec3::new(wanted[0], wanted[1], wanted[2]);
             assert!(

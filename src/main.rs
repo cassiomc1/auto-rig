@@ -13,7 +13,9 @@
 use arp_clone::audit;
 use arp_clone::export_profiles;
 use arp_clone::facial;
-use arp_clone::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
+use arp_clone::gltf::{
+    sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange, GlbValidationMode,
+};
 use arp_clone::json::Json;
 use arp_clone::kinematics;
 use arp_clone::mathx::Vec3;
@@ -205,7 +207,12 @@ fn main() {
             let path = args.pos(0, "glb path");
             let data =
                 std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
-            let report = validate_glb_bytes(&data, args.has_switch("lampiao"));
+            let mode = if args.has_switch("lampiao") {
+                GlbValidationMode::StrictLampiao
+            } else {
+                GlbValidationMode::Standard
+            };
+            let report = validate_glb_bytes(&data, mode);
             emit(
                 &arp_clone::json::stringify(&report.to_json()),
                 args.flag("out"),

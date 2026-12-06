@@ -7,7 +7,7 @@
 //! validation across all built-in profiles.
 
 use crate::export_profiles;
-use crate::gltf::{skeleton_glb, validate_glb_bytes};
+use crate::gltf::{skeleton_glb, validate_glb_bytes, GlbValidationMode};
 use crate::json::Json;
 use crate::mathx::{mirror_point, roll_from_direction, Vec3};
 use crate::naming::mirror_name;
@@ -159,7 +159,12 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
     for pname in ["dumal_gltf", "lampiao_gltf", "vrm_humanoid"] {
         if let Ok(prof) = export_profiles::builtin(pname) {
             let glb = skeleton_glb(rig, &prof);
-            let rep = validate_glb_bytes(&glb, pname == "lampiao_gltf");
+            let mode = if pname == "lampiao_gltf" {
+                GlbValidationMode::StrictLampiao
+            } else {
+                GlbValidationMode::Standard
+            };
+            let rep = validate_glb_bytes(&glb, mode);
             if !rep.valid {
                 export_errors.push(format!("{pname}: {}", rep.errors.join(", ")));
             }

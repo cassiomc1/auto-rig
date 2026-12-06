@@ -14,6 +14,10 @@ use arp_clone::skin::{limit_mesh, transfer_weights_nearest, SkinnedMesh, VertexW
 use arp_clone::smart::{solve_body, Marker};
 use std::collections::HashMap;
 
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test helper intentionally panics on malformed GLB fixture"
+)]
 fn parse_glb_json(glb: &[u8]) -> arp_clone::json::Json {
     assert_eq!(&glb[0..4], b"glTF");
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
