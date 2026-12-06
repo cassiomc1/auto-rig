@@ -22,6 +22,8 @@ PROFILE_ITEMS = [
     ("unity_humanoid", "Unity Humanoid", "Unity humanoid skeleton"),
     ("ue5_mannequin", "Unreal Engine 5 Mannequin", "UE5 mannequin naming, FBX x100"),
     ("godot_humanoid", "Godot Humanoid", "Godot SkeletonProfileHumanoid"),
+    ("vrm_humanoid", "VRM 1.0 Humanoid", "VRM 1.0 / VTuber humanoid GLB"),
+    ("mixamo", "Mixamo (FBX)", "Mixamo mixamorig:* FBX skeleton"),
     ("universal", "Universal (Other)", "Deform skeleton, cleaned names"),
 ]
 
@@ -539,7 +541,7 @@ class ARPC_OT_select_bone(bpy.types.Operator):
             return {"CANCELLED"}
         build.set_mode(arm, "POSE")
         for pb in arm.pose.bones:
-            pb.select = pb.name == self.bone_name
+            build.set_pose_bone_select(pb, pb.name == self.bone_name)
         arm.data.bones.active = arm.data.bones[self.bone_name]
         return {"FINISHED"}
 

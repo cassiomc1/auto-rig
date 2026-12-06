@@ -203,9 +203,13 @@ fn main() {
         }
         "validate-glb" => {
             let path = args.pos(0, "glb path");
-            let data = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
             let report = validate_glb_bytes(&data, args.has_switch("lampiao"));
-            emit(&arp_clone::json::stringify(&report.to_json()), args.flag("out"));
+            emit(
+                &arp_clone::json::stringify(&report.to_json()),
+                args.flag("out"),
+            );
             if !report.valid {
                 exit(1);
             }
@@ -255,8 +259,8 @@ fn main() {
                 }
                 let targets: Vec<String> = match args.flag("target") {
                     Some(tpath) => {
-                        let tv = arp_clone::json::parse(&read_file(tpath))
-                            .unwrap_or_else(|e| fail(&e));
+                        let tv =
+                            arp_clone::json::parse(&read_file(tpath)).unwrap_or_else(|e| fail(&e));
                         tv.as_arr()
                             .unwrap_or_else(|| fail("target_bones.json must be [\"bone\",...]"))
                             .iter()
@@ -496,7 +500,10 @@ fn main() {
             let path = args.pos(0, "rig.json path");
             let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let report = audit::audit_rig(&rig, None);
-            emit(&arp_clone::json::stringify(&report.to_json()), args.flag("out"));
+            emit(
+                &arp_clone::json::stringify(&report.to_json()),
+                args.flag("out"),
+            );
             if report.score < 100 {
                 exit(1);
             }
@@ -509,7 +516,10 @@ fn main() {
                 .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
             let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
             let result = skeletonize::classify_creature(&points);
-            emit(&arp_clone::json::stringify(&result.to_json()), args.flag("out"));
+            emit(
+                &arp_clone::json::stringify(&result.to_json()),
+                args.flag("out"),
+            );
         }
         "skeletonize" => {
             let path = args.pos(0, "points.json path");
@@ -523,7 +533,10 @@ fn main() {
                 .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
             let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
             let skel = skeletonize::extract_curve_skeleton(&points, voxel);
-            emit(&arp_clone::json::stringify(&skel.to_json()), args.flag("out"));
+            emit(
+                &arp_clone::json::stringify(&skel.to_json()),
+                args.flag("out"),
+            );
         }
         "normalize-pose" => {
             let path = args.pos(0, "rig.json path");

@@ -28,7 +28,9 @@ import arp_host
 from arp_host import anim_library, build, export_ops, skin_ops
 import demo_elf_archer as helpers
 
-INPUT_GLB = "/Users/cassiomarquescampos/Downloads/generic suited figure 3d model.glb"
+INPUT_GLB = os.environ.get(
+    "INPUT_GLB", os.path.expanduser("~/Downloads/generic suited figure 3d model.glb")
+)
 FRAME_DIR = "/tmp/anim30s_frames"
 DIST_DIR = os.path.join(REPO_ROOT, "dist")
 STAGES = ["idle", "wave", "walk", "crouch", "jump", "hero_aim"]

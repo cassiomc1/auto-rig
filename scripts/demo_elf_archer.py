@@ -20,7 +20,9 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "blender"))
 import arp_host
 from arp_host import build, export_ops, skin_ops
 
-INPUT_GLB = "/Users/cassiomarquescampos/Downloads/elf archer 3d model.glb"
+INPUT_GLB = os.environ.get(
+    "INPUT_GLB", os.path.expanduser("~/Downloads/elf archer 3d model.glb")
+)
 FRAME_DIR = "/tmp/elf_demo_frames"
 DIST_DIR = os.path.join(REPO_ROOT, "dist")
 STATS_JSON = "/tmp/elf_demo_stats.json"

@@ -178,7 +178,7 @@ pub fn solve_foot_locking(
             i += 1;
         }
         let end = i; // exclusive
-        // Compute contact anchor XY as mean over stance window.
+                     // Compute contact anchor XY as mean over stance window.
         let mut ax = 0.0f32;
         let mut ay = 0.0f32;
         for p in &positions[start..end] {
