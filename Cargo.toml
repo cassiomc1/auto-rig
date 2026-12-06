@@ -16,3 +16,17 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"

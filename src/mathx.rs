@@ -107,7 +107,10 @@ impl Quat {
             w: half.cos(),
         }
     }
-    #[allow(clippy::should_implement_trait)]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "Explicit method keeps quaternion multiplication distinct from scalar/elementwise ops"
+    )]
     pub fn mul(self, o: Quat) -> Quat {
         Quat {
             x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
@@ -256,7 +259,10 @@ impl Mat4 {
             [0.0, 0.0, 0.0, 1.0],
         ])
     }
-    #[allow(clippy::should_implement_trait)]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "Explicit method keeps matrix multiplication distinct from mul_point/mul_vec3"
+    )]
     pub fn mul(self, o: Mat4) -> Mat4 {
         let mut out = [0.0f32; 16];
         for r in 0..4 {
@@ -301,7 +307,10 @@ impl Mat4 {
     }
     /// General 4x4 inverse (Gauss-Jordan with partial pivoting).
     /// Returns identity for (near-)singular matrices.
-    #[allow(clippy::needless_range_loop)]
+    #[allow(
+        clippy::needless_range_loop,
+        reason = "Gauss-Jordan 4x4 elimination indexes rows and pivot columns directly"
+    )]
     pub fn inverse(self) -> Mat4 {
         let mut a = [[0.0f32; 8]; 4];
         for r in 0..4 {
