@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Universal creature anatomy classifier, curve-skeleton (medial axis)
 //! extractor, and automatic A-Pose / T-Pose normalization (pure Rust, no AI).
 

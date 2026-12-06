@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! End-to-end integration tests for the full pipeline:
 //! preset -> Smart solve -> deform/control derivation -> skin weight
 //! processing -> remap -> dumal_gltf / lampiao_gltf export artifacts.

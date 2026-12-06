@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Operators, N-panel tabs, and the control picker for the ARP host binding."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Auto-Rig Clone — clean-room, open-source auto-rig core in Rust.
 //!
 //! Re-implements the public behavior of Auto-Rig Pro (Lucky3D) from official

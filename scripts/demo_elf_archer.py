@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Headless Blender showcase demo: rig the Elf Archer GLB with arp_host,
 animate all major Auto-Rig capabilities, render 1280x720 frames, and export
 verified dumal_gltf, lampiao_gltf, and ue5_mannequin artifacts.

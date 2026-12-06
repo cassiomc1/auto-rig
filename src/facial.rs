@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Facial rig derivation (SPEC section 8).
 //!
 //! Modes: Bones, Shape Keys, or Mixed; features are individually

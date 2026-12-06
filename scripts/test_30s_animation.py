@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """30-second (900 frames @ 30fps) multi-stage animation test using the
 zero-marker 1-click auto-rig + anim_library.chain_animations pipeline.
 

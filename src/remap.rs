@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Remap / retarget (SPEC section 7).
 //!
 //! Flow: validate target at rest -> Build Bones List (name heuristics +
