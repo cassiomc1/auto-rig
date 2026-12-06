@@ -273,6 +273,219 @@ pub fn sidecar_manifest(
     ])
 }
 
+/// Structural validation report for a GLB 2.0 binary.
+#[derive(Debug, Clone)]
+pub struct GlbValidationReport {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub byte_length: usize,
+    pub node_count: usize,
+    pub skin_count: usize,
+    pub mesh_count: usize,
+    pub animation_count: usize,
+    pub profile: Option<String>,
+    pub joint_names: Vec<String>,
+}
+
+impl GlbValidationReport {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("valid".into(), Json::Bool(self.valid)),
+            (
+                "errors".into(),
+                Json::Arr(self.errors.iter().map(|s| Json::s(s)).collect()),
+            ),
+            (
+                "warnings".into(),
+                Json::Arr(self.warnings.iter().map(|s| Json::s(s)).collect()),
+            ),
+            ("byte_length".into(), Json::num(self.byte_length as f64)),
+            ("node_count".into(), Json::num(self.node_count as f64)),
+            ("skin_count".into(), Json::num(self.skin_count as f64)),
+            ("mesh_count".into(), Json::num(self.mesh_count as f64)),
+            (
+                "animation_count".into(),
+                Json::num(self.animation_count as f64),
+            ),
+            (
+                "profile".into(),
+                match &self.profile {
+                    Some(p) => Json::s(p),
+                    None => Json::Null,
+                },
+            ),
+            (
+                "joint_names".into(),
+                Json::Arr(self.joint_names.iter().map(|s| Json::s(s)).collect()),
+            ),
+        ])
+    }
+}
+
+/// Structurally validate a GLB 2.0 binary in pure Rust (header, chunks, JSON,
+/// skins, leaked control/ref bones, and optional strict lampiao LINEAR check).
+pub fn validate_glb_bytes(data: &[u8], strict_lampiao: bool) -> GlbValidationReport {
+    let mut report = GlbValidationReport {
+        valid: false,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        byte_length: data.len(),
+        node_count: 0,
+        skin_count: 0,
+        mesh_count: 0,
+        animation_count: 0,
+        profile: None,
+        joint_names: Vec::new(),
+    };
+    if data.len() < 20 {
+        report
+            .errors
+            .push(format!("file too small for GLB header ({} bytes)", data.len()));
+        return report;
+    }
+    if &data[0..4] != b"glTF" {
+        report.errors.push("invalid GLB magic (expected 'glTF')".into());
+        return report;
+    }
+    let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if version != 2 {
+        report
+            .errors
+            .push(format!("unsupported GLB version {version} (expected 2)"));
+    }
+    let declared_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if declared_len != data.len() {
+        report.errors.push(format!(
+            "GLB header length {declared_len} does not match actual size {}",
+            data.len()
+        ));
+    }
+    let json_len = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    if &data[16..20] != b"JSON" {
+        report
+            .errors
+            .push("first chunk is not 'JSON'".into());
+        return report;
+    }
+    if 20 + json_len > data.len() {
+        report.errors.push("JSON chunk extends past EOF".into());
+        return report;
+    }
+    let json_text = match std::str::from_utf8(&data[20..20 + json_len]) {
+        Ok(s) => s,
+        Err(e) => {
+            report.errors.push(format!("JSON chunk is not UTF-8: {e}"));
+            return report;
+        }
+    };
+    let doc = match crate::json::parse(json_text) {
+        Ok(v) => v,
+        Err(e) => {
+            report.errors.push(format!("JSON chunk parse error: {e}"));
+            return report;
+        }
+    };
+    // Optional BIN chunk verification.
+    let bin_off = 20 + json_len;
+    if bin_off + 8 <= data.len() {
+        let bin_len = u32::from_le_bytes([
+            data[bin_off],
+            data[bin_off + 1],
+            data[bin_off + 2],
+            data[bin_off + 3],
+        ]) as usize;
+        if &data[bin_off + 4..bin_off + 8] != b"BIN\x00" {
+            report
+                .warnings
+                .push("second chunk is not 'BIN\\0'".into());
+        } else if bin_off + 8 + bin_len > data.len() {
+            report.errors.push("BIN chunk extends past EOF".into());
+        }
+    }
+
+    let asset_ver = doc
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if asset_ver != "2.0" {
+        report
+            .errors
+            .push(format!("asset.version must be '2.0', got '{asset_ver}'"));
+    }
+    report.profile = doc
+        .get("asset")
+        .and_then(|a| a.get("extras"))
+        .and_then(|e| e.get("arpc_profile"))
+        .and_then(|p| p.as_str())
+        .map(ToString::to_string);
+
+    let nodes = doc.get("nodes").and_then(|x| x.as_arr());
+    if let Some(arr) = nodes {
+        report.node_count = arr.len();
+        for n in arr {
+            if let Some(name) = n.get("name").and_then(|x| x.as_str()) {
+                if (name.starts_with("c_") && !name.starts_with("cc_"))
+                    || name.ends_with("_ref")
+                    || name.contains("_ref.")
+                    || name.starts_with("mch_")
+                {
+                    report.errors.push(format!(
+                        "non-deform bone leaked into exported GLB: '{name}'"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(skins) = doc.get("skins").and_then(|x| x.as_arr()) {
+        report.skin_count = skins.len();
+        if let Some(first) = skins.first() {
+            if let Some(joints) = first.get("joints").and_then(|x| x.as_arr()) {
+                if let Some(node_arr) = nodes {
+                    for j in joints {
+                        if let Some(idx) = j.as_f64().map(|f| f as usize) {
+                            if let Some(name) = node_arr
+                                .get(idx)
+                                .and_then(|n| n.get("name"))
+                                .and_then(|s| s.as_str())
+                            {
+                                report.joint_names.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(meshes) = doc.get("meshes").and_then(|x| x.as_arr()) {
+        report.mesh_count = meshes.len();
+    }
+    if let Some(anims) = doc.get("animations").and_then(|x| x.as_arr()) {
+        report.animation_count = anims.len();
+        if strict_lampiao {
+            for (ai, anim) in anims.iter().enumerate() {
+                if let Some(samplers) = anim.get("samplers").and_then(|x| x.as_arr()) {
+                    for (si, s) in samplers.iter().enumerate() {
+                        let interp = s
+                            .get("interpolation")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("LINEAR");
+                        if interp != "LINEAR" {
+                            report.errors.push(format!(
+                                "lampiao requires LINEAR animation interpolation (animation[{ai}].sampler[{si}] is '{interp}')"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    report.valid = report.errors.is_empty();
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +554,20 @@ mod tests {
         );
         let joints = m.get("joints").and_then(|x| x.as_arr()).unwrap();
         assert!(joints.len() > 30);
+    }
+
+    #[test]
+    fn validate_glb_bytes_accepts_valid_and_rejects_corrupt() {
+        let rig = presets::human("hero");
+        let glb = skeleton_glb(&rig, &export_profiles::lampiao_gltf());
+        let ok = validate_glb_bytes(&glb, true);
+        assert!(ok.valid, "errors: {:?}", ok.errors);
+        assert_eq!(ok.profile.as_deref(), Some("lampiao_gltf"));
+        assert!(ok.node_count > 30);
+        assert_eq!(ok.skin_count, 1);
+
+        let bad = validate_glb_bytes(b"not a glb", false);
+        assert!(!bad.valid);
+        assert!(!bad.errors.is_empty());
     }
 }

@@ -8,6 +8,12 @@ the Rust CLI remains the source of truth for profile JSON.
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import subprocess
+import sys
+
 import bpy
 
 from . import build as host_build
@@ -99,46 +105,162 @@ def _bone_depth(edit_bones, name: str) -> int:
     return depth
 
 
-def _collect_fcurves(action):
-    """All F-Curves of an action across Blender's legacy and layered APIs.
-
-    Blender 5.x layered actions: fcurves live in
-    ``strip.channelbag(slot).fcurves`` per action slot.
-    """
-    fcurves = []
+def _collect_fcurve_containers(action):
+    """Return list of fcurve collections (channelbags or legacy action.fcurves)."""
+    containers = []
     slots = list(getattr(action, "slots", []) or [])
     for layer in getattr(action, "layers", []) or []:
         for strip in getattr(layer, "strips", []) or []:
-            bags = []
             channelbag = getattr(strip, "channelbag", None)
             if callable(channelbag):
                 if slots:
                     for slot in slots:
                         try:
-                            bags.append(channelbag(slot))
+                            bag = channelbag(slot)
+                            if bag is not None:
+                                containers.append(bag.fcurves)
                         except Exception:
                             pass
                 else:
                     try:
-                        bags.append(channelbag())
+                        bag = channelbag()
+                        if bag is not None:
+                            containers.append(bag.fcurves)
                     except Exception:
                         pass
             channelbags = getattr(strip, "channelbags", None)
             if channelbags:
                 try:
-                    bags.extend(list(channelbags))
+                    for bag in channelbags:
+                        if bag is not None and bag.fcurves not in containers:
+                            containers.append(bag.fcurves)
                 except Exception:
                     pass
-            for bag in bags:
-                if bag is not None:
-                    fcurves.extend(list(bag.fcurves))
-    if fcurves:
-        return fcurves
+    if containers:
+        return containers
     try:
-        fcurves.extend(list(action.fcurves))
+        containers.append(action.fcurves)
     except Exception:
         pass
+    return containers
+
+
+def _collect_fcurves(action):
+    """All F-Curves of an action across Blender's legacy and layered APIs."""
+    fcurves = []
+    for coll in _collect_fcurve_containers(action):
+        fcurves.extend(list(coll))
     return fcurves
+
+
+_POSE_BONE_RE = re.compile(r'pose\.bones\["([^"]+)"\]')
+
+
+def _prune_stale_action_channels(action, valid_bones: set[str]) -> int:
+    """Remove F-Curves targeting bones that were stripped from the export armature."""
+    removed = 0
+    for coll in _collect_fcurve_containers(action):
+        stale = []
+        for fc in list(coll):
+            m = _POSE_BONE_RE.search(fc.data_path)
+            if m and m.group(1) not in valid_bones:
+                stale.append(fc)
+        for fc in stale:
+            try:
+                coll.remove(fc)
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
+def _add_ue_ik_bones(edit_bones) -> None:
+    """Add Unreal Engine Mannequin IK helper bones (SPEC §9.3)."""
+    root = edit_bones.get("pelvis")
+    if root is None:
+        return
+    ik_foot_root = edit_bones.new("ik_foot_root")
+    ik_foot_root.head = (0.0, 0.0, 0.0)
+    ik_foot_root.tail = (0.0, 0.0, 0.1)
+    ik_foot_root.use_deform = False
+
+    for side in ("l", "r"):
+        foot = edit_bones.get(f"foot_{side}")
+        if foot is not None:
+            b = edit_bones.new(f"ik_foot_{side}")
+            b.head = foot.head.copy()
+            b.tail = foot.tail.copy()
+            b.parent = ik_foot_root
+            b.use_deform = False
+
+    ik_hand_root = edit_bones.new("ik_hand_root")
+    ik_hand_root.head = (0.0, 0.0, 0.0)
+    ik_hand_root.tail = (0.0, 0.0, 0.1)
+    ik_hand_root.use_deform = False
+
+    hand_r = edit_bones.get("hand_r")
+    ik_hand_gun = edit_bones.new("ik_hand_gun")
+    if hand_r is not None:
+        ik_hand_gun.head = hand_r.head.copy()
+        ik_hand_gun.tail = hand_r.tail.copy()
+    else:
+        ik_hand_gun.head = (0.0, 0.0, 1.0)
+        ik_hand_gun.tail = (0.0, 0.0, 1.1)
+    ik_hand_gun.parent = ik_hand_root
+    ik_hand_gun.use_deform = False
+
+    for side in ("l", "r"):
+        hand = edit_bones.get(f"hand_{side}")
+        if hand is not None:
+            b = edit_bones.new(f"ik_hand_{side}")
+            b.head = hand.head.copy()
+            b.tail = hand.tail.copy()
+            b.parent = ik_hand_gun
+            b.use_deform = False
+
+
+def _write_ecosystem_manifest(export_arm, profile_name: str, rig_type: str,
+                              filepath: str, frame_start=None, frame_end=None,
+                              action_name: str | None = None) -> str:
+    """Write `<out>.manifest.json` sidecar for dumal_gltf / lampiao_gltf (SPEC §9.4.2)."""
+    bones = list(export_arm.data.bones)
+    min_pt = [1e9, 1e9, 1e9]
+    max_pt = [-1e9, -1e9, -1e9]
+    for b in bones:
+        for p in (b.head_local, b.tail_local):
+            for i in range(3):
+                min_pt[i] = min(min_pt[i], float(p[i]))
+                max_pt[i] = max(max_pt[i], float(p[i]))
+    if not bones:
+        min_pt = [0.0, 0.0, 0.0]
+        max_pt = [0.0, 0.0, 0.0]
+    actions = []
+    if action_name:
+        actions.append({
+            "name": action_name,
+            "frame_start": int(frame_start or 0),
+            "frame_end": int(frame_end or 0),
+        })
+    manifest = {
+        "schema": "arpc.manifest",
+        "version": 1,
+        "profile": profile_name,
+        "engine": PROFILES[profile_name]["engine"],
+        "rig_type": rig_type,
+        "rig_name": export_arm.name.removesuffix("_export"),
+        "glb": os.path.basename(filepath),
+        "bone_count": len(bones),
+        "max_influences": 4,
+        "bounds": {"min": min_pt, "max": max_pt},
+        "actions": actions,
+        "joints": [b.name for b in bones],
+    }
+    stem = filepath[:-4] if filepath.lower().endswith(".glb") else filepath
+    manifest_path = f"{stem}.manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
+    return manifest_path
 
 
 def _rename_action_channels(action, rename_map: dict) -> None:
@@ -293,14 +415,18 @@ def _bake_deform_action(export_arm, frame_start, frame_end, root_motion: bool, s
 
 def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
                      filepath: str, bake: bool = False, root_motion: bool = False,
-                     frame_start=None, frame_end=None, stretch_mode: str = "NONE") -> str:
+                     frame_start=None, frame_end=None, stretch_mode: str = "NONE",
+                     add_ik_bones: bool = False, write_manifest: bool = True,
+                     lampiao_bridge_script: str = "") -> str:
     """Copy the deform skeleton, rename per profile, and export natively.
 
     With ``bake=True`` the deform bones are visual-key baked to an action
-    on the copy first (renamed channels follow bone renames). With
-    ``root_motion=True`` (implies bake) trajectory motion is extracted
-    onto the armature object and deform bones are flattened so world
-    motion is preserved in the export.
+    on the copy first (renamed channels follow bone renames; stale control
+    channels are pruned). With ``root_motion=True`` (implies bake)
+    trajectory motion is extracted onto the armature object and deform
+    bones are flattened so world motion is preserved in the export.
+    ``stretch_mode`` supports ``NONE``, ``FIX_RIG``, ``NO_PARENTS``, and
+    ``SOFT_LINK`` (SPEC §9.5).
     """
     if profile_name not in PROFILES:
         raise RuntimeError(f"unknown export profile '{profile_name}'")
@@ -351,6 +477,9 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
         bone = edit_bones.get(name)
         if bone is not None:
             edit_bones.remove(bone)
+    if stretch_mode == "NO_PARENTS":
+        for eb in edit_bones:
+            eb.parent = None
     rename_map = {}
     used = set()
     for eb in list(edit_bones):
@@ -363,11 +492,21 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
         used.add(new_name)
         rename_map[eb.name] = new_name
         eb.name = new_name
+    if profile_name == "ue5_mannequin" and add_ik_bones:
+        _add_ue_ik_bones(edit_bones)
     bpy.ops.object.mode_set(mode="OBJECT")
 
-    # Baked action channels must follow bone renames.
+    # Embed ecosystem profile metadata as custom properties (exported in glTF extras).
+    export_arm["arpc_profile"] = profile_name
+    export_arm["arpc_engine"] = PROFILES[profile_name]["engine"]
+    export_arm["arpc_rig_type"] = rig_type
+
+    # Baked action channels must follow bone renames, and stale control F-Curves
+    # (for stripped bones) must be pruned to avoid exporter warnings.
+    bone_names = {b.name for b in export_arm.data.bones}
     if baked_action is not None:
         _rename_action_channels(baked_action, rename_map)
+        _prune_stale_action_channels(baked_action, bone_names)
 
     # Vertex groups must follow bone renames.
     for mesh_obj in export_meshes:
@@ -375,7 +514,6 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             if group.name in rename_map:
                 group.name = rename_map[group.name]
     # Drop groups that no longer match any bone.
-    bone_names = {b.name for b in export_arm.data.bones}
     for mesh_obj in export_meshes:
         stale = [g for g in mesh_obj.vertex_groups if g.name not in bone_names]
         for group in stale:
@@ -398,13 +536,15 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             "axis_forward": "-Z",
             "apply_unit_scale": True,
             "global_scale": 100.0 if profile_name == "ue5_mannequin" else 1.0,
-            "mesh_smooth_type": "FACE",
+            "mesh_smooth_type": "EDGE" if profile_name == "ue5_mannequin" else "FACE",
             "use_tspace": True,
             "add_leaf_bones": False,
         })
         bpy.ops.export_scene.fbx(**kwargs)
     else:
         gltf_format = "GLB" if fmt == "GLB" else "GLTF_SEPARATE"
+        is_lampiao = profile_name == "lampiao_gltf"
+        is_dumal = profile_name == "dumal_gltf"
         kwargs = _filtered_kwargs(bpy.ops.export_scene.gltf, {
             "filepath": filepath,
             "export_format": gltf_format,
@@ -412,13 +552,30 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             "export_def_bones": True,
             "export_yup": True,
             "export_apply": True,
+            "export_extras": bool(is_dumal or is_lampiao),
             "export_animations": bool(bake),
             "export_bake_animation": bool(bake) and baked_action is None,
+            "export_anim_slide_to_zero": bool(is_lampiao),
             "export_nla_strips": True,
+            "export_morph": bool(is_lampiao or is_dumal),
+            "export_morph_normal": bool(is_lampiao),
             "export_all_influences": False,
             "export_skins": True,
         })
         bpy.ops.export_scene.gltf(**kwargs)
+
+    # Ecosystem sidecar manifest + optional lampiao bridge hook (SPEC §9.4.2).
+    manifest_path = None
+    if write_manifest and profile_name in ("dumal_gltf", "lampiao_gltf"):
+        act_name = baked_action.name if baked_action is not None else None
+        manifest_path = _write_ecosystem_manifest(
+            export_arm, profile_name, rig_type, filepath, frame_start, frame_end, act_name
+        )
+    if profile_name == "lampiao_gltf" and lampiao_bridge_script:
+        cmd = [sys.executable, lampiao_bridge_script, filepath]
+        if manifest_path:
+            cmd.append(manifest_path)
+        subprocess.run(cmd, check=True)
 
     # --- Cleanup copies -----------------------------------------------------
     bpy.ops.object.select_all(action="DESELECT")

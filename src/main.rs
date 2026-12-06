@@ -11,26 +11,36 @@
 //!   quickrig <bones.json>
 
 use arp_clone::export_profiles;
-use arp_clone::gltf::{sidecar_manifest, skeleton_glb, ActionRange};
+use arp_clone::facial;
+use arp_clone::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
 use arp_clone::json::Json;
 use arp_clone::mathx::Vec3;
+use arp_clone::mcp;
 use arp_clone::presets;
 use arp_clone::quickrig;
-use arp_clone::rigdef::RigDef;
+use arp_clone::remap;
+use arp_clone::rigdef::{FacialSettings, RigDef};
+use arp_clone::skeleton;
 use arp_clone::smart::{self, Marker};
 use std::process::exit;
 
 const HELP: &str = "\
-arp-clone — clean-room auto-rig core (Rust)
+arp-clone — clean-room auto-rig core + universal MCP server (Rust)
 
 USAGE:
-  arp-clone preset <human|dog|horse|bird|empty> [--name N] [--out FILE]
+  arp-clone mcp
+  arp-clone list
+  arp-clone preset <human|dog|horse|bird|empty> [--name N] [--spine-count N] [--out FILE]
   arp-clone validate <rig.json>
-  arp-clone profile <profile-name>
+  arp-clone validate-glb <file.glb> [--lampiao]
+  arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
   arp-clone fingers <points.json> [--voxel F] [--origin x,y,z]
+  arp-clone facial <rig.json> [--mode BONES|SHAPE_KEYS|MIXED] [--out FILE]
+  arp-clone remap --preset <mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4> [--out FILE]
+  arp-clone remap <source_bones.json> [--target <target_bones.json>] [--strip-prefix P] [--out FILE]
   arp-clone export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
-  arp-clone quickrig <bones.json>
+  arp-clone quickrig <bones.json> [--out FILE]
   arp-clone skeleton <rig.json> [--out FILE]
   arp-clone gen-data <output-dir>
   arp-clone help
@@ -75,7 +85,7 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 8] = [
+const FLAG_LIKE: [&str; 11] = [
     "name",
     "out",
     "preset",
@@ -84,6 +94,9 @@ const FLAG_LIKE: [&str; 8] = [
     "origin",
     "action",
     "spine-count",
+    "mode",
+    "target",
+    "strip-prefix",
 ];
 
 impl Args {
@@ -151,6 +164,125 @@ fn main() {
     let args = parse_args(&argv[1..]);
 
     match command.as_str() {
+        "mcp" => {
+            if let Err(e) = mcp::run_stdio() {
+                fail(&format!("mcp stdio error: {e}"));
+            }
+        }
+        "list" => {
+            let out = Json::obj(vec![
+                (
+                    "presets".into(),
+                    Json::Arr(presets::PRESET_NAMES.iter().map(|s| Json::s(s)).collect()),
+                ),
+                (
+                    "export_profiles".into(),
+                    Json::Arr(
+                        export_profiles::PROFILE_NAMES
+                            .iter()
+                            .map(|s| Json::s(s))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "remap_presets".into(),
+                    Json::Arr(remap::REMAP_PRESETS.iter().map(|s| Json::s(s)).collect()),
+                ),
+            ]);
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
+        }
+        "validate-glb" => {
+            let path = args.pos(0, "glb path");
+            let data = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let report = validate_glb_bytes(&data, args.has_switch("lampiao"));
+            emit(&arp_clone::json::stringify(&report.to_json()), args.flag("out"));
+            if !report.valid {
+                exit(1);
+            }
+        }
+        "facial" => {
+            let path = args.pos(0, "rig.json path");
+            let rig = RigDef::from_json_str(&read_file(&path))
+                .unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+            let mode = args.flag("mode").unwrap_or("MIXED").to_string();
+            let settings = FacialSettings {
+                enabled: true,
+                mode: mode.clone(),
+                features: rig.facial.features.clone(),
+            };
+            let bones = facial::derive_facial_bones(&rig, &settings);
+            let shape_keys = facial::facial_shape_keys(&settings);
+            let out = Json::obj(vec![
+                ("mode".into(), Json::s(&mode)),
+                ("bone_count".into(), Json::num(bones.len() as f64)),
+                (
+                    "bones".into(),
+                    Json::Arr(bones.iter().map(|b| Json::s(&b.name)).collect()),
+                ),
+                (
+                    "shape_keys".into(),
+                    Json::Arr(shape_keys.iter().map(|s| Json::s(s)).collect()),
+                ),
+            ]);
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
+        }
+        "remap" => {
+            if let Some(p) = args.flag("preset") {
+                let doc = remap::preset_to_json(p).unwrap_or_else(|e| fail(&e));
+                emit(&arp_clone::json::stringify(&doc), args.flag("out"));
+            } else {
+                let path = args.pos(0, "source_bones.json path (or --preset <name>)");
+                let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+                let arr = v
+                    .as_arr()
+                    .unwrap_or_else(|| fail("source_bones.json must be [\"bone\",...]"));
+                let mut sources: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect();
+                if let Some(prefix) = args.flag("strip-prefix") {
+                    sources = remap::replace_namespace(&sources, prefix, "");
+                }
+                let targets: Vec<String> = match args.flag("target") {
+                    Some(tpath) => {
+                        let tv = arp_clone::json::parse(&read_file(tpath))
+                            .unwrap_or_else(|e| fail(&e));
+                        tv.as_arr()
+                            .unwrap_or_else(|| fail("target_bones.json must be [\"bone\",...]"))
+                            .iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    }
+                    None => skeleton::derive_deform_bones(&presets::human("character1"))
+                        .into_iter()
+                        .map(|b| b.name)
+                        .collect(),
+                };
+                let (mapping, unmapped) = remap::auto_map(&sources, &targets);
+                let out = Json::obj(vec![
+                    (
+                        "mapping".into(),
+                        Json::Arr(
+                            mapping
+                                .iter()
+                                .map(|e| {
+                                    Json::obj(vec![
+                                        ("source".into(), Json::s(&e.source)),
+                                        ("target".into(), Json::s(&e.target)),
+                                        ("heuristic".into(), Json::Bool(e.heuristic)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "unmapped".into(),
+                        Json::Arr(unmapped.iter().map(|s| Json::s(s)).collect()),
+                    ),
+                ]);
+                emit(&arp_clone::json::stringify(&out), args.flag("out"));
+            }
+        }
         "preset" => {
             let preset = args.pos(0, "preset name");
             let name = args.flag("name").unwrap_or("character1");

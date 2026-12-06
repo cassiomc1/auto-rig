@@ -41,8 +41,11 @@ src/
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
   export_profiles.rs        dumal_gltf / lampiao_gltf / unity / ue / godot
-  gltf.rs                   GLB skeleton writer + ecosystem sidecar manifest
+  gltf.rs                   GLB skeleton writer, structural GLB validator,
+                            and ecosystem sidecar manifest
   json.rs                   minimal JSON parser/serializer (std-only)
+  mcp.rs                    universal MCP server over stdio (JSON-RPC 2.0)
+mcp.json                    ready-to-use MCP client config template
 blender/
   arp_host/                 Blender host binding (realizes Rust data in Blender)
     __init__.py             addon registration (bl_info + manifest)
@@ -59,7 +62,34 @@ tests/
 docs/
   SPEC.md                   full English implementation specification
   IMPLEMENTATION.md         module traceability and phase status
+  MCP.md                    universal MCP server guide (any AI agent)
 ```
+
+## Universal MCP Server (works with any AI agent)
+
+`arp-clone mcp` exposes the full auto-rig pipeline as a **zero-dependency Model
+Context Protocol (MCP) server** over stdio (JSON-RPC 2.0, MCP `2024-11-05` /
+`2025-03-26`). It works with Antigravity, Claude Code, Claude Desktop, Cursor,
+Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
+
+```json
+{
+  "mcpServers": {
+    "auto-rig": {
+      "command": "arp-clone",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+It exposes **15 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+`derive_skeleton`, `solve_smart_markers`, `detect_fingers`, `derive_facial_rig`,
+`clean_skin_weights`, `solve_two_bone_ik`, `auto_map_retarget`,
+`analyze_quickrig`, `get_export_profile`, `export_skeleton_glb`,
+`validate_glb`, and optional `blender_run_pipeline`), **18 resources**
+(`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
+and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
 ## Build and test
 

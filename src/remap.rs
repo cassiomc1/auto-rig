@@ -6,9 +6,248 @@
 //! world-space delta per bone in topological order:
 //! `P_t = (P_s · R_s⁻¹) · R_t` where P is pose world matrix and R is rest.
 
+use crate::json::Json;
 use crate::mathx::Mat4;
 use crate::naming::{normalize_for_mapping, split_side};
 use std::collections::HashMap;
+
+pub const REMAP_PRESETS: [&str; 6] = [
+    "mixamo",
+    "rokoko",
+    "xsens",
+    "ue5_mannequin",
+    "unity_humanoid",
+    "cc4",
+];
+
+/// Strip common DCC/mocap namespaces (`mixamorig:`, `Armature|`, `CC_Base_`,
+/// `Bip01 `, `ValveBiped.Bip01_`, etc.) from a bone name.
+pub fn strip_namespace(name: &str) -> String {
+    let mut s = name.trim();
+    // Strip colon or pipe namespaces (e.g. "mixamorig:Hips", "Armature|Hips").
+    if let Some((_, rest)) = s.rsplit_once(':') {
+        s = rest;
+    }
+    if let Some((_, rest)) = s.rsplit_once('|') {
+        s = rest;
+    }
+    for prefix in [
+        "CC_Base_",
+        "ValveBiped.Bip01_",
+        "Bip001 ",
+        "Bip01 ",
+        "Bip001_",
+        "Bip01_",
+        "Character1_",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    s.to_string()
+}
+
+/// Replace a namespace prefix across a list of bone names (SPEC §7 Replace Namespace).
+pub fn replace_namespace(bones: &[String], from: &str, to: &str) -> Vec<String> {
+    bones
+        .iter()
+        .map(|b| {
+            if let Some(rest) = b.strip_prefix(from) {
+                format!("{to}{rest}")
+            } else {
+                b.clone()
+            }
+        })
+        .collect()
+}
+
+/// Built-in retarget bone-map presets (SPEC §7: Mixamo, Rokoko, XSens, UE5, Unity, CC4).
+/// Maps external source bone names onto `arp-clone` deform bone names.
+pub fn builtin_preset(name: &str) -> Result<Vec<BoneMapEntry>, String> {
+    let pairs: &[(&str, &str)] = match name {
+        "mixamo" => &[
+            ("mixamorig:Hips", "root.x"),
+            ("mixamorig:Spine", "spine_01.x"),
+            ("mixamorig:Spine1", "spine_02.x"),
+            ("mixamorig:Spine2", "spine_03.x"),
+            ("mixamorig:Neck", "neck.x"),
+            ("mixamorig:Head", "head.x"),
+            ("mixamorig:LeftShoulder", "shoulder.l"),
+            ("mixamorig:LeftArm", "arm_stretch.l"),
+            ("mixamorig:LeftForeArm", "forearm_stretch.l"),
+            ("mixamorig:LeftHand", "hand.l"),
+            ("mixamorig:RightShoulder", "shoulder.r"),
+            ("mixamorig:RightArm", "arm_stretch.r"),
+            ("mixamorig:RightForeArm", "forearm_stretch.r"),
+            ("mixamorig:RightHand", "hand.r"),
+            ("mixamorig:LeftUpLeg", "thigh_stretch.l"),
+            ("mixamorig:LeftLeg", "leg_stretch.l"),
+            ("mixamorig:LeftFoot", "foot.l"),
+            ("mixamorig:LeftToeBase", "toes_01.l"),
+            ("mixamorig:RightUpLeg", "thigh_stretch.r"),
+            ("mixamorig:RightLeg", "leg_stretch.r"),
+            ("mixamorig:RightFoot", "foot.r"),
+            ("mixamorig:RightToeBase", "toes_01.r"),
+        ],
+        "rokoko" => &[
+            ("hip", "root.x"),
+            ("spine", "spine_01.x"),
+            ("chest", "spine_02.x"),
+            ("upperChest", "spine_03.x"),
+            ("neck", "neck.x"),
+            ("head", "head.x"),
+            ("leftShoulder", "shoulder.l"),
+            ("leftUpperArm", "arm_stretch.l"),
+            ("leftLowerArm", "forearm_stretch.l"),
+            ("leftHand", "hand.l"),
+            ("rightShoulder", "shoulder.r"),
+            ("rightUpperArm", "arm_stretch.r"),
+            ("rightLowerArm", "forearm_stretch.r"),
+            ("rightHand", "hand.r"),
+            ("leftThigh", "thigh_stretch.l"),
+            ("leftShin", "leg_stretch.l"),
+            ("leftFoot", "foot.l"),
+            ("leftToe", "toes_01.l"),
+            ("rightThigh", "thigh_stretch.r"),
+            ("rightShin", "leg_stretch.r"),
+            ("rightFoot", "foot.r"),
+            ("rightToe", "toes_01.r"),
+        ],
+        "xsens" => &[
+            ("Pelvis", "root.x"),
+            ("L5", "spine_01.x"),
+            ("T12", "spine_02.x"),
+            ("T8", "spine_03.x"),
+            ("Neck", "neck.x"),
+            ("Head", "head.x"),
+            ("LeftShoulder", "shoulder.l"),
+            ("LeftUpperArm", "arm_stretch.l"),
+            ("LeftForeArm", "forearm_stretch.l"),
+            ("LeftHand", "hand.l"),
+            ("RightShoulder", "shoulder.r"),
+            ("RightUpperArm", "arm_stretch.r"),
+            ("RightForeArm", "forearm_stretch.r"),
+            ("RightHand", "hand.r"),
+            ("LeftUpperLeg", "thigh_stretch.l"),
+            ("LeftLowerLeg", "leg_stretch.l"),
+            ("LeftFoot", "foot.l"),
+            ("LeftToe", "toes_01.l"),
+            ("RightUpperLeg", "thigh_stretch.r"),
+            ("RightLowerLeg", "leg_stretch.r"),
+            ("RightFoot", "foot.r"),
+            ("RightToe", "toes_01.r"),
+        ],
+        "ue5_mannequin" => &[
+            ("pelvis", "root.x"),
+            ("spine_01", "spine_01.x"),
+            ("spine_02", "spine_02.x"),
+            ("spine_03", "spine_03.x"),
+            ("neck_01", "neck.x"),
+            ("head", "head.x"),
+            ("clavicle_l", "shoulder.l"),
+            ("upperarm_l", "arm_stretch.l"),
+            ("lowerarm_l", "forearm_stretch.l"),
+            ("hand_l", "hand.l"),
+            ("clavicle_r", "shoulder.r"),
+            ("upperarm_r", "arm_stretch.r"),
+            ("lowerarm_r", "forearm_stretch.r"),
+            ("hand_r", "hand.r"),
+            ("thigh_l", "thigh_stretch.l"),
+            ("calf_l", "leg_stretch.l"),
+            ("foot_l", "foot.l"),
+            ("ball_l", "toes_01.l"),
+            ("thigh_r", "thigh_stretch.r"),
+            ("calf_r", "leg_stretch.r"),
+            ("foot_r", "foot.r"),
+            ("ball_r", "toes_01.r"),
+        ],
+        "unity_humanoid" => &[
+            ("Hips", "root.x"),
+            ("Spine", "spine_01.x"),
+            ("Chest", "spine_02.x"),
+            ("UpperChest", "spine_03.x"),
+            ("Neck", "neck.x"),
+            ("Head", "head.x"),
+            ("LeftShoulder", "shoulder.l"),
+            ("LeftUpperArm", "arm_stretch.l"),
+            ("LeftLowerArm", "forearm_stretch.l"),
+            ("LeftHand", "hand.l"),
+            ("RightShoulder", "shoulder.r"),
+            ("RightUpperArm", "arm_stretch.r"),
+            ("RightLowerArm", "forearm_stretch.r"),
+            ("RightHand", "hand.r"),
+            ("LeftUpperLeg", "thigh_stretch.l"),
+            ("LeftLowerLeg", "leg_stretch.l"),
+            ("LeftFoot", "foot.l"),
+            ("LeftToes", "toes_01.l"),
+            ("RightUpperLeg", "thigh_stretch.r"),
+            ("RightLowerLeg", "leg_stretch.r"),
+            ("RightFoot", "foot.r"),
+            ("RightToes", "toes_01.r"),
+        ],
+        "cc4" => &[
+            ("CC_Base_Hip", "root.x"),
+            ("CC_Base_Waist", "spine_01.x"),
+            ("CC_Base_Spine01", "spine_02.x"),
+            ("CC_Base_Spine02", "spine_03.x"),
+            ("CC_Base_NeckTwist01", "neck.x"),
+            ("CC_Base_Head", "head.x"),
+            ("CC_Base_L_Clavicle", "shoulder.l"),
+            ("CC_Base_L_Upperarm", "arm_stretch.l"),
+            ("CC_Base_L_Forearm", "forearm_stretch.l"),
+            ("CC_Base_L_Hand", "hand.l"),
+            ("CC_Base_R_Clavicle", "shoulder.r"),
+            ("CC_Base_R_Upperarm", "arm_stretch.r"),
+            ("CC_Base_R_Forearm", "forearm_stretch.r"),
+            ("CC_Base_R_Hand", "hand.r"),
+            ("CC_Base_L_Thigh", "thigh_stretch.l"),
+            ("CC_Base_L_Calf", "leg_stretch.l"),
+            ("CC_Base_L_Foot", "foot.l"),
+            ("CC_Base_L_ToeBase", "toes_01.l"),
+            ("CC_Base_R_Thigh", "thigh_stretch.r"),
+            ("CC_Base_R_Calf", "leg_stretch.r"),
+            ("CC_Base_R_Foot", "foot.r"),
+            ("CC_Base_R_ToeBase", "toes_01.r"),
+        ],
+        other => {
+            return Err(format!(
+                "unknown remap preset '{other}' (expected mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4)"
+            ))
+        }
+    };
+    Ok(pairs
+        .iter()
+        .map(|(s, t)| BoneMapEntry {
+            source: (*s).to_string(),
+            target: (*t).to_string(),
+            heuristic: false,
+        })
+        .collect())
+}
+
+pub fn preset_to_json(name: &str) -> Result<Json, String> {
+    let entries = builtin_preset(name)?;
+    Ok(Json::obj(vec![
+        ("schema".into(), Json::s("arpc.remap_preset")),
+        ("version".into(), Json::num(1.0)),
+        ("name".into(), Json::s(name)),
+        (
+            "bones".into(),
+            Json::Arr(
+                entries
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("source".into(), Json::s(&e.source)),
+                            ("target".into(), Json::s(&e.target)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoneMapEntry {
@@ -47,56 +286,85 @@ impl PoleMode {
 }
 
 /// Synonym groups keyed by canonical normalized name. Covers common
-/// retarget sources (Mixamo-style `Hips`, `LeftArm`, UE `pelvis`, ...).
+/// retarget sources (Mixamo-style `Hips`, `LeftArm`, UE `pelvis`, CC4, Rokoko, ...).
 fn synonym_of(normalized: &str) -> Option<&'static str> {
     Some(match normalized {
-        "hips" | "pelvis" => "root",
-        "spine" | "spine1" => "spine01",
-        "spine2" | "chest" => "spine02",
-        "spine3" => "spine03",
-        "upperchest" => "spine03",
-        "neck1" => "neck",
-        "leftuparm" | "leftarm" | "upperarm" => "arm",
+        "hip" | "hips" | "pelvis" => "root",
+        "spine" | "spine1" | "waist" | "l5" => "spine01",
+        "spine2" | "chest" | "t12" => "spine02",
+        "spine3" | "upperchest" | "t8" => "spine03",
+        "neck1" | "neck01" | "necktwist01" => "neck",
+        "head" => "head",
+        "jaw" | "jawbone" => "jawbone",
+        "clavicle" | "collar" | "shoulder" => "shoulder",
+        "leftuparm" | "leftarm" | "upperarm" | "uparm" | "arm" => "arm",
         "leftforearm" | "lowerarm" | "forearm" => "forearm",
         "lefthand" | "hand" => "hand",
-        "leftupleg" | "leftthigh" | "upperleg" => "thigh",
-        "leftleg" | "lowerleg" | "calf" | "shin" => "leg",
+        "leftupleg" | "leftthigh" | "upperleg" | "upleg" | "thigh" => "thigh",
+        "leftleg" | "lowerleg" | "calf" | "shin" | "leg" => "leg",
         "leftfoot" | "foot" => "foot",
-        "lefttoe" | "lefttoes" | "toes" | "ball" => "toes01",
+        "lefttoe" | "lefttoes" | "toebase" | "toe" | "toes" | "ball" => "toes01",
         _ => return None,
     })
 }
 
 fn side_key(name: &str) -> String {
-    let (base, _side) = split_side(name);
+    let clean = strip_namespace(name);
+    let (base, _side) = split_side(&clean);
     let lowered = base.to_lowercase();
-    let side = if lowered.starts_with("left") || lowered.contains("_l") || name.ends_with(".l") {
+    let side = if lowered.starts_with("left")
+        || lowered.starts_with("l_")
+        || lowered.contains("_l")
+        || clean.ends_with(".l")
+    {
         "l"
-    } else if lowered.starts_with("right") || lowered.contains("_r") || name.ends_with(".r") {
+    } else if lowered.starts_with("right")
+        || lowered.starts_with("r_")
+        || lowered.contains("_r")
+        || clean.ends_with(".r")
+    {
         "r"
     } else {
         "x"
     };
-    let norm = normalize_for_mapping(name);
+    let norm = normalize_for_mapping(&clean);
     format!("{norm}.{side}")
 }
 
 fn canonical_key(name: &str) -> String {
-    let (base, _side) = split_side(name);
+    let clean = strip_namespace(name);
+    let (base, _side) = split_side(&clean);
     let lowered = base.to_lowercase();
-    let side = if lowered.starts_with("left") || lowered.contains("_l") || name.ends_with(".l") {
+    let side = if lowered.starts_with("left")
+        || lowered.starts_with("l_")
+        || lowered.contains("_l")
+        || clean.ends_with(".l")
+    {
         "l"
-    } else if lowered.starts_with("right") || lowered.contains("_r") || name.ends_with(".r") {
+    } else if lowered.starts_with("right")
+        || lowered.starts_with("r_")
+        || lowered.contains("_r")
+        || clean.ends_with(".r")
+    {
         "r"
     } else {
         "x"
     };
-    let norm = normalize_for_mapping(name);
-    // Strip Left/Right prefixes before synonym lookup (side is in the key):
+    let norm = normalize_for_mapping(&clean);
+    // Strip Left/Right/L/R prefixes before synonym lookup (side is in the key):
     // "rightarm.r" and "leftarm.l" canonicalize to "arm.r" / "arm.l".
     let stripped = norm
         .strip_prefix("left")
         .or_else(|| norm.strip_prefix("right"))
+        .or_else(|| {
+            if lowered.starts_with("l_") {
+                norm.strip_prefix('l')
+            } else if lowered.starts_with("r_") {
+                norm.strip_prefix('r')
+            } else {
+                None
+            }
+        })
         .unwrap_or(norm.as_str());
     let canon = synonym_of(stripped).unwrap_or(stripped);
     format!("{canon}.{side}")
@@ -270,5 +538,58 @@ mod tests {
         ] {
             assert_eq!(PoleMode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    #[test]
+    fn strip_and_replace_namespace_work() {
+        assert_eq!(strip_namespace("mixamorig:LeftArm"), "LeftArm");
+        assert_eq!(strip_namespace("Armature|Hips"), "Hips");
+        assert_eq!(strip_namespace("CC_Base_L_Clavicle"), "L_Clavicle");
+        let bones = vec!["mixamorig:Hips".to_string(), "Other".to_string()];
+        assert_eq!(
+            replace_namespace(&bones, "mixamorig:", ""),
+            vec!["Hips".to_string(), "Other".to_string()]
+        );
+    }
+
+    #[test]
+    fn auto_map_handles_namespaces_and_clavicles() {
+        let targets: Vec<String> = [
+            "root.x",
+            "shoulder.l",
+            "arm_stretch.l",
+            "shoulder.r",
+            "toes_01.l",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let sources: Vec<String> = [
+            "mixamorig:Hips",
+            "mixamorig:LeftShoulder",
+            "mixamorig:LeftArm",
+            "CC_Base_R_Clavicle",
+            "mixamorig:LeftToeBase",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (map, unmapped) = auto_map(&sources, &targets);
+        assert!(unmapped.is_empty(), "unexpected unmapped: {unmapped:?}");
+        assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn builtin_remap_presets_are_complete() {
+        for name in REMAP_PRESETS {
+            let entries = builtin_preset(name).unwrap();
+            assert!(entries.len() >= 20, "preset {name} too small");
+            let doc = preset_to_json(name).unwrap();
+            assert_eq!(
+                doc.get("schema").and_then(|x| x.as_str()),
+                Some("arpc.remap_preset")
+            );
+        }
+        assert!(builtin_preset("unknown_mocap").is_err());
     }
 }

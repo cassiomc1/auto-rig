@@ -1,0 +1,1545 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Universal Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0).
+//!
+//! Works with any MCP-compatible AI agent (Antigravity, Claude Code, Claude
+//! Desktop, Cursor, Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, Zed, ...).
+//! Std-only, zero external dependencies, instant startup.
+//!
+//! Protocol: JSON-RPC 2.0 line-delimited frames on stdin/stdout (also accepts
+//! `Content-Length:` framed input). Diagnostics go to stderr only.
+
+use crate::export_profiles;
+use crate::facial;
+use crate::gltf::{sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange};
+use crate::json::{self, Json};
+use crate::kinematics;
+use crate::mathx::Vec3;
+use crate::presets;
+use crate::quickrig;
+use crate::remap;
+use crate::rigdef::{FacialSettings, RigDef};
+use crate::skeleton;
+use crate::skin;
+use crate::smart::{self, Marker};
+use std::io::{self, BufRead, Write};
+use std::process::Command;
+
+pub const SERVER_NAME: &str = "arp-clone";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+
+fn obj(pairs: Vec<(&str, Json)>) -> Json {
+    Json::obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+fn vec3_json(v: Vec3) -> Json {
+    Json::Arr(vec![
+        Json::num(v.x as f64),
+        Json::num(v.y as f64),
+        Json::num(v.z as f64),
+    ])
+}
+
+fn parse_vec3(v: &Json, field: &str) -> Result<Vec3, String> {
+    let arr = v
+        .as_arr()
+        .ok_or_else(|| format!("'{field}' must be an array [x, y, z]"))?;
+    if arr.len() != 3 {
+        return Err(format!("'{field}' must have 3 numeric components"));
+    }
+    Ok(Vec3::new(
+        arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("'{field}[0]' must be a number"))? as f32,
+        arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("'{field}[1]' must be a number"))? as f32,
+        arr[2]
+            .as_f64()
+            .ok_or_else(|| format!("'{field}[2]' must be a number"))? as f32,
+    ))
+}
+
+fn load_rig_from_args(args: &Json) -> Result<RigDef, String> {
+    if let Some(rig_json) = args.get("rig_json") {
+        if let Some(s) = rig_json.as_str() {
+            return RigDef::from_json_str(s);
+        }
+        return RigDef::from_json(rig_json);
+    }
+    if let Some(path) = args.get("rig_path").and_then(|x| x.as_str()) {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read rig_path '{path}': {e}"))?;
+        return RigDef::from_json_str(&content);
+    }
+    if let Some(preset) = args.get("preset").and_then(|x| x.as_str()) {
+        let name = args
+            .get("character_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("character1");
+        return presets::by_name(preset, name);
+    }
+    Err("provide one of 'rig_json', 'rig_path', or 'preset'".into())
+}
+
+fn json_rpc_result(id: Json, result: Json) -> Json {
+    obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("id", id),
+        ("result", result),
+    ])
+}
+
+fn json_rpc_error(id: Json, code: i64, message: &str) -> Json {
+    obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("id", id),
+        (
+            "error",
+            obj(vec![
+                ("code", Json::num(code as f64)),
+                ("message", Json::s(message)),
+            ]),
+        ),
+    ])
+}
+
+fn tool_ok(payload: &Json) -> Json {
+    obj(vec![
+        (
+            "content",
+            Json::Arr(vec![obj(vec![
+                ("type", Json::s("text")),
+                ("text", Json::s(&json::stringify(payload))),
+            ])]),
+        ),
+        ("isError", Json::Bool(false)),
+    ])
+}
+
+fn tool_err(msg: &str) -> Json {
+    obj(vec![
+        (
+            "content",
+            Json::Arr(vec![obj(vec![
+                ("type", Json::s("text")),
+                ("text", Json::s(msg)),
+            ])]),
+        ),
+        ("isError", Json::Bool(true)),
+    ])
+}
+
+fn schema_obj(props: Vec<(&str, Json)>, required: &[&str]) -> Json {
+    let mut pairs = vec![
+        ("type", Json::s("object")),
+        ("properties", obj(props)),
+    ];
+    if !required.is_empty() {
+        pairs.push((
+            "required",
+            Json::Arr(required.iter().map(|s| Json::s(s)).collect()),
+        ));
+    }
+    obj(pairs)
+}
+
+fn prop_str(desc: &str) -> Json {
+    obj(vec![("type", Json::s("string")), ("description", Json::s(desc))])
+}
+
+fn prop_num(desc: &str) -> Json {
+    obj(vec![("type", Json::s("number")), ("description", Json::s(desc))])
+}
+
+fn prop_int(desc: &str) -> Json {
+    obj(vec![("type", Json::s("integer")), ("description", Json::s(desc))])
+}
+
+fn prop_bool(desc: &str) -> Json {
+    obj(vec![("type", Json::s("boolean")), ("description", Json::s(desc))])
+}
+
+fn prop_arr(desc: &str, item_type: &str) -> Json {
+    obj(vec![
+        ("type", Json::s("array")),
+        ("description", Json::s(desc)),
+        ("items", obj(vec![("type", Json::s(item_type))])),
+    ])
+}
+
+fn prop_vec3(desc: &str) -> Json {
+    obj(vec![
+        ("type", Json::s("array")),
+        ("description", Json::s(desc)),
+        ("items", obj(vec![("type", Json::s("number"))])),
+        ("minItems", Json::num(3.0)),
+        ("maxItems", Json::num(3.0)),
+    ])
+}
+
+fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
+    obj(vec![
+        ("name", Json::s(name)),
+        ("description", Json::s(description)),
+        ("inputSchema", input_schema),
+    ])
+}
+
+pub fn tools_list() -> Json {
+    let tools = vec![
+        tool_def(
+            "list_catalog",
+            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, universal), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
+            schema_obj(vec![], &[]),
+        ),
+        tool_def(
+            "generate_preset",
+            "Generate a validated RigDef JSON (schema arpc.rig v1) for a preset. Supports parameterized spine counts (1-64) for human rigs and optional saving to disk.",
+            schema_obj(
+                vec![
+                    ("preset", prop_str("Preset name: human | dog | horse | bird | empty")),
+                    ("character_name", prop_str("Character name (default: character1)")),
+                    ("spine_count", prop_int("Optional spine bone count 1..64 (human preset only)")),
+                    ("out_path", prop_str("Optional file path to write the RigDef JSON")),
+                ],
+                &["preset"],
+            ),
+        ),
+        tool_def(
+            "validate_rig",
+            "Validate a RigDef JSON (inline object/string or file path) against arpc.rig v1 rules (schema, bone lengths, parent hierarchy, naming).",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "derive_skeleton",
+            "Run Match-to-Rig derivation on a RigDef (or preset), returning deform bones, control bones, IK definitions, bone collections, bendy/additive/kilt/spline/breast metadata, and picker layout (arpc.skeleton JSON).",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Or derive directly from a built-in preset name")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    ("out_path", prop_str("Optional file path to write the derived skeleton JSON")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "solve_smart_markers",
+            "Deterministically solve reference bone positions from Smart 3D markers (no AI). Supports optional X-mirroring (.l -> .r) and saving the solved RigDef.",
+            schema_obj(
+                vec![
+                    ("preset", prop_str("Base template preset (default: human)")),
+                    ("character_name", prop_str("Character name (default: character1)")),
+                    ("mirror", prop_bool("Mirror .l markers to .r before solving (default: false)")),
+                    (
+                        "markers",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("List of marker objects: {joint, position:[x,y,z], normal?:[x,y,z], depth?:number, locked?:bool}")),
+                        ]),
+                    ),
+                    ("out_path", prop_str("Optional file path to write the solved RigDef JSON")),
+                ],
+                &["markers"],
+            ),
+        ),
+        tool_def(
+            "detect_fingers",
+            "Deterministic Voxel Centroid finger detection from 3D hand-surface points (no AI). Returns detected fingers with centroid, tip, direction, voxel_count, and is_thumb.",
+            schema_obj(
+                vec![
+                    (
+                        "points",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Array of [x, y, z] 3D surface points on the hand")),
+                        ]),
+                    ),
+                    ("voxel_size", prop_num("Voxel grid resolution in meters (default: 0.008)")),
+                    ("origin", prop_vec3("Wrist/palm origin [x, y, z] (default: [0,0,0])")),
+                ],
+                &["points"],
+            ),
+        ),
+        tool_def(
+            "derive_facial_rig",
+            "Derive facial rig bones and shape keys for a RigDef with selectable mode (BONES, SHAPE_KEYS, MIXED) and per-feature toggles.",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Or use a built-in preset (default: human)")),
+                    ("mode", prop_str("BONES | SHAPE_KEYS | MIXED (default: MIXED)")),
+                    (
+                        "features",
+                        prop_arr(
+                            "Enabled facial features (Eyebrows, Eyes, Ears, Nose, Lips, Tongue, Teeth, Chin)",
+                            "string",
+                        ),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "clean_skin_weights",
+            "Clean, limit to max_influences (default 4 for game engines), and normalize per-vertex skin weights.",
+            schema_obj(
+                vec![
+                    (
+                        "weights",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Array of vertices; each vertex is an array of [bone_name, weight] pairs")),
+                        ]),
+                    ),
+                    ("threshold", prop_num("Minimum weight threshold to keep before limiting (default: 0.001)")),
+                    ("max_influences", prop_int("Maximum bone influences per vertex (default: 4)")),
+                ],
+                &["weights"],
+            ),
+        ),
+        tool_def(
+            "solve_two_bone_ik",
+            "Analytically solve 2-bone IK joint position with optional Soft IK target compression.",
+            schema_obj(
+                vec![
+                    ("root", prop_vec3("Chain root position [x, y, z]")),
+                    ("target", prop_vec3("Requested IK target position [x, y, z]")),
+                    ("pole", prop_vec3("Pole vector target position [x, y, z]")),
+                    ("len1", prop_num("Upper bone length")),
+                    ("len2", prop_num("Lower bone length")),
+                    ("softness", prop_num("Soft IK factor 0.0..0.95 (default: 0.0 = hard IK)")),
+                ],
+                &["root", "target", "pole", "len1", "len2"],
+            ),
+        ),
+        tool_def(
+            "auto_map_retarget",
+            "Auto-map source skeleton bone names onto target skeleton bones (with automatic Mixamo/CC4/Bip01/Armature| namespace stripping and synonym matching), or load a built-in remap preset.",
+            schema_obj(
+                vec![
+                    ("preset", prop_str("Optional built-in remap preset: mixamo | rokoko | xsens | ue5_mannequin | unity_humanoid | cc4")),
+                    ("source_bones", prop_arr("Source skeleton bone names (required when preset is not set)", "string")),
+                    ("target_bones", prop_arr("Target skeleton bone names (defaults to human deform bones if omitted)", "string")),
+                    ("strip_prefix", prop_str("Optional custom namespace prefix to strip from source_bones")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "analyze_quickrig",
+            "Analyze an existing external skeleton's bone list (Mixamo, UE5, CC4, generic) for Quick Rig conversion: maps deform names, detects limbs, reports orphans, and determines twist scheme.",
+            schema_obj(
+                vec![("bones", prop_arr("List of bone names from the external armature", "string"))],
+                &["bones"],
+            ),
+        ),
+        tool_def(
+            "get_export_profile",
+            "Return an export profile JSON (schema arpc.export v1) and optionally preview how a list of bone names will be renamed under that profile.",
+            schema_obj(
+                vec![
+                    ("profile", prop_str("Profile name: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
+                    ("preview_bones", prop_arr("Optional bone names to preview profile renaming", "string")),
+                ],
+                &["profile"],
+            ),
+        ),
+        tool_def(
+            "export_skeleton_glb",
+            "Export a RigDef (or preset) to a glTF 2.0 skeleton .glb plus a .manifest.json sidecar for DuMalEngine, lampiao, Unity, UE5, Godot, or Universal.",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Or export directly from a built-in preset name")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    ("profile", prop_str("Export profile (default: dumal_gltf)")),
+                    ("out_path", prop_str("Output .glb file path")),
+                    (
+                        "actions",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Optional action ranges [{name, frame_start, frame_end}] for the sidecar manifest")),
+                        ]),
+                    ),
+                ],
+                &["out_path"],
+            ),
+        ),
+        tool_def(
+            "validate_glb",
+            "Structurally validate a .glb file on disk (GLB 2.0 header, chunks, JSON, skins, leaked control/ref/mch bones, and optional strict lampiao LINEAR interpolation check).",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Path to the .glb file to validate")),
+                    ("strict_lampiao", prop_bool("Enforce LINEAR interpolation on all animation samplers (default: false)")),
+                ],
+                &["glb_path"],
+            ),
+        ),
+        tool_def(
+            "blender_run_pipeline",
+            "Optional headless Blender bridge: if 'blender' is installed on the host, builds a live rig from a preset (or optional input mesh), binds with heat/voxel skinning, and exports a full skinned GLB/FBX with optional baked animations.",
+            schema_obj(
+                vec![
+                    ("preset", prop_str("Rig preset: human | dog | horse | bird | empty (default: human)")),
+                    ("profile", prop_str("Export profile: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal (default: dumal_gltf)")),
+                    ("out_path", prop_str("Output .glb or .fbx file path")),
+                    ("input_mesh", prop_str("Optional .glb/.gltf/.fbx/.obj mesh path to import and auto-bind (uses procedural character if omitted)")),
+                    ("spine_count", prop_int("Optional spine count 1..64 for human preset")),
+                    ("bake", prop_bool("Bake animation during export (default: false)")),
+                    ("root_motion", prop_bool("Extract root motion onto armature object (default: false)")),
+                    ("blender_bin", prop_str("Optional path to blender binary (default: 'blender' on PATH)")),
+                ],
+                &["out_path"],
+            ),
+        ),
+    ];
+    obj(vec![("tools", Json::Arr(tools))])
+}
+
+pub fn resources_list() -> Json {
+    let mut resources = vec![obj(vec![
+        ("uri", Json::s("arp://catalog")),
+        ("name", Json::s("Auto-Rig Catalog")),
+        (
+            "description",
+            Json::s("All built-in rig presets, export profiles, and remap presets"),
+        ),
+        ("mimeType", Json::s("application/json")),
+    ])];
+    for p in presets::PRESET_NAMES {
+        resources.push(obj(vec![
+            ("uri", Json::s(&format!("arp://preset/{p}"))),
+            ("name", Json::s(&format!("Preset: {p}"))),
+            (
+                "description",
+                Json::s(&format!("Built-in RigDef JSON (arpc.rig v1) for '{p}'")),
+            ),
+            ("mimeType", Json::s("application/json")),
+        ]));
+    }
+    for prof in export_profiles::PROFILE_NAMES {
+        resources.push(obj(vec![
+            ("uri", Json::s(&format!("arp://profile/{prof}"))),
+            ("name", Json::s(&format!("Export Profile: {prof}"))),
+            (
+                "description",
+                Json::s(&format!("Built-in ExportProfile JSON for '{prof}'")),
+            ),
+            ("mimeType", Json::s("application/json")),
+        ]));
+    }
+    for rp in remap::REMAP_PRESETS {
+        resources.push(obj(vec![
+            ("uri", Json::s(&format!("arp://remap-preset/{rp}"))),
+            ("name", Json::s(&format!("Remap Preset: {rp}"))),
+            (
+                "description",
+                Json::s(&format!("Built-in retarget bone map preset for '{rp}'")),
+            ),
+            ("mimeType", Json::s("application/json")),
+        ]));
+    }
+    obj(vec![("resources", Json::Arr(resources))])
+}
+
+pub fn read_resource(uri: &str) -> Result<Json, String> {
+    let body = if uri == "arp://catalog" {
+        catalog_json()
+    } else if let Some(p) = uri.strip_prefix("arp://preset/") {
+        presets::by_name(p, "character1")?.to_json()
+    } else if let Some(prof) = uri.strip_prefix("arp://profile/") {
+        export_profiles::builtin(prof)?.to_json()
+    } else if let Some(rp) = uri.strip_prefix("arp://remap-preset/") {
+        remap::preset_to_json(rp)?
+    } else {
+        return Err(format!("unknown resource URI '{uri}'"));
+    };
+    Ok(obj(vec![(
+        "contents",
+        Json::Arr(vec![obj(vec![
+            ("uri", Json::s(uri)),
+            ("mimeType", Json::s("application/json")),
+            ("text", Json::s(&json::stringify(&body))),
+        ])]),
+    )]))
+}
+
+pub fn prompts_list() -> Json {
+    let prompts = vec![
+        obj(vec![
+            ("name", Json::s("rig_character")),
+            (
+                "description",
+                Json::s("Guided end-to-end workflow to rig a character, derive deform/control bones, export for a target engine, and validate the GLB."),
+            ),
+            (
+                "arguments",
+                Json::Arr(vec![
+                    obj(vec![
+                        ("name", Json::s("preset")),
+                        ("description", Json::s("human | dog | horse | bird | empty")),
+                        ("required", Json::Bool(false)),
+                    ]),
+                    obj(vec![
+                        ("name", Json::s("profile")),
+                        ("description", Json::s("dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
+                        ("required", Json::Bool(false)),
+                    ]),
+                ]),
+            ),
+        ]),
+        obj(vec![
+            ("name", Json::s("retarget_mocap")),
+            (
+                "description",
+                Json::s("Guided workflow to map and retarget mocap animations (Mixamo, Rokoko, XSens, UE5, CC4) onto an arp-clone rig."),
+            ),
+            (
+                "arguments",
+                Json::Arr(vec![obj(vec![
+                    ("name", Json::s("source")),
+                    ("description", Json::s("mixamo | rokoko | xsens | ue5_mannequin | unity_humanoid | cc4")),
+                    ("required", Json::Bool(false)),
+                ])]),
+            ),
+        ]),
+        obj(vec![
+            ("name", Json::s("quickrig_convert")),
+            (
+                "description",
+                Json::s("Guided workflow to analyze an external armature's bone list and convert or preserve it as an arp-clone rig."),
+            ),
+            ("arguments", Json::Arr(vec![])),
+        ]),
+    ];
+    obj(vec![("prompts", Json::Arr(prompts))])
+}
+
+pub fn get_prompt(name: &str, args: &Json) -> Result<Json, String> {
+    let text = match name {
+        "rig_character" => {
+            let preset = args
+                .get("preset")
+                .and_then(|x| x.as_str())
+                .unwrap_or("human");
+            let profile = args
+                .get("profile")
+                .and_then(|x| x.as_str())
+                .unwrap_or("dumal_gltf");
+            format!(
+                "Rig a '{preset}' character for export profile '{profile}' using arp-clone MCP tools:\n\
+                 1. Call `generate_preset` with preset='{preset}' (and optional spine_count).\n\
+                 2. If you have 3D joint coordinates, call `solve_smart_markers` (mirror=true for symmetric characters).\n\
+                 3. Call `validate_rig` to verify the RigDef.\n\
+                 4. Call `derive_skeleton` to inspect deform bones, controls, IK chains, and collections.\n\
+                 5. Call `export_skeleton_glb` (or `blender_run_pipeline` if Blender is available for mesh skinning) with profile='{profile}'.\n\
+                 6. Call `validate_glb` on the resulting .glb (set strict_lampiao=true for lampiao_gltf)."
+            )
+        }
+        "retarget_mocap" => {
+            let source = args
+                .get("source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("mixamo");
+            format!(
+                "Retarget '{source}' motion capture onto an arp-clone rig:\n\
+                 1. Call `auto_map_retarget` with preset='{source}' (or pass `source_bones` directly for automatic namespace stripping + synonym matching).\n\
+                 2. Review any unmapped bones and decide whether to treat them as `cc_` custom bones or ignore them.\n\
+                 3. Export the target skeleton with `export_skeleton_glb` or `blender_run_pipeline`."
+            )
+        }
+        "quickrig_convert" => {
+            "Convert an external skeleton to arp-clone:\n\
+             1. Extract the bone name list from the source armature.\n\
+             2. Call `analyze_quickrig` with `bones` to inspect mapped deform bones, detected limbs, orphans, and twist scheme.\n\
+             3. Use the mapping to rename vertex groups (Convert mode) or drive the existing skeleton (Preserve mode)."
+                .to_string()
+        }
+        other => return Err(format!("unknown prompt '{other}'")),
+    };
+    Ok(obj(vec![
+        ("description", Json::s(name)),
+        (
+            "messages",
+            Json::Arr(vec![obj(vec![
+                ("role", Json::s("user")),
+                (
+                    "content",
+                    obj(vec![("type", Json::s("text")), ("text", Json::s(&text))]),
+                ),
+            ])]),
+        ),
+    ]))
+}
+
+fn catalog_json() -> Json {
+    obj(vec![
+        ("server", Json::s(SERVER_NAME)),
+        ("version", Json::s(SERVER_VERSION)),
+        (
+            "presets",
+            Json::Arr(presets::PRESET_NAMES.iter().map(|s| Json::s(s)).collect()),
+        ),
+        (
+            "export_profiles",
+            Json::Arr(
+                export_profiles::PROFILE_NAMES
+                    .iter()
+                    .map(|s| Json::s(s))
+                    .collect(),
+            ),
+        ),
+        (
+            "remap_presets",
+            Json::Arr(remap::REMAP_PRESETS.iter().map(|s| Json::s(s)).collect()),
+        ),
+    ])
+}
+
+pub fn call_tool(name: &str, args: &Json) -> Json {
+    match dispatch_tool(name, args) {
+        Ok(val) => tool_ok(&val),
+        Err(err) => tool_err(&err),
+    }
+}
+
+fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
+    match name {
+        "list_catalog" => Ok(catalog_json()),
+
+        "generate_preset" => {
+            let preset = args
+                .get("preset")
+                .and_then(|x| x.as_str())
+                .ok_or("missing required argument 'preset'")?;
+            let char_name = args
+                .get("character_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("character1");
+            let rig = if preset == "human" {
+                if let Some(sc) = args.get("spine_count").and_then(|x| x.as_f64()) {
+                    presets::human_with_spine_count(char_name, (sc as usize).clamp(1, 64))
+                } else {
+                    presets::human(char_name)
+                }
+            } else {
+                presets::by_name(preset, char_name)?
+            };
+            let errors = rig.validate();
+            if !errors.is_empty() {
+                return Err(format!("generated preset invalid: {}", errors.join("; ")));
+            }
+            if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
+                std::fs::write(out, rig.to_json_string())
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(rig.to_json())
+        }
+
+        "validate_rig" => {
+            let rig = load_rig_from_args(args)?;
+            let errors = rig.validate();
+            Ok(obj(vec![
+                ("valid", Json::Bool(errors.is_empty())),
+                ("name", Json::s(&rig.name)),
+                ("preset", Json::s(&rig.preset)),
+                ("reference_bone_count", Json::num(rig.bones.len() as f64)),
+                ("limb_count", Json::num(rig.limbs.len() as f64)),
+                (
+                    "errors",
+                    Json::Arr(errors.iter().map(|e| Json::s(e)).collect()),
+                ),
+            ]))
+        }
+
+        "derive_skeleton" => {
+            let rig = load_rig_from_args(args)?;
+            let doc = skeleton::skeleton_json(&rig);
+            if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
+                std::fs::write(out, json::stringify(&doc))
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(doc)
+        }
+
+        "solve_smart_markers" => {
+            let preset_name = args
+                .get("preset")
+                .and_then(|x| x.as_str())
+                .unwrap_or("human");
+            let char_name = args
+                .get("character_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("character1");
+            let mirror = args
+                .get("mirror")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let arr = args
+                .get("markers")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'markers'")?;
+            let mut markers = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let joint = item
+                    .get("joint")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| format!("markers[{i}] missing 'joint'"))?;
+                let pos = item
+                    .get("position")
+                    .ok_or_else(|| format!("markers[{i}] missing 'position'"))?;
+                let mut m = Marker::new(joint, parse_vec3(pos, "position")?);
+                if let Some(n) = item.get("normal") {
+                    m.normal = parse_vec3(n, "normal")?;
+                }
+                m.depth = item.get("depth").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                m.locked = item
+                    .get("locked")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                markers.push(m);
+            }
+            if mirror {
+                markers = smart::mirror_markers(&markers);
+            }
+            let template = presets::by_name(preset_name, char_name)?;
+            let solved = smart::solve_body(&template, &markers);
+            if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
+                std::fs::write(out, solved.to_json_string())
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(solved.to_json())
+        }
+
+        "detect_fingers" => {
+            let arr = args
+                .get("points")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'points'")?;
+            let voxel = args
+                .get("voxel_size")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.008) as f32;
+            let origin = match args.get("origin") {
+                Some(v) => parse_vec3(v, "origin")?,
+                None => Vec3::new(0.0, 0.0, 0.0),
+            };
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+            }
+            let fingers = smart::detect_fingers(&pts, voxel, origin);
+            Ok(obj(vec![
+                ("finger_count", Json::num(fingers.len() as f64)),
+                (
+                    "fingers",
+                    Json::Arr(
+                        fingers
+                            .iter()
+                            .map(|f| {
+                                obj(vec![
+                                    ("centroid", vec3_json(f.centroid)),
+                                    ("tip", vec3_json(f.tip)),
+                                    ("direction", vec3_json(f.direction)),
+                                    ("voxel_count", Json::num(f.voxel_count as f64)),
+                                    ("is_thumb", Json::Bool(f.is_thumb)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]))
+        }
+
+        "derive_facial_rig" => {
+            let rig = if args.get("rig_json").is_none()
+                && args.get("rig_path").is_none()
+                && args.get("preset").is_none()
+            {
+                presets::human("character1")
+            } else {
+                load_rig_from_args(args)?
+            };
+            let mode = args
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .unwrap_or("MIXED")
+                .to_string();
+            let features = match args.get("features").and_then(|x| x.as_arr()) {
+                Some(arr) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect(),
+                None => rig.facial.features.clone(),
+            };
+            let settings = FacialSettings {
+                enabled: true,
+                mode: mode.clone(),
+                features,
+            };
+            let bones = facial::derive_facial_bones(&rig, &settings);
+            let shape_keys = facial::facial_shape_keys(&settings);
+            Ok(obj(vec![
+                ("mode", Json::s(&mode)),
+                ("bone_count", Json::num(bones.len() as f64)),
+                (
+                    "bones",
+                    Json::Arr(
+                        bones
+                            .iter()
+                            .map(|b| {
+                                obj(vec![
+                                    ("name", Json::s(&b.name)),
+                                    (
+                                        "parent",
+                                        b.parent.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                    ),
+                                    ("head", vec3_json(b.head)),
+                                    ("tail", vec3_json(b.tail)),
+                                    ("use_deform", Json::Bool(b.use_deform)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "shape_keys",
+                    Json::Arr(shape_keys.iter().map(|s| Json::s(s)).collect()),
+                ),
+            ]))
+        }
+
+        "clean_skin_weights" => {
+            let arr = args
+                .get("weights")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'weights'")?;
+            let threshold = args
+                .get("threshold")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.001) as f32;
+            let max_inf = args
+                .get("max_influences")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(4.0) as usize;
+            let mut out = Vec::with_capacity(arr.len());
+            for (vi, vert) in arr.iter().enumerate() {
+                let pairs = vert
+                    .as_arr()
+                    .ok_or_else(|| format!("weights[{vi}] must be an array of [bone, weight]"))?;
+                let mut vw: skin::VertexWeights = Vec::with_capacity(pairs.len());
+                for p in pairs {
+                    let pa = p
+                        .as_arr()
+                        .ok_or_else(|| format!("weights[{vi}] entry must be [bone, weight]"))?;
+                    if pa.len() != 2 {
+                        return Err(format!("weights[{vi}] entry must have 2 items"));
+                    }
+                    let b = pa[0].as_str().ok_or("bone name must be string")?;
+                    let w = pa[1].as_f64().ok_or("weight must be number")? as f32;
+                    vw.push((b.to_string(), w));
+                }
+                let cleaned = skin::clean(&vw, threshold);
+                let limited = skin::limit_total(&cleaned, max_inf);
+                out.push(Json::Arr(
+                    limited
+                        .into_iter()
+                        .map(|(b, w)| Json::Arr(vec![Json::s(&b), Json::num(w as f64)]))
+                        .collect(),
+                ));
+            }
+            Ok(obj(vec![
+                ("vertex_count", Json::num(out.len() as f64)),
+                ("max_influences", Json::num(max_inf as f64)),
+                ("weights", Json::Arr(out)),
+            ]))
+        }
+
+        "solve_two_bone_ik" => {
+            let root = parse_vec3(
+                args.get("root").ok_or("missing 'root'")?,
+                "root",
+            )?;
+            let target = parse_vec3(
+                args.get("target").ok_or("missing 'target'")?,
+                "target",
+            )?;
+            let pole = parse_vec3(
+                args.get("pole").ok_or("missing 'pole'")?,
+                "pole",
+            )?;
+            let len1 = args
+                .get("len1")
+                .and_then(|x| x.as_f64())
+                .ok_or("missing 'len1'")? as f32;
+            let len2 = args
+                .get("len2")
+                .and_then(|x| x.as_f64())
+                .ok_or("missing 'len2'")? as f32;
+            let softness = args
+                .get("softness")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as f32;
+            let eff_target = kinematics::soft_ik_adjust(root, target, len1 + len2, softness);
+            let joint = kinematics::two_bone_ik(root, pole, eff_target, len1, len2)
+                .ok_or("degenerate IK configuration")?;
+            Ok(obj(vec![
+                ("effective_target", vec3_json(eff_target)),
+                ("joint", vec3_json(joint)),
+                ("upper_length", Json::num((joint - root).length() as f64)),
+                (
+                    "lower_length",
+                    Json::num((eff_target - joint).length() as f64),
+                ),
+            ]))
+        }
+
+        "auto_map_retarget" => {
+            if let Some(preset) = args.get("preset").and_then(|x| x.as_str()) {
+                return remap::preset_to_json(preset);
+            }
+            let src_arr = args
+                .get("source_bones")
+                .and_then(|x| x.as_arr())
+                .ok_or("provide 'preset' or 'source_bones'")?;
+            let mut sources: Vec<String> = src_arr
+                .iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect();
+            if let Some(prefix) = args.get("strip_prefix").and_then(|x| x.as_str()) {
+                sources = remap::replace_namespace(&sources, prefix, "");
+            }
+            let targets: Vec<String> = match args.get("target_bones").and_then(|x| x.as_arr()) {
+                Some(arr) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect(),
+                None => skeleton::derive_deform_bones(&presets::human("character1"))
+                    .into_iter()
+                    .map(|b| b.name)
+                    .collect(),
+            };
+            let (mapping, unmapped) = remap::auto_map(&sources, &targets);
+            Ok(obj(vec![
+                ("mapped_count", Json::num(mapping.len() as f64)),
+                ("unmapped_count", Json::num(unmapped.len() as f64)),
+                (
+                    "mapping",
+                    Json::Arr(
+                        mapping
+                            .iter()
+                            .map(|e| {
+                                obj(vec![
+                                    ("source", Json::s(&e.source)),
+                                    ("target", Json::s(&e.target)),
+                                    ("heuristic", Json::Bool(e.heuristic)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "unmapped",
+                    Json::Arr(unmapped.iter().map(|s| Json::s(s)).collect()),
+                ),
+            ]))
+        }
+
+        "analyze_quickrig" => {
+            let arr = args
+                .get("bones")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'bones'")?;
+            let bones: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect();
+            let report = quickrig::analyze(&bones);
+            Ok(obj(vec![
+                (
+                    "mapped",
+                    Json::Arr(
+                        report
+                            .mapped
+                            .iter()
+                            .map(|(a, b)| {
+                                obj(vec![("source", Json::s(a)), ("target", Json::s(b))])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "orphans",
+                    Json::Arr(report.orphans.iter().map(|s| Json::s(s)).collect()),
+                ),
+                (
+                    "limbs_detected",
+                    Json::Arr(report.limbs_detected.iter().map(|s| Json::s(s)).collect()),
+                ),
+                (
+                    "twist_scheme",
+                    Json::Arr(
+                        report
+                            .twist_scheme
+                            .iter()
+                            .map(|(a, b)| obj(vec![("limb", Json::s(a)), ("scheme", Json::s(b))]))
+                            .collect(),
+                    ),
+                ),
+            ]))
+        }
+
+        "get_export_profile" => {
+            let pname = args
+                .get("profile")
+                .and_then(|x| x.as_str())
+                .ok_or("missing required argument 'profile'")?;
+            let profile = export_profiles::builtin(pname)?;
+            let mut pairs = vec![("profile", profile.to_json())];
+            if let Some(arr) = args.get("preview_bones").and_then(|x| x.as_arr()) {
+                let renamed: Vec<Json> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|b| {
+                        obj(vec![
+                            ("source", Json::s(b)),
+                            (
+                                "exported",
+                                Json::s(&export_profiles::rename_for_profile(&profile, b)),
+                            ),
+                        ])
+                    })
+                    .collect();
+                pairs.push(("renamed_preview", Json::Arr(renamed)));
+            }
+            Ok(obj(pairs))
+        }
+
+        "export_skeleton_glb" => {
+            let rig = load_rig_from_args(args)?;
+            let errs = rig.validate();
+            if !errs.is_empty() {
+                return Err(format!("rig invalid: {}", errs.join("; ")));
+            }
+            let pname = args
+                .get("profile")
+                .and_then(|x| x.as_str())
+                .unwrap_or("dumal_gltf");
+            let profile = export_profiles::builtin(pname)?;
+            let out_path = args
+                .get("out_path")
+                .and_then(|x| x.as_str())
+                .ok_or("missing required argument 'out_path'")?;
+            let glb = skeleton_glb(&rig, &profile);
+            std::fs::write(out_path, &glb)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            let mut actions = Vec::new();
+            if let Some(arr) = args.get("actions").and_then(|x| x.as_arr()) {
+                for a in arr {
+                    if let Some(aname) = a.get("name").and_then(|x| x.as_str()) {
+                        actions.push(ActionRange {
+                            name: aname.to_string(),
+                            frame_start: a
+                                .get("frame_start")
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(0.0) as i64,
+                            frame_end: a.get("frame_end").and_then(|x| x.as_f64()).unwrap_or(0.0)
+                                as i64,
+                        });
+                    }
+                }
+            }
+            let file_name = out_path.rsplit('/').next().unwrap_or(out_path);
+            let manifest = sidecar_manifest(&rig, &profile, &actions, file_name);
+            let manifest_path = format!(
+                "{}.manifest.json",
+                out_path.strip_suffix(".glb").unwrap_or(out_path)
+            );
+            std::fs::write(&manifest_path, json::stringify(&manifest))
+                .map_err(|e| format!("cannot write '{manifest_path}': {e}"))?;
+            Ok(obj(vec![
+                ("glb_path", Json::s(out_path)),
+                ("manifest_path", Json::s(&manifest_path)),
+                ("byte_length", Json::num(glb.len() as f64)),
+                ("profile", Json::s(&profile.name)),
+                ("manifest", manifest),
+            ]))
+        }
+
+        "validate_glb" => {
+            let path = args
+                .get("glb_path")
+                .and_then(|x| x.as_str())
+                .ok_or("missing required argument 'glb_path'")?;
+            let strict = args
+                .get("strict_lampiao")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let data =
+                std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            Ok(validate_glb_bytes(&data, strict).to_json())
+        }
+
+        "blender_run_pipeline" => run_blender_pipeline(args),
+
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+fn run_blender_pipeline(args: &Json) -> Result<Json, String> {
+    let preset = args
+        .get("preset")
+        .and_then(|x| x.as_str())
+        .unwrap_or("human");
+    let profile = args
+        .get("profile")
+        .and_then(|x| x.as_str())
+        .unwrap_or("dumal_gltf");
+    let out_path = args
+        .get("out_path")
+        .and_then(|x| x.as_str())
+        .ok_or("missing required argument 'out_path'")?;
+    let input_mesh = args.get("input_mesh").and_then(|x| x.as_str()).unwrap_or("");
+    let spine_count = args
+        .get("spine_count")
+        .and_then(|x| x.as_f64())
+        .map(|n| (n as usize).clamp(1, 64))
+        .unwrap_or(3);
+    let bake = args.get("bake").and_then(|x| x.as_bool()).unwrap_or(false);
+    let root_motion = args
+        .get("root_motion")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let blender_bin = args
+        .get("blender_bin")
+        .and_then(|x| x.as_str())
+        .unwrap_or("blender");
+
+    // Validate preset & profile upfront.
+    presets::by_name(preset, "character1")?;
+    let prof = export_profiles::builtin(profile)?;
+
+    // Locate the `blender/` directory relative to cwd or executable.
+    let blender_dir = find_blender_addon_dir().ok_or(
+        "could not locate 'blender/arp_host' directory relative to current working directory or binary",
+    )?;
+
+    let py = format!(
+        r#"import os, sys, bpy
+sys.path.insert(0, {blender_dir:?})
+import arp_host
+from arp_host import build, skin_ops, export_ops
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+preset = {preset:?}
+if preset == "human" and {spine_count} != 3:
+    arm = build.create_reference_armature(f"human_spine{{{spine_count}}}")
+else:
+    arm = build.create_reference_armature(preset)
+build.match_to_rig(arm)
+
+meshes = []
+inp = {input_mesh:?}
+if inp:
+    ext = os.path.splitext(inp)[1].lower()
+    before = set(bpy.data.objects)
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=inp)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=inp)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=inp)
+    meshes = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+else:
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35, location=(0.0, 0.0, 1.0))
+    m = bpy.context.active_object
+    m.name = "character_mesh"
+    meshes = [m]
+
+if meshes:
+    skin_ops.bind_heat(arm, meshes)
+
+export_ops.export_character(
+    arm, meshes, {profile:?}, {rig_type:?}, {out_path:?},
+    bake={bake_py}, root_motion={rm_py}
+)
+print("ARP_MCP_BLENDER_OK")
+"#,
+        blender_dir = blender_dir,
+        preset = preset,
+        spine_count = spine_count,
+        input_mesh = input_mesh,
+        profile = profile,
+        rig_type = prof.rig_type,
+        out_path = out_path,
+        bake_py = if bake { "True" } else { "False" },
+        rm_py = if root_motion { "True" } else { "False" },
+    );
+
+    let output = Command::new(blender_bin)
+        .args(["--background", "--factory-startup", "--python-expr", &py])
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to launch '{blender_bin}': {e}. Install Blender 4.2+ or pass 'blender_bin'."
+            )
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() || !stdout.contains("ARP_MCP_BLENDER_OK") {
+        return Err(format!(
+            "blender pipeline failed (status {:?}):\nstderr: {}\nstdout: {}",
+            output.status.code(),
+            stderr,
+            stdout
+        ));
+    }
+    Ok(obj(vec![
+        ("status", Json::s("ok")),
+        ("out_path", Json::s(out_path)),
+        ("preset", Json::s(preset)),
+        ("profile", Json::s(profile)),
+    ]))
+}
+
+fn find_blender_addon_dir() -> Option<String> {
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join("blender");
+        if candidate.join("arp_host").is_dir() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor.join("blender");
+            if candidate.join("arp_host").is_dir() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Handle a single decoded JSON-RPC 2.0 request. Returns `None` for
+/// notifications (requests without an `id`).
+pub fn handle_request(req: &Json) -> Option<Json> {
+    let id = req.get("id").cloned();
+    let method = match req.get("method").and_then(|x| x.as_str()) {
+        Some(m) => m,
+        None => {
+            return id.map(|i| json_rpc_error(i, -32600, "Invalid Request: missing 'method'"));
+        }
+    };
+    let params = req
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Json::obj(vec![]));
+
+    // Notifications (no id) must not produce a response.
+    let id = id?;
+
+    let response = match method {
+        "initialize" => {
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(|x| x.as_str())
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let proto = match client_ver {
+                "2025-03-26" | "2024-11-05" => client_ver,
+                _ => DEFAULT_PROTOCOL_VERSION,
+            };
+            json_rpc_result(
+                id,
+                obj(vec![
+                    ("protocolVersion", Json::s(proto)),
+                    (
+                        "capabilities",
+                        obj(vec![
+                            ("tools", obj(vec![("listChanged", Json::Bool(false))])),
+                            (
+                                "resources",
+                                obj(vec![
+                                    ("subscribe", Json::Bool(false)),
+                                    ("listChanged", Json::Bool(false)),
+                                ]),
+                            ),
+                            ("prompts", obj(vec![("listChanged", Json::Bool(false))])),
+                        ]),
+                    ),
+                    (
+                        "serverInfo",
+                        obj(vec![
+                            ("name", Json::s(SERVER_NAME)),
+                            ("version", Json::s(SERVER_VERSION)),
+                        ]),
+                    ),
+                    (
+                        "instructions",
+                        Json::s(
+                            "Clean-room Auto-Rig Pro compatible core (Rust, std-only). Use list_catalog, generate_preset, solve_smart_markers, derive_skeleton, auto_map_retarget, analyze_quickrig, export_skeleton_glb, validate_glb, and optional blender_run_pipeline.",
+                        ),
+                    ),
+                ]),
+            )
+        }
+        "ping" => json_rpc_result(id, obj(vec![])),
+        "tools/list" => json_rpc_result(id, tools_list()),
+        "tools/call" => {
+            let tname = match params.get("name").and_then(|x| x.as_str()) {
+                Some(n) => n,
+                None => return Some(json_rpc_error(id, -32602, "missing tool 'name'")),
+            };
+            let targs = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| Json::obj(vec![]));
+            json_rpc_result(id, call_tool(tname, &targs))
+        }
+        "resources/list" => json_rpc_result(id, resources_list()),
+        "resources/read" => {
+            let uri = match params.get("uri").and_then(|x| x.as_str()) {
+                Some(u) => u,
+                None => return Some(json_rpc_error(id, -32602, "missing resource 'uri'")),
+            };
+            match read_resource(uri) {
+                Ok(res) => json_rpc_result(id, res),
+                Err(e) => json_rpc_error(id, -32002, &e),
+            }
+        }
+        "prompts/list" => json_rpc_result(id, prompts_list()),
+        "prompts/get" => {
+            let pname = match params.get("name").and_then(|x| x.as_str()) {
+                Some(n) => n,
+                None => return Some(json_rpc_error(id, -32602, "missing prompt 'name'")),
+            };
+            let pargs = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| Json::obj(vec![]));
+            match get_prompt(pname, &pargs) {
+                Ok(res) => json_rpc_result(id, res),
+                Err(e) => json_rpc_error(id, -32602, &e),
+            }
+        }
+        other => json_rpc_error(id, -32601, &format!("method not found: '{other}'")),
+    };
+    Some(response)
+}
+
+/// Run the MCP server on stdin/stdout until EOF.
+pub fn run_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Support optional LSP-style Content-Length framing in addition to NDJSON.
+        let payload = if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            let len: usize = rest.trim().parse().unwrap_or(0);
+            // Consume remaining headers up to blank line.
+            loop {
+                line.clear();
+                let hn = reader.read_line(&mut line)?;
+                if hn == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; len];
+            io::Read::read_exact(&mut reader, &mut buf)?;
+            String::from_utf8_lossy(&buf).to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        let response = match json::parse(&payload) {
+            Ok(req) => handle_request(&req),
+            Err(e) => Some(json_rpc_error(
+                Json::Null,
+                -32700,
+                &format!("Parse error: {e}"),
+            )),
+        };
+
+        if let Some(resp) = response {
+            let encoded = json::stringify_compact(&resp);
+            writeln!(writer, "{encoded}")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(id: i64, method: &str, params: Json) -> Json {
+        obj(vec![
+            ("jsonrpc", Json::s("2.0")),
+            ("id", Json::num(id as f64)),
+            ("method", Json::s(method)),
+            ("params", params),
+        ])
+    }
+
+    #[test]
+    fn initialize_and_ping() {
+        let resp = handle_request(&rpc(
+            1,
+            "initialize",
+            obj(vec![("protocolVersion", Json::s("2025-03-26"))]),
+        ))
+        .unwrap();
+        let res = resp.get("result").unwrap();
+        assert_eq!(
+            res.get("protocolVersion").and_then(|x| x.as_str()),
+            Some("2025-03-26")
+        );
+        assert_eq!(
+            res.get("serverInfo")
+                .and_then(|s| s.get("name"))
+                .and_then(|x| x.as_str()),
+            Some("arp-clone")
+        );
+        // Notification produces no response.
+        let notif = obj(vec![
+            ("jsonrpc", Json::s("2.0")),
+            ("method", Json::s("notifications/initialized")),
+        ]);
+        assert!(handle_request(&notif).is_none());
+
+        let pong = handle_request(&rpc(2, "ping", obj(vec![]))).unwrap();
+        assert!(pong.get("result").is_some());
+    }
+
+    #[test]
+    fn tools_list_and_core_calls() {
+        let list = handle_request(&rpc(1, "tools/list", obj(vec![]))).unwrap();
+        let tools = list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_arr())
+            .unwrap();
+        assert!(tools.len() >= 15);
+
+        // list_catalog
+        let cat = call_tool("list_catalog", &obj(vec![]));
+        assert_eq!(cat.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // generate_preset -> validate_rig -> derive_skeleton
+        let gen = call_tool(
+            "generate_preset",
+            &obj(vec![
+                ("preset", Json::s("human")),
+                ("spine_count", Json::num(5.0)),
+            ]),
+        );
+        assert_eq!(gen.get("isError").and_then(|x| x.as_bool()), Some(false));
+        let rig_text = gen
+            .get("content")
+            .and_then(|c| c.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("text"))
+            .and_then(|x| x.as_str())
+            .unwrap();
+        let val = call_tool("validate_rig", &obj(vec![("rig_json", Json::s(rig_text))]));
+        assert_eq!(val.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // auto_map_retarget with preset
+        let rm = call_tool("auto_map_retarget", &obj(vec![("preset", Json::s("mixamo"))]));
+        assert_eq!(rm.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // clean_skin_weights
+        let sw = call_tool(
+            "clean_skin_weights",
+            &obj(vec![(
+                "weights",
+                Json::Arr(vec![Json::Arr(vec![
+                    Json::Arr(vec![Json::s("a"), Json::num(0.5)]),
+                    Json::Arr(vec![Json::s("b"), Json::num(0.3)]),
+                    Json::Arr(vec![Json::s("c"), Json::num(0.1)]),
+                    Json::Arr(vec![Json::s("d"), Json::num(0.05)]),
+                    Json::Arr(vec![Json::s("e"), Json::num(0.05)]),
+                ])]),
+            )]),
+        );
+        assert_eq!(sw.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // solve_two_bone_ik
+        let ik = call_tool(
+            "solve_two_bone_ik",
+            &obj(vec![
+                ("root", vec3_json(Vec3::new(0.0, 0.0, 0.0))),
+                ("target", vec3_json(Vec3::new(0.0, 0.0, 0.9))),
+                ("pole", vec3_json(Vec3::new(0.0, -1.0, 0.45))),
+                ("len1", Json::num(0.5)),
+                ("len2", Json::num(0.5)),
+                ("softness", Json::num(0.1)),
+            ]),
+        );
+        assert_eq!(ik.get("isError").and_then(|x| x.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn resources_and_prompts() {
+        let rlist = handle_request(&rpc(1, "resources/list", obj(vec![]))).unwrap();
+        let arr = rlist
+            .get("result")
+            .and_then(|r| r.get("resources"))
+            .and_then(|a| a.as_arr())
+            .unwrap();
+        assert!(arr.len() >= 15);
+
+        let rread = handle_request(&rpc(
+            2,
+            "resources/read",
+            obj(vec![("uri", Json::s("arp://profile/dumal_gltf"))]),
+        ))
+        .unwrap();
+        assert!(rread.get("result").is_some());
+
+        let plist = handle_request(&rpc(3, "prompts/list", obj(vec![]))).unwrap();
+        assert!(plist.get("result").is_some());
+
+        let pget = handle_request(&rpc(
+            4,
+            "prompts/get",
+            obj(vec![
+                ("name", Json::s("rig_character")),
+                (
+                    "arguments",
+                    obj(vec![
+                        ("preset", Json::s("human")),
+                        ("profile", Json::s("lampiao_gltf")),
+                    ]),
+                ),
+            ]),
+        ))
+        .unwrap();
+        assert!(pget.get("result").is_some());
+    }
+}
