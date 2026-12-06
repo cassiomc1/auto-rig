@@ -376,10 +376,10 @@ pub fn auto_map(
     source_bones: &[String],
     target_bones: &[String],
 ) -> (Vec<BoneMapEntry>, Vec<String>) {
-    let mut targets: HashMap<String, String> = HashMap::new();
+    let mut targets: HashMap<String, &str> = HashMap::new();
     for t in target_bones {
-        targets.entry(canonical_key(t)).or_insert_with(|| t.clone());
-        targets.entry(side_key(t)).or_insert_with(|| t.clone());
+        targets.entry(canonical_key(t)).or_insert(t.as_str());
+        targets.entry(side_key(t)).or_insert(t.as_str());
     }
     let mut mapping = Vec::new();
     let mut unmapped = Vec::new();
@@ -394,10 +394,10 @@ pub fn auto_map(
         }
         let key = canonical_key(s);
         let key2 = side_key(s);
-        if let Some(t) = targets.get(&key).or_else(|| targets.get(&key2)) {
+        if let Some(&t) = targets.get(&key).or_else(|| targets.get(&key2)) {
             mapping.push(BoneMapEntry {
                 source: s.clone(),
-                target: t.clone(),
+                target: t.to_string(),
                 heuristic: true,
             });
         } else {

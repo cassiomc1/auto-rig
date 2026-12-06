@@ -31,9 +31,6 @@ pub struct ExportProfile {
 fn obj(pairs: Vec<(&str, Json)>) -> Json {
     Json::obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
-fn b(v: bool) -> Json {
-    Json::Bool(v)
-}
 fn n(v: f64) -> Json {
     Json::Num(v)
 }
@@ -81,11 +78,8 @@ impl ExportProfile {
             settings: v.get("settings").cloned().unwrap_or(Json::obj(vec![])),
         })
     }
-    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
-        self.settings
-            .get(key)
-            .and_then(|x| x.as_bool())
-            .unwrap_or(default)
+    pub fn setting_bool(&self, key: &str) -> Option<bool> {
+        self.settings.get(key).and_then(|x| x.as_bool())
     }
     pub fn setting_f64(&self, key: &str, default: f64) -> f64 {
         self.settings
@@ -108,17 +102,17 @@ pub fn dumal_gltf() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "DUMAL".into(),
         settings: obj(vec![
-            ("selected_only", b(false)),
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("selected_only", Json::Bool(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
-            ("export_nla_strips", b(true)),
-            ("apply_modifiers", b(true)),
-            ("triangulate", b(false)),
-            ("root_motion", b(false)),
-            ("embed_extras", b(true)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
+            ("export_nla_strips", Json::Bool(true)),
+            ("apply_modifiers", Json::Bool(true)),
+            ("triangulate", Json::Bool(false)),
+            ("root_motion", Json::Bool(false)),
+            ("embed_extras", Json::Bool(true)),
         ]),
     }
 }
@@ -133,16 +127,16 @@ pub fn lampiao_gltf() -> ExportProfile {
         rig_type: "UNIVERSAL".into(),
         engine: "LAMPIAO".into(),
         settings: obj(vec![
-            ("selected_only", b(false)),
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("selected_only", Json::Bool(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
-            ("export_anim_slide_to_zero", b(true)),
-            ("export_morph", b(true)),
-            ("apply_modifiers", b(true)),
-            ("lampiao_bridge_hook", b(false)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
+            ("export_anim_slide_to_zero", Json::Bool(true)),
+            ("export_morph", Json::Bool(true)),
+            ("apply_modifiers", Json::Bool(true)),
+            ("lampiao_bridge_hook", Json::Bool(false)),
             ("lampiao_bridge_script", s("")),
         ]),
     }
@@ -155,12 +149,12 @@ pub fn unity_humanoid() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "UNITY".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
-            ("units_scale_100", b(false)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
+            ("units_scale_100", Json::Bool(false)),
         ]),
     }
 }
@@ -172,14 +166,14 @@ pub fn ue5_mannequin() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "UNREAL".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("units_scale_100", b(true)),
-            ("add_ik_bones", b(true)),
-            ("smoothing_edge", b(true)),
-            ("dummy_mesh", b(true)),
-            ("bake_animations", b(true)),
+            ("units_scale_100", Json::Bool(true)),
+            ("add_ik_bones", Json::Bool(true)),
+            ("smoothing_edge", Json::Bool(true)),
+            ("dummy_mesh", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
         ]),
     }
 }
@@ -191,12 +185,12 @@ pub fn godot_humanoid() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "GODOT".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
-            ("forward_plus_z", b(true)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
+            ("forward_plus_z", Json::Bool(true)),
         ]),
     }
 }
@@ -208,12 +202,12 @@ pub fn vrm_humanoid() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "VRM".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
-            ("export_morph", b(true)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
+            ("export_morph", Json::Bool(true)),
         ]),
     }
 }
@@ -225,10 +219,10 @@ pub fn mixamo() -> ExportProfile {
         rig_type: "HUMANOID".into(),
         engine: "MIXAMO".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("bake_animations", b(true)),
+            ("bake_animations", Json::Bool(true)),
         ]),
     }
 }
@@ -240,11 +234,11 @@ pub fn universal() -> ExportProfile {
         rig_type: "UNIVERSAL".into(),
         engine: "OTHER".into(),
         settings: obj(vec![
-            ("export_def_bones", b(true)),
-            ("export_all_influences", b(false)),
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
             ("max_influences", n(4.0)),
-            ("export_yup", b(true)),
-            ("bake_animations", b(true)),
+            ("export_yup", Json::Bool(true)),
+            ("bake_animations", Json::Bool(true)),
         ]),
     }
 }
@@ -321,14 +315,14 @@ mod tests {
     fn dumal_and_lampiao_matches_spec() {
         let d = dumal_gltf();
         assert_eq!(d.format, "GLB");
-        assert!(d.setting_bool("export_def_bones", false));
-        assert!(!d.setting_bool("export_all_influences", true));
-        assert!(d.setting_bool("export_yup", false));
-        assert!(d.setting_bool("bake_animations", false));
+        assert_eq!(d.setting_bool("export_def_bones"), Some(true));
+        assert_eq!(d.setting_bool("export_all_influences"), Some(false));
+        assert_eq!(d.setting_bool("export_yup"), Some(true));
+        assert_eq!(d.setting_bool("bake_animations"), Some(true));
         let l = lampiao_gltf();
-        assert!(l.setting_bool("export_anim_slide_to_zero", false));
-        assert!(l.setting_bool("export_morph", false));
-        assert!(!l.setting_bool("lampiao_bridge_hook", true));
+        assert_eq!(l.setting_bool("export_anim_slide_to_zero"), Some(true));
+        assert_eq!(l.setting_bool("export_morph"), Some(true));
+        assert_eq!(l.setting_bool("lampiao_bridge_hook"), Some(false));
     }
 
     #[test]
