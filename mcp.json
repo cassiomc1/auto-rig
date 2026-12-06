@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "auto-rig": {
+      "command": "arp-clone",
+      "args": ["mcp"]
+    }
+  }
+}

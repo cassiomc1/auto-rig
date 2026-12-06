@@ -162,3 +162,97 @@ fn all_presets_export_skeletons() {
         assert!(!nodes.is_empty(), "{preset} produced no nodes");
     }
 }
+
+#[test]
+fn mcp_stdio_end_to_end() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let tmp_glb = std::env::temp_dir().join("arp_clone_mcp_e2e.glb");
+    let tmp_manifest = std::env::temp_dir().join("arp_clone_mcp_e2e.manifest.json");
+    let _ = std::fs::remove_file(&tmp_glb);
+    let _ = std::fs::remove_file(&tmp_manifest);
+
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arp-clone mcp");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"integration-test","version":"1.0"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_string(),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"export_skeleton_glb","arguments":{{"preset":"human","profile":"lampiao_gltf","out_path":"{}"}}}}}}"#,
+                tmp_glb.to_string_lossy().replace('\\', "\\\\")
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"validate_glb","arguments":{{"glb_path":"{}","strict_lampiao":true}}}}}}"#,
+                tmp_glb.to_string_lossy().replace('\\', "\\\\")
+            ),
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"arp://remap-preset/mixamo"}}"#.to_string(),
+        ];
+        for r in &requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait mcp");
+    assert!(
+        output.status.success(),
+        "mcp exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // 5 responses (notification produces none).
+    assert_eq!(lines.len(), 5, "stdout:\n{stdout}");
+
+    let r1 = arp_clone::json::parse(lines[0]).unwrap();
+    assert_eq!(
+        r1.get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .and_then(|s| s.get("name"))
+            .and_then(|x| x.as_str()),
+        Some("arp-clone")
+    );
+    let r2 = arp_clone::json::parse(lines[1]).unwrap();
+    assert!(
+        r2.get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_arr())
+            .unwrap()
+            .len()
+            >= 15
+    );
+    let r3 = arp_clone::json::parse(lines[2]).unwrap();
+    assert_eq!(
+        r3.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|x| x.as_bool()),
+        Some(false)
+    );
+    let r4 = arp_clone::json::parse(lines[3]).unwrap();
+    let val_text = r4
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|x| x.as_str())
+        .unwrap();
+    let val_doc = arp_clone::json::parse(val_text).unwrap();
+    assert_eq!(val_doc.get("valid").and_then(|x| x.as_bool()), Some(true));
+
+    let r5 = arp_clone::json::parse(lines[4]).unwrap();
+    assert!(r5.get("result").and_then(|r| r.get("contents")).is_some());
+
+    let _ = std::fs::remove_file(&tmp_glb);
+    let _ = std::fs::remove_file(&tmp_manifest);
+}
