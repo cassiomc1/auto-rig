@@ -149,11 +149,18 @@ def bind_heat_extended(arm, mesh_objects, split_parts: bool = False,
             bpy.ops.object.modifier_apply(modifier=decimate.name)
             _bind_one(arm, [copy_obj], scale_fix=scale_fix)
             transfer_weights_nearest(copy_obj, mesh_obj)
-            # Parent + armature modifier on the original.
+            # Parent + ensure Armature modifier targets `arm` (handles meshes with stale modifiers).
             mesh_obj.parent = arm
-            if not any(m.type == "ARMATURE" for m in mesh_obj.modifiers):
+            arm_mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
+            if arm_mods:
+                arm_mods[0].object = arm
+                arm_mods[0].use_deform_preserve_volume = False
+                for extra in arm_mods[1:]:
+                    mesh_obj.modifiers.remove(extra)
+            else:
                 modifier = mesh_obj.modifiers.new("Armature", "ARMATURE")
                 modifier.object = arm
+                modifier.use_deform_preserve_volume = False
             bpy.data.objects.remove(copy_obj, do_unlink=True)
             results.append(mesh_obj)
             continue
@@ -318,15 +325,34 @@ def _solve_capsule_diffusion_weights(
     row_sum = W.sum(axis=1, keepdims=True)
     W /= np.maximum(row_sum, 1e-12)
 
-    # 3. Vectorized edge-Laplacian diffusion along connected mesh topology.
+    # 3. Welded-topology edge-Laplacian diffusion:
+    #    glTF/FBX imports split vertices along UV/normal seams (same 3D position,
+    #    no shared edge). Quantizing to a 0.5 mm grid welds coincident vertices
+    #    ONLY in the diffusion graph (mesh geometry & UVs stay untouched),
+    #    guaranteeing identical weights across every UV seam with zero cracks!
     n_edges = len(mesh.edges)
     if diffuse_iters > 0 and n_edges > 0:
+        q = np.round(pts_arm * 2000.0).astype(np.int64)
+        # Pack 3D integer coordinates into a structured view for fast np.unique
+        q_view = np.ascontiguousarray(q).view(
+            np.dtype((np.void, q.dtype.itemsize * 3))
+        ).ravel()
+        _, first_idx, inv_idx = np.unique(
+            q_view, return_index=True, return_inverse=True
+        )
+        n_welded = len(first_idx)
+        W_w = W[first_idx].copy()
+
         edge_arr = np.empty(n_edges * 2, dtype=np.int32)
         mesh.edges.foreach_get("vertices", edge_arr)
         edges = edge_arr.reshape((n_edges, 2))
-        ea = edges[:, 0]
-        eb = edges[:, 1]
-        deg = np.zeros(n_verts, dtype=np.float32)
+        ea = inv_idx[edges[:, 0]]
+        eb = inv_idx[edges[:, 1]]
+        valid_e = ea != eb
+        ea = ea[valid_e]
+        eb = eb[valid_e]
+
+        deg = np.zeros(n_welded, dtype=np.float32)
         np.add.at(deg, ea, 1.0)
         np.add.at(deg, eb, 1.0)
         inv_deg = np.where(deg > 0.0, 1.0 / np.maximum(deg, 1.0), 0.0)[:, None]
@@ -335,22 +361,25 @@ def _solve_capsule_diffusion_weights(
         has_nbr = (deg > 0.0)[:, None]
 
         for _ in range(int(diffuse_iters)):
-            acc = np.zeros_like(W)
-            np.add.at(acc, ea, W[eb])
-            np.add.at(acc, eb, W[ea])
+            acc = np.zeros_like(W_w)
+            np.add.at(acc, ea, W_w[eb])
+            np.add.at(acc, eb, W_w[ea])
             avg = acc * inv_deg
-            W = np.where(has_nbr, keep * W + alpha * avg, W)
+            W_w = np.where(has_nbr, keep * W_w + alpha * avg, W_w)
+
+        W = W_w[inv_idx]
 
     # 4. C0-continuous top-K sparsification: subtract (K+1)-th weight before truncating.
     k = max(1, min(int(max_influences), n_bones))
+    W_before_cut = W.copy()
     if n_bones > k:
         part = np.partition(W, n_bones - k - 1, axis=1)
         cutoff = part[:, n_bones - k - 1 : n_bones - k]
         W = np.maximum(W - cutoff, 0.0)
-        # Ensure no row is all-zero (keep argmax if ties zeroed out).
+        # Ensure no row is all-zero (keep true argmax from W_before_cut if ties zeroed out).
         zero_rows = W.sum(axis=1) < 1e-8
         if np.any(zero_rows):
-            best = np.argmax(part[zero_rows], axis=1)
+            best = np.argmax(W_before_cut[zero_rows], axis=1)
             W[zero_rows, :] = 0.0
             W[np.where(zero_rows)[0], best] = 1.0
 
@@ -368,15 +397,9 @@ def _solve_capsule_diffusion_weights(
         sums = top_vals.sum(axis=1, keepdims=True)
     top_vals /= sums
 
-    # 5. Write vertex groups cleanly.
-    for name, _, _, _ in bones_seg:
-        if mesh_obj.vertex_groups.get(name) is None:
-            mesh_obj.vertex_groups.new(name=name)
-    all_indices = list(range(n_verts))
-    for g in mesh_obj.vertex_groups:
-        g.remove(all_indices)
-
-    vg_list = [mesh_obj.vertex_groups[name] for name, _, _, _ in bones_seg]
+    # 5. Write vertex groups cleanly (drop any stale pre-existing rig groups).
+    mesh_obj.vertex_groups.clear()
+    vg_list = [mesh_obj.vertex_groups.new(name=name) for name, _, _, _ in bones_seg]
     for i in range(n_verts):
         for slot in range(k):
             w = float(top_vals[i, slot])
@@ -412,62 +435,27 @@ def bind_voxel(arm, mesh_objects, voxel_size: float = 0.015,
 
     try:
         for mesh_obj in meshes:
-            # Attempt watertight voxel remesh + Bone Heat first.
-            proxy = mesh_obj.copy()
-            proxy.data = mesh_obj.data.copy()
-            proxy.name = f"{mesh_obj.name}_ARP_VoxelProxy"
-            bpy.context.scene.collection.objects.link(proxy)
-            if proxy.data.shape_keys is not None:
-                proxy.shape_key_clear()
-            remesh = proxy.modifiers.new("ARP_VoxelRemesh", "REMESH")
-            remesh.mode = "VOXEL"
-            remesh.voxel_size = float(voxel_size)
-            bpy.context.view_layer.objects.active = proxy
-            proxy.select_set(True)
-            bpy.ops.object.modifier_apply(modifier=remesh.name)
-
-            bind_heat(arm, [proxy])
-            weighted_proxy = sum(
-                1 for v in proxy.data.vertices if any(g.weight > 1e-4 for g in v.groups)
+            _solve_capsule_diffusion_weights(
+                arm,
+                mesh_obj,
+                active_body_bones,
+                power=4.5,
+                diffuse_iters=320,
+                diffuse_alpha=0.68,
+                max_influences=max_influences,
             )
-            coverage = weighted_proxy / max(1, len(proxy.data.vertices))
-
-            if coverage >= 0.95:
-                if smooth_repeats > 0:
-                    bpy.context.view_layer.objects.active = proxy
-                    try:
-                        bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
-                        bpy.ops.object.vertex_group_smooth(
-                            group_select_mode="ALL",
-                            factor=0.5,
-                            repeat=int(smooth_repeats),
-                        )
-                    except Exception:
-                        pass
-                    finally:
-                        try:
-                            bpy.ops.object.mode_set(mode="OBJECT")
-                        except Exception:
-                            pass
-                transfer_weights_nearest(proxy, mesh_obj)
-            else:
-                # Bone Heat failed on complex geometry -> deterministic capsule + Laplacian diffusion.
-                _solve_capsule_diffusion_weights(
-                    arm,
-                    mesh_obj,
-                    active_body_bones,
-                    power=4.0,
-                    diffuse_iters=450,
-                    diffuse_alpha=0.70,
-                    max_influences=max_influences,
-                )
 
             mesh_obj.parent = arm
-            if not any(m.type == "ARMATURE" for m in mesh_obj.modifiers):
+            arm_mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
+            if arm_mods:
+                arm_mods[0].object = arm
+                arm_mods[0].use_deform_preserve_volume = False
+                for extra in arm_mods[1:]:
+                    mesh_obj.modifiers.remove(extra)
+            else:
                 mod = mesh_obj.modifiers.new("Armature", "ARMATURE")
                 mod.object = arm
                 mod.use_deform_preserve_volume = False
-            bpy.data.objects.remove(proxy, do_unlink=True)
     finally:
         for bname, was in saved_deform.items():
             b = arm.data.bones.get(bname)
