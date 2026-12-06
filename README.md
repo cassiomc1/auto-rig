@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="docs/hero.jpg" alt="Auto-Rig — Pure Rust Core • Blender • MCP" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
+  <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
+  <img src="https://img.shields.io/badge/MCP-23%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/tests-93%20Rust%20%2B%2092%20Blender-22c55e?style=flat-square" alt="Tests">
+  <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
+</p>
+
 # Auto-Rig Clone — clean-room ARP-compatible rig core in Rust
 
 A standalone, open-source **Rust crate + CLI** that re-implements the public
