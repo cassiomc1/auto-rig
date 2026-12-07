@@ -240,10 +240,620 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
     }
 }
 
+/// Audit f32-compatible samples; loops include a duplicate endpoint and quaternion norm tolerance is 1e-3.
+pub fn audit_animation_json(args: &Json) -> Result<Json, String> {
+    if args.as_obj().is_none() {
+        return Err("animation audit expects an object".into());
+    }
+    let tolerance = |key: &str, default: f64| -> Result<f64, String> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(Json::Num(n)) if animation_finite(*n) && *n >= 0.0 => Ok(*n),
+            _ => Err(format!("{key} must be a finite non-negative f32 number")),
+        }
+    };
+    let pt = tolerance("position_tolerance", 0.001)?;
+    let rt = tolerance("rotation_tolerance", 0.01)?;
+    let vt = tolerance("velocity_tolerance", 0.1)?;
+    let looping = match args.get("looping") {
+        None => false,
+        Some(Json::Bool(b)) => *b,
+        _ => return Err("looping must be a boolean".into()),
+    };
+    let times = args
+        .get("times")
+        .and_then(Json::as_arr)
+        .ok_or("times must be an array")?;
+    if times.len() < 2 {
+        return Err("at least two frames are required".into());
+    }
+    let times: Vec<f64> = times
+        .iter()
+        .map(|v| {
+            v.as_f64()
+                .map(|n| (n as f32) as f64)
+                .ok_or_else(|| "times must contain numbers".into())
+        })
+        .collect::<Result<_, String>>()?;
+    let tracks = args
+        .get("tracks")
+        .and_then(Json::as_arr)
+        .ok_or("tracks must be an array")?;
+    if tracks.is_empty() {
+        return Err("at least one track is required".into());
+    }
+    let mut issues = Vec::new();
+    let mut valid_times = true;
+    for (i, &t) in times.iter().enumerate() {
+        if !animation_finite(t) {
+            animation_issue(
+                &mut issues,
+                "TIME_NONFINITE",
+                "error",
+                None,
+                Some(i),
+                "Time must be finite and within f32 range",
+            );
+            valid_times = false;
+        } else if i > 0 && animation_finite(times[i - 1]) && t <= times[i - 1] {
+            animation_issue(
+                &mut issues,
+                "TIME_NOT_INCREASING",
+                "error",
+                None,
+                Some(i),
+                "Times must be strictly increasing",
+            );
+            valid_times = false;
+        }
+    }
+    let last = times.len() - 1;
+    for track in tracks {
+        if track.as_obj().is_none() {
+            return Err("each track must be an object".into());
+        }
+        let name = track
+            .get("name")
+            .and_then(Json::as_str)
+            .ok_or("track name must be a string")?;
+        if track.get("positions").is_none() && track.get("rotations").is_none() {
+            return Err(format!("track {name} requires positions or rotations"));
+        }
+        let positions = animation_channel::<3>(track, "positions", times.len())?;
+        let rotations = animation_channel::<4>(track, "rotations", times.len())?;
+        if let Some(p) = positions {
+            let p: Vec<_> = p
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    if p.iter().all(|v| animation_finite(*v)) {
+                        Some(p)
+                    } else {
+                        animation_issue(
+                            &mut issues,
+                            "POSITION_NONFINITE",
+                            "error",
+                            Some(name),
+                            Some(i),
+                            "Position must contain finite f32 numbers",
+                        );
+                        None
+                    }
+                })
+                .collect();
+            if looping {
+                if let (Some(a), Some(b)) = (p[0], p[last]) {
+                    if animation_distance(a, b) > pt {
+                        animation_issue(
+                            &mut issues,
+                            "LOOP_POSITION",
+                            "error",
+                            Some(name),
+                            Some(last),
+                            "Loop endpoint positions differ beyond tolerance",
+                        );
+                    }
+                }
+                if valid_times {
+                    if let (Some(a), Some(b), Some(c), Some(d)) = (p[0], p[1], p[last - 1], p[last])
+                    {
+                        let start = std::array::from_fn(|i| (b[i] - a[i]) / (times[1] - times[0]));
+                        let end = std::array::from_fn(|i| {
+                            (d[i] - c[i]) / (times[last] - times[last - 1])
+                        });
+                        if animation_distance(start, end) > vt {
+                            animation_issue(
+                                &mut issues,
+                                "LOOP_LINEAR_VELOCITY",
+                                "warning",
+                                Some(name),
+                                Some(last),
+                                "Linear velocities differ at the loop seam",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(q) = rotations {
+            let q: Vec<_> = q
+                .into_iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    if !q.iter().all(|v| animation_finite(*v)) {
+                        animation_issue(
+                            &mut issues,
+                            "QUATERNION_NONFINITE",
+                            "error",
+                            Some(name),
+                            Some(i),
+                            "Quaternion must contain finite f32 numbers",
+                        );
+                        return None;
+                    }
+                    let norm = q.iter().fold(0.0_f64, |norm, v| norm.hypot(*v));
+                    if norm == 0.0 {
+                        animation_issue(
+                            &mut issues,
+                            "QUATERNION_ZERO",
+                            "error",
+                            Some(name),
+                            Some(i),
+                            "Quaternion has zero norm",
+                        );
+                        return None;
+                    }
+                    if (norm - 1.0).abs() > 0.001 {
+                        animation_issue(
+                            &mut issues,
+                            "QUATERNION_UNNORMALIZED",
+                            "error",
+                            Some(name),
+                            Some(i),
+                            "Quaternion norm differs from one by more than 0.001",
+                        );
+                    }
+                    Some(q.map(|v| v / norm))
+                })
+                .collect();
+            for i in 1..q.len() {
+                if let (Some(a), Some(b)) = (q[i - 1], q[i]) {
+                    if animation_dot(a, b) < 0.0 {
+                        animation_issue(
+                            &mut issues,
+                            "QUATERNION_SIGN_FLIP",
+                            "warning",
+                            Some(name),
+                            Some(i),
+                            "Adjacent quaternion signs flip; orientations may still be continuous",
+                        );
+                    }
+                }
+            }
+            if looping {
+                if let (Some(a), Some(b)) = (q[0], q[last]) {
+                    let cosine = animation_dot(a, b).abs()
+                        / (animation_dot(a, a) * animation_dot(b, b)).sqrt();
+                    let angle = 2.0 * cosine.clamp(0.0, 1.0).acos();
+                    if angle > rt {
+                        animation_issue(
+                            &mut issues,
+                            "LOOP_ROTATION",
+                            "error",
+                            Some(name),
+                            Some(last),
+                            "Loop endpoint rotations differ beyond tolerance",
+                        );
+                    }
+                }
+                if valid_times {
+                    if let (Some(a), Some(b), Some(c), Some(d)) = (q[0], q[1], q[last - 1], q[last])
+                    {
+                        let start = animation_angular_velocity(a, b, times[1] - times[0]);
+                        let end = animation_angular_velocity(c, d, times[last] - times[last - 1]);
+                        if animation_distance(start, end) > vt {
+                            animation_issue(
+                                &mut issues,
+                                "LOOP_ANGULAR_VELOCITY",
+                                "warning",
+                                Some(name),
+                                Some(last),
+                                "Angular velocities differ at the loop seam",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let valid = !issues
+        .iter()
+        .any(|v| v.get("severity").and_then(Json::as_str) == Some("error"));
+    Ok(Json::obj(vec![
+        ("valid".into(), Json::Bool(valid)),
+        ("frame_count".into(), Json::num(times.len() as f64)),
+        ("track_count".into(), Json::num(tracks.len() as f64)),
+        ("issues".into(), Json::Arr(issues)),
+    ]))
+}
+
+fn animation_finite(n: f64) -> bool {
+    n.is_finite() && (n as f32).is_finite()
+}
+
+fn animation_channel<const N: usize>(
+    track: &Json,
+    key: &str,
+    count: usize,
+) -> Result<Option<Vec<[f64; N]>>, String> {
+    let Some(value) = track.get(key) else {
+        return Ok(None);
+    };
+    let rows = value
+        .as_arr()
+        .ok_or_else(|| format!("{key} must be an array"))?;
+    if rows.len() != count {
+        return Err(format!("{key} length must equal times length"));
+    }
+    rows.iter()
+        .map(|row| {
+            let row = row
+                .as_arr()
+                .ok_or_else(|| format!("{key} samples must be arrays"))?;
+            if row.len() != N {
+                return Err(format!("{key} samples must contain {N} numbers"));
+            }
+            let mut sample = [0.0; N];
+            for (i, v) in row.iter().enumerate() {
+                sample[i] = v
+                    .as_f64()
+                    .ok_or_else(|| format!("{key} samples must contain numbers"))?;
+            }
+            Ok(sample)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn animation_issue(
+    issues: &mut Vec<Json>,
+    code: &str,
+    severity: &str,
+    track: Option<&str>,
+    frame: Option<usize>,
+    message: &str,
+) {
+    let mut fields = vec![
+        ("code".into(), Json::s(code)),
+        ("severity".into(), Json::s(severity)),
+        ("message".into(), Json::s(message)),
+    ];
+    if let Some(track) = track {
+        fields.push(("track".into(), Json::s(track)));
+    }
+    if let Some(frame) = frame {
+        fields.push(("frame".into(), Json::num(frame as f64)));
+    }
+    issues.push(Json::obj(fields));
+}
+
+fn animation_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
+fn animation_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+// Shortest-arc log of b * conjugate(a) keeps angular velocity sign-invariant in parent space.
+fn animation_angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
+    let mut d = [
+        -b[3] * a[0] + b[0] * a[3] - b[1] * a[2] + b[2] * a[1],
+        -b[3] * a[1] + b[1] * a[3] - b[2] * a[0] + b[0] * a[2],
+        -b[3] * a[2] + b[2] * a[3] - b[0] * a[1] + b[1] * a[0],
+        animation_dot(a, b),
+    ];
+    // At exactly pi, choose a deterministic axis for q/-q invariance.
+    if d[3] < 0.0 || (d[3] == 0.0 && d[..3].iter().find(|v| **v != 0.0).is_some_and(|v| *v < 0.0)) {
+        d = d.map(|v| -v);
+    }
+    let len = d[0].hypot(d[1]).hypot(d[2]);
+    if len == 0.0 {
+        return [0.0; 3];
+    }
+    let angle = 2.0 * len.atan2(d[3]);
+    std::array::from_fn(|i| (d[i] / len) * angle / dt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presets;
+
+    fn animation_input(
+        times: &[f64],
+        positions: Option<&[[f64; 3]]>,
+        rotations: Option<&[[f64; 4]]>,
+        looping: Json,
+    ) -> Json {
+        let mut track = vec![("name".into(), Json::s("bone"))];
+        if let Some(p) = positions {
+            track.push((
+                "positions".into(),
+                Json::Arr(
+                    p.iter()
+                        .map(|p| Json::Arr(p.iter().copied().map(Json::num).collect()))
+                        .collect(),
+                ),
+            ));
+        }
+        if let Some(q) = rotations {
+            track.push((
+                "rotations".into(),
+                Json::Arr(
+                    q.iter()
+                        .map(|q| Json::Arr(q.iter().copied().map(Json::num).collect()))
+                        .collect(),
+                ),
+            ));
+        }
+        Json::obj(vec![
+            (
+                "times".into(),
+                Json::Arr(times.iter().copied().map(Json::num).collect()),
+            ),
+            ("tracks".into(), Json::Arr(vec![Json::obj(track)])),
+            ("looping".into(), looping),
+        ])
+    }
+    fn has_issue(report: &Json, code: &str) -> bool {
+        report
+            .get("issues")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .any(|i| i.get("code").and_then(Json::as_str) == Some(code))
+    }
+    fn option(input: &mut Json, key: &str, value: Json) {
+        if let Json::Obj(fields) = input {
+            fields.retain(|(k, _)| k != key);
+            fields.push((key.into(), value));
+        }
+    }
+    fn z_rotation(angle: f64) -> [f64; 4] {
+        [0.0, 0.0, (angle / 2.0).sin(), (angle / 2.0).cos()]
+    }
+
+    #[test]
+    fn animation_normal_and_sign_equivalence() {
+        let a = z_rotation(0.5);
+        let report = audit_animation_json(&animation_input(
+            &[0.0, 1.0],
+            Some(&[[0.0; 3]; 2]),
+            Some(&[a, a.map(|v| -v)]),
+            Json::Bool(true),
+        ))
+        .unwrap();
+        assert_eq!(report.get("valid"), Some(&Json::Bool(true)));
+        assert!(has_issue(&report, "QUATERNION_SIGN_FLIP"));
+        assert!(!has_issue(&report, "LOOP_ROTATION"));
+        assert!(!has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        assert_eq!(report.get("frame_count"), Some(&Json::num(2.0)));
+        assert_eq!(report.get("track_count"), Some(&Json::num(1.0)));
+    }
+
+    #[test]
+    fn animation_bad_numeric_samples_are_safe() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            let report = audit_animation_json(&animation_input(
+                &[0.0, bad],
+                Some(&[[bad, 0.0, 0.0], [0.0; 3]]),
+                Some(&[[bad, 0.0, 0.0, 1.0], [0.0; 4]]),
+                Json::Bool(true),
+            ))
+            .unwrap();
+            for code in [
+                "TIME_NONFINITE",
+                "POSITION_NONFINITE",
+                "QUATERNION_NONFINITE",
+                "QUATERNION_ZERO",
+            ] {
+                assert!(has_issue(&report, code), "{code}");
+            }
+            assert_eq!(report.get("valid"), Some(&Json::Bool(false)));
+            assert!(!has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        }
+        let report = audit_animation_json(&animation_input(
+            &[0.0, 1.0],
+            None,
+            Some(&[[0.0, 0.0, 0.0, 2.0]; 2]),
+            Json::Bool(true),
+        ))
+        .unwrap();
+        assert!(has_issue(&report, "QUATERNION_UNNORMALIZED"));
+        assert!(!has_issue(&report, "LOOP_ROTATION"));
+    }
+
+    #[test]
+    fn animation_rejects_shapes_types_and_options() {
+        let base = animation_input(&[0.0, 1.0], Some(&[[0.0; 3]; 2]), None, Json::Bool(false));
+        for value in [
+            Json::Null,
+            Json::Bool(true),
+            Json::s("x"),
+            Json::Arr(vec![]),
+        ] {
+            assert!(audit_animation_json(&value).is_err());
+        }
+        for (key, value) in [
+            ("tracks", Json::Arr(vec![])),
+            ("tracks", Json::Arr(vec![Json::Null])),
+            (
+                "tracks",
+                Json::Arr(vec![Json::obj(vec![("name".into(), Json::s("x"))])]),
+            ),
+            ("times", Json::Arr(vec![Json::num(0.0)])),
+            ("times", Json::Arr(vec![Json::num(0.0), Json::s("1")])),
+            ("looping", Json::num(1.0)),
+        ] {
+            let mut input = base.clone();
+            option(&mut input, key, value);
+            assert!(audit_animation_json(&input).is_err());
+        }
+        for key in [
+            "position_tolerance",
+            "rotation_tolerance",
+            "velocity_tolerance",
+        ] {
+            for value in [
+                Json::Null,
+                Json::Bool(false),
+                Json::s("0"),
+                Json::num(-1.0),
+                Json::num(f64::NAN),
+                Json::num(f64::INFINITY),
+                Json::num(f64::MAX),
+            ] {
+                let mut input = base.clone();
+                option(&mut input, key, value);
+                assert!(audit_animation_json(&input).is_err(), "{key}");
+            }
+        }
+        assert!(audit_animation_json(&animation_input(
+            &[0.0, 1.0],
+            Some(&[[0.0; 3]]),
+            None,
+            Json::Bool(false)
+        ))
+        .is_err());
+        assert!(audit_animation_json(&animation_input(
+            &[0.0, 1.0],
+            None,
+            Some(&[[0.0; 4]; 3]),
+            Json::Bool(false)
+        ))
+        .is_err());
+        for channel in ["positions", "rotations"] {
+            for value in [
+                Json::Null,
+                Json::Arr(vec![Json::Arr(vec![]); 2]),
+                Json::Arr(vec![Json::s("bad"); 2]),
+                Json::Arr(vec![
+                    Json::Arr(vec![
+                        Json::Bool(true);
+                        if channel == "positions" {
+                            3
+                        } else {
+                            4
+                        }
+                    ]);
+                    2
+                ]),
+            ] {
+                let mut input = base.clone();
+                option(
+                    &mut input,
+                    "tracks",
+                    Json::Arr(vec![Json::obj(vec![
+                        ("name".into(), Json::s("x")),
+                        (channel.into(), value),
+                    ])]),
+                );
+                assert!(audit_animation_json(&input).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn animation_times_and_endpoint_limits() {
+        for times in [[1.0, 1.0], [1.0, 0.0]] {
+            let report = audit_animation_json(&animation_input(
+                &times,
+                Some(&[[0.0; 3]; 2]),
+                None,
+                Json::Bool(true),
+            ))
+            .unwrap();
+            assert!(has_issue(&report, "TIME_NOT_INCREASING"));
+        }
+        let mut input = animation_input(
+            &[0.0, 1.0],
+            Some(&[[0.0; 3], [0.001, 0.0, 0.0]]),
+            Some(&[z_rotation(0.0), z_rotation(0.5)]),
+            Json::Bool(true),
+        );
+        let report = audit_animation_json(&input).unwrap();
+        assert!(!has_issue(&report, "LOOP_POSITION"));
+        assert!(has_issue(&report, "LOOP_ROTATION"));
+        option(&mut input, "position_tolerance", Json::num(0.0));
+        option(&mut input, "rotation_tolerance", Json::num(1.0));
+        let report = audit_animation_json(&input).unwrap();
+        assert!(has_issue(&report, "LOOP_POSITION"));
+        assert!(!has_issue(&report, "LOOP_ROTATION"));
+        option(&mut input, "looping", Json::Bool(false));
+        assert_eq!(
+            audit_animation_json(&input).unwrap().get("valid"),
+            Some(&Json::Bool(true))
+        );
+    }
+
+    #[test]
+    fn animation_velocity_seams_use_dt_and_direction() {
+        let p = [[0.0; 3], [1.0, 0.0, 0.0], [-2.0, 0.0, 0.0], [0.0; 3]];
+        let q = [
+            z_rotation(0.0),
+            z_rotation(0.2),
+            z_rotation(-0.4),
+            z_rotation(0.0),
+        ];
+        let mut input =
+            animation_input(&[0.0, 1.0, 2.0, 4.0], Some(&p), Some(&q), Json::Bool(true));
+        let report = audit_animation_json(&input).unwrap();
+        assert!(!has_issue(&report, "LOOP_LINEAR_VELOCITY"));
+        assert!(!has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        // Independently changing every other quaternion sign preserves seam results.
+        let flipped = [q[0], q[1].map(|v| -v), q[2], q[3].map(|v| -v)];
+        let report = audit_animation_json(&animation_input(
+            &[0.0, 1.0, 2.0, 4.0],
+            Some(&p),
+            Some(&flipped),
+            Json::Bool(true),
+        ))
+        .unwrap();
+        assert!(!has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        option(
+            &mut input,
+            "times",
+            Json::Arr([0.0, 1.0, 2.0, 3.0].into_iter().map(Json::num).collect()),
+        );
+        let report = audit_animation_json(&input).unwrap();
+        assert!(has_issue(&report, "LOOP_LINEAR_VELOCITY"));
+        assert!(has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        assert_eq!(report.get("valid"), Some(&Json::Bool(true)));
+        option(&mut input, "velocity_tolerance", Json::num(1.0));
+        assert!(!has_issue(
+            &audit_animation_json(&input).unwrap(),
+            "LOOP_LINEAR_VELOCITY"
+        ));
+        let opposite = [
+            z_rotation(0.0),
+            z_rotation(0.2),
+            z_rotation(0.4),
+            z_rotation(0.0),
+        ];
+        let report = audit_animation_json(&animation_input(
+            &[0.0, 1.0, 2.0, 4.0],
+            None,
+            Some(&opposite),
+            Json::Bool(true),
+        ))
+        .unwrap();
+        assert!(has_issue(&report, "LOOP_ANGULAR_VELOCITY"));
+        let a = animation_angular_velocity(z_rotation(0.0), [1.0, 0.0, 0.0, 0.0], 1.0);
+        let b = animation_angular_velocity(z_rotation(0.0), [-1.0, 0.0, 0.0, 0.0], 1.0);
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn human_preset_scores_100() {

@@ -60,7 +60,7 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (23)
+### Tools (26)
 
 | Tool | Description |
 |---|---|
@@ -87,6 +87,9 @@ args = ["mcp"]
 | `normalize_rig_pose` | Unfold an asymmetric or dynamically posed humanoid `RigDef` into a canonical A-Pose (`45°`) or T-Pose (`0°`) while preserving exact bone lengths. |
 | `solve_foot_locking` | Anti-foot-sliding IK grounding solver that pins ground-contact foot frames and smoothly blends out on lift-off. |
 | `blender_run_pipeline` | Optional headless Blender bridge: builds a live rig via `blender/arp_host`, binds a mesh (or procedural character), and exports a full skinned `.glb`/`.fbx`. |
+| `audit_animation` | Audit sampled positions/quaternions, loop endpoints, and velocity seams without modifying the clip. |
+| `solve_fabrik` | Solve a single fixed-root IK chain with constant segment lengths and explicit convergence reporting. |
+| `bind_geodesic` | Bind weights using Dijkstra distances on supplied surface edges, reporting unseeded components rather than bridging them. |
 
 ### Resources (20)
 
@@ -110,3 +113,133 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_catalog","arguments":{}}}' \
   | ./target/release/arp-clone mcp
 ```
+
+## 5. Headless geometry and animation tools
+
+These independent Rust extensions are available through library APIs, CLI,
+and MCP. They do not add Blender UI operators or automatically alter the
+Blender auto-rig, IK, or binding pipelines. They are not claims of additional
+Auto-Rig Pro compatibility. No BoneDry source code or dependency is included.
+
+Each JSON example below is both a CLI input file and the `arguments` object
+for its corresponding MCP `tools/call`. A successful MCP call returns the
+JSON report serialized in `content[0].text`.
+
+### Animation audit
+
+Save as `clip.json`; run `arp-clone audit-animation clip.json` or call
+`audit_animation` with these arguments:
+
+```json
+{
+  "times": [0, 0.5, 1],
+  "tracks": [{
+    "name": "root",
+    "positions": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+    "rotations": [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
+  }],
+  "looping": true,
+  "position_tolerance": 0.001,
+  "rotation_tolerance": 0.01,
+  "velocity_tolerance": 0.1
+}
+```
+
+- At least two strictly increasing timestamps (seconds) and one track are
+  required. Each named track supplies positions, rotations, or both, with
+  one sample per timestamp. Quaternions use **[x, y, z, w]** ordering.
+- `looping` defaults to `false`. Loop checks assume the last sample duplicates
+  the first endpoint. Tolerances default to the values shown and must be
+  finite and nonnegative. Position tolerance uses position units; rotation
+  tolerance uses radians. The shared velocity tolerance uses units/second
+  for translation and radians/second for rotation.
+- Timestamps are rounded to f32 precision; channel samples must fit the
+  finite f32 range, with calculations performed in f64. Invalid numeric
+  samples and timestamp ordering are report errors; malformed shapes/types/options
+  fail the request. Quaternion normalization has a fixed `1e-3` tolerance.
+- Loop orientations treat `q` and `-q` as equivalent. Adjacent quaternion
+  sign flips remain warnings. Angular velocity uses shortest-arc rotation
+  deltas in parent space; seam checks account for each interval's duration.
+- Output contains `valid`, `frame_count`, `track_count`, and `issues`. Issues
+  include `code`, `severity`, and `message`, plus `track` and `frame` where
+  applicable. Errors make
+  `valid` false; warnings do not. The clip is never modified.
+
+Error codes: `TIME_NONFINITE`, `TIME_NOT_INCREASING`, `POSITION_NONFINITE`,
+`QUATERNION_NONFINITE`, `QUATERNION_ZERO`, `QUATERNION_UNNORMALIZED`,
+`LOOP_POSITION`, `LOOP_ROTATION`. Warning codes: `QUATERNION_SIGN_FLIP`,
+`LOOP_LINEAR_VELOCITY`, `LOOP_ANGULAR_VELOCITY`.
+
+### FABRIK chain solving
+
+Save as `chain.json`; run `arp-clone fabrik chain.json` or call `solve_fabrik`:
+
+```json
+{
+  "positions": [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
+  "target": [1, 1, 0],
+  "tolerance": 0.0001,
+  "max_iterations": 64
+}
+```
+
+At least two finite joints with nonzero adjacent segment lengths are
+required. The first joint stays fixed; lengths are preserved to floating-point
+precision. `tolerance` defaults to `0.0001` and must be finite and positive;
+`max_iterations` defaults to 64 and must be an integer from 1 to 10000.
+Coordinates use a common caller-defined space and unit.
+
+Output contains `positions`, `converged`, `iterations`, and `error` (distance
+from the returned tip to the target). Unreachable targets yield the closest
+reach-bound configuration; exhausted iterations return the current solution.
+Both cases may report `converged: false` without failing the request. Direct
+solutions use zero iterations; other iterations count backward/forward passes.
+This solver has no angular limits, pole input, branching, or multiple effectors.
+
+### Surface-geodesic skinning
+
+Save as `mesh.json`; run `arp-clone bind-geodesic mesh.json` or call `bind_geodesic`:
+
+```json
+{
+  "positions": [[0, 0, 0], [1, 0, 0], [2, 0, 0]],
+  "edges": [[0, 1], [1, 2]],
+  "bones": [
+    {"name": "left", "head": [0, 0, 0], "tail": [0, 0, 1]},
+    {"name": "right", "head": [2, 0, 0], "tail": [2, 0, 1]}
+  ],
+  "max_influences": 4,
+  "falloff": 2
+}
+```
+
+- Supply undirected surface edges as pairs of integer vertex indices.
+  Coordinates must be finite and share a common space. Bone names must be
+  unique and nonblank, and head/tail endpoints must differ.
+- For each bone, vertices tied for minimum distance to its segment seed a
+  Dijkstra search, initialized with that distance. Edge costs are Euclidean
+  lengths. No artificial edges connect disconnected components.
+- Keep the nearest `max_influences` bones, breaking ties by name, then
+  normalize inverse-distance weights using the `falloff` exponent. Retained
+  zero-distance bones share mass equally. Defaults are 4 influences and
+  falloff 2; limits are integer 1–32 and finite positive falloff.
+- Output contains `method: "surface_geodesic"`, `vertex_count`, `weights`
+  (per-vertex arrays of `[bone_name, weight]`), `unweighted_vertices`, and
+  `warnings`. Unseeded components receive empty weights, not a nearest-bone
+  fallback. Empty meshes are allowed.
+- This is a supplied surface-graph method, not volumetric/voxel geodesic
+  binding. Disconnected islands and surface shortcuts need asset-specific
+  review. There is one Dijkstra search per bone; working memory is
+  O(VK + V + E), where K is the influence limit.
+
+### CLI exit status versus MCP results
+
+All three CLI commands accept `--out FILE`; otherwise the JSON report goes
+to stdout. Invalid input fails with an error. A completed audit with errors
+or binding with unweighted vertices writes its report **before exiting 1**.
+Warnings-only audits and valid FABRIK results (even nonconverged) exit 0.
+
+MCP returns `isError: true` for rejected input. Completed diagnostic reports
+use `isError: false` even when `valid: false`, `converged: false`, or
+`unweighted_vertices` is nonempty. Always inspect these fields before using
+the result; successful transport is not a quality guarantee.

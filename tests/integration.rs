@@ -14,6 +14,219 @@ use arp_clone::skin::{limit_mesh, transfer_weights_nearest, SkinnedMesh, VertexW
 use arp_clone::smart::{solve_body, Marker};
 use std::collections::HashMap;
 
+const ANIMATION_INPUT: &str = r#"{"times":[0,0.5,1],"tracks":[{"name":"root","positions":[[0,0,0],[0,0,0],[0,0,0]],"rotations":[[0,0,0,1],[0,0,0,1],[0,0,0,1]]}],"looping":true}"#;
+const FABRIK_INPUT: &str = r#"{"positions":[[0,0,0],[1,0,0],[2,0,0],[3,0,0]],"target":[1,1,0]}"#;
+const GEODESIC_INPUT: &str = r#"{"positions":[[0,0,0],[1,0,0],[2,0,0]],"edges":[[0,1],[1,2]],"bones":[{"name":"left","head":[0,0,0],"tail":[0,0,1]},{"name":"right","head":[2,0,0],"tail":[2,0,1]}]}"#;
+
+fn run_json_cli(
+    command: &str,
+    input: &str,
+    output_name: Option<&str>,
+) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "arpc-feature-test-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir)?;
+    let input_path = dir.join("input.json");
+    let output_path = dir.join(output_name.unwrap_or("output.json"));
+    std::fs::write(&input_path, input)?;
+    let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_arp-clone"));
+    process.arg(command).arg(&input_path);
+    if output_name.is_some() {
+        process.arg("--out").arg(&output_path);
+    }
+    let output = process.output()?;
+    let text = if output_name.is_some() && output_path.exists() {
+        assert!(output.stdout.is_empty());
+        std::fs::read_to_string(&output_path)?
+    } else {
+        String::from_utf8(output.stdout)?
+    };
+    std::fs::remove_file(&input_path)?;
+    if output_path.exists() {
+        std::fs::remove_file(&output_path)?;
+    }
+    std::fs::remove_dir(&dir)?;
+    Ok((
+        output.status.success(),
+        text,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+#[test]
+fn headless_features_cli_success_and_file_output() {
+    for (command, input) in [
+        ("audit-animation", ANIMATION_INPUT),
+        ("fabrik", FABRIK_INPUT),
+        ("bind-geodesic", GEODESIC_INPUT),
+    ] {
+        for write_output in [None, Some("output.json")] {
+            let (success, text, stderr) = run_json_cli(command, input, write_output).unwrap();
+            assert!(success, "{command}: {stderr}");
+            let result = arp_clone::json::parse(&text).unwrap();
+            match command {
+                "audit-animation" => {
+                    assert_eq!(result.get("valid").and_then(|v| v.as_bool()), Some(true));
+                    assert!(result.get("issues").unwrap().as_arr().unwrap().is_empty());
+                }
+                "fabrik" => {
+                    assert_eq!(
+                        result.get("converged").and_then(|v| v.as_bool()),
+                        Some(true)
+                    );
+                    assert!(result.get("error").unwrap().as_f64().unwrap() <= 0.0001);
+                    assert_eq!(result.get("positions").unwrap().as_arr().unwrap().len(), 4);
+                }
+                _ => {
+                    assert_eq!(
+                        result.get("method").and_then(|v| v.as_str()),
+                        Some("surface_geodesic")
+                    );
+                    assert!(result
+                        .get("unweighted_vertices")
+                        .unwrap()
+                        .as_arr()
+                        .unwrap()
+                        .is_empty());
+                    for vertex in result.get("weights").unwrap().as_arr().unwrap() {
+                        let pairs = vertex.as_arr().unwrap();
+                        let sum: f64 = pairs
+                            .iter()
+                            .map(|p| p.as_arr().unwrap()[1].as_f64().unwrap())
+                            .sum();
+                        assert!((sum - 1.0).abs() < 1e-6);
+                        assert!(pairs.len() <= 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn headless_features_cli_reject_bad_requests() {
+    for (command, input) in [
+        ("audit-animation", "{}"),
+        (
+            "fabrik",
+            r#"{"positions":[[0,0,0],[1,0,0]],"target":[0,1,0],"max_iterations":1.5}"#,
+        ),
+        ("bind-geodesic", &GEODESIC_INPUT.replace("[1,2]", "[1,99]")),
+    ] {
+        let (success, _, stderr) = run_json_cli(command, input, None).unwrap();
+        assert!(!success, "{command} accepted malformed input");
+        assert!(stderr.contains("error:"), "{stderr}");
+    }
+}
+
+#[test]
+fn headless_features_cli_reports_audit_and_coverage_failures() {
+    let bad_clip = ANIMATION_INPUT.replace("[0,0,0,1]", "[0,0,0,0]");
+    let (success, text, _) =
+        run_json_cli("audit-animation", &bad_clip, Some("report.json")).unwrap();
+    assert!(!success);
+    let report = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(report.get("valid").and_then(|v| v.as_bool()), Some(false));
+    assert!(!report.get("issues").unwrap().as_arr().unwrap().is_empty());
+    let disconnected = GEODESIC_INPUT.replace("[[0,1],[1,2]]", "[]");
+    let (success, text, _) =
+        run_json_cli("bind-geodesic", &disconnected, Some("weights.json")).unwrap();
+    assert!(!success);
+    let report = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(
+        report
+            .get("unweighted_vertices")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len(),
+        1
+    );
+    let far_target = FABRIK_INPUT.replace("[1,1,0]", "[10,0,0]");
+    let (success, text, stderr) = run_json_cli("fabrik", &far_target, None).unwrap();
+    assert!(success, "{stderr}");
+    let report = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(
+        report.get("converged").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!((report.get("error").unwrap().as_f64().unwrap() - 7.0).abs() < 1e-5);
+}
+
+#[test]
+fn headless_features_mcp_stdio() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_arp-clone"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        for (i, (name, input)) in [
+            ("audit_animation", ANIMATION_INPUT),
+            ("solve_fabrik", FABRIK_INPUT),
+            ("bind_geodesic", GEODESIC_INPUT),
+            ("solve_fabrik", "{}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{}","arguments":{}}}}}"#, i+1, name, input).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<_> = stdout
+        .lines()
+        .map(|line| arp_clone::json::parse(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 5, "{stdout}");
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    for name in ["audit_animation", "solve_fabrik", "bind_geodesic"] {
+        assert!(tools
+            .iter()
+            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name)));
+    }
+    for (index, response) in responses.iter().enumerate().skip(1) {
+        let result = response.get("result").unwrap();
+        assert_eq!(
+            result.get("isError").and_then(|v| v.as_bool()),
+            Some(index == 4)
+        );
+        if index < 4 {
+            let text = result.get("content").unwrap().as_arr().unwrap()[0]
+                .get("text")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let payload = arp_clone::json::parse(text).unwrap();
+            let field = ["valid", "converged", "weights"][index - 1];
+            assert!(payload.get(field).is_some(), "{text}");
+        }
+    }
+}
+
 #[allow(
     clippy::unwrap_used,
     reason = "Test helper intentionally panics on malformed GLB fixture"

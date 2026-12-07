@@ -181,6 +181,14 @@ fn prop_arr(desc: &str, item_type: &str) -> Json {
     ])
 }
 
+fn prop_list(desc: &str, items: Json) -> Json {
+    obj(vec![
+        ("type", Json::s("array")),
+        ("description", Json::s(desc)),
+        ("items", items),
+    ])
+}
+
 fn prop_vec3(desc: &str) -> Json {
     obj(vec![
         ("type", Json::s("array")),
@@ -318,6 +326,70 @@ pub fn tools_list() -> Json {
                     ("max_influences", prop_int("Maximum bone influences per vertex (default: 4)")),
                 ],
                 &["weights"],
+            ),
+        ),
+        tool_def(
+            "audit_animation",
+            "Audit sampled animation for invalid quaternions, sign flips and loop position/rotation/velocity seams. Quaternions use [x,y,z,w]; looping clips include a duplicated endpoint. Returns valid (false on errors) and severity-tagged issues; does not modify the clip.",
+            schema_obj(
+                vec![
+                    ("times", prop_arr("Strictly increasing sample times in seconds (at least two)", "number")),
+                    ("tracks", prop_list("Named tracks with positions and/or rotations, one sample per time", schema_obj(
+                        vec![
+                            ("name", prop_str("Track name")),
+                            ("positions", prop_list("Translation samples in a consistent coordinate space", prop_vec3("Position"))),
+                            ("rotations", prop_list("Quaternion samples [x,y,z,w]", obj(vec![
+                                ("type", Json::s("array")),
+                                ("items", obj(vec![("type", Json::s("number"))])),
+                                ("minItems", Json::num(4.0)),
+                                ("maxItems", Json::num(4.0)),
+                            ]))),
+                        ], &["name"]
+                    ))),
+                    ("looping", prop_bool("Check loop closure and endpoint velocities (default false)")),
+                    ("position_tolerance", prop_num("Nonnegative loop position tolerance (default 0.001)")),
+                    ("rotation_tolerance", prop_num("Nonnegative loop angle tolerance in radians (default 0.01)")),
+                    ("velocity_tolerance", prop_num("Nonnegative seam velocity tolerance, units/s and radians/s (default 0.1)")),
+                ],
+                &["times", "tracks"],
+            ),
+        ),
+        tool_def(
+            "solve_fabrik",
+            "Solve a single long IK chain with FABRIK, fixed root and preserved segment lengths (no joint limits). Returns positions, converged, iterations and target error; an unreachable target is not a tool error.",
+            schema_obj(
+                vec![
+                    ("positions", prop_list("Ordered joint positions, at least two; no zero-length segments", prop_vec3("Joint position"))),
+                    ("target", prop_vec3("End-effector target in the same coordinate space")),
+                    ("tolerance", prop_num("Positive target distance tolerance (default 0.0001)")),
+                    ("max_iterations", prop_int("Iteration budget, 1..10000 (default 64)")),
+                ],
+                &["positions", "target"],
+            ),
+        ),
+        tool_def(
+            "bind_geodesic",
+            "Bind skin weights using shortest paths along mesh surface edges, not volumetric voxels. Each bone seeds its nearest vertices; disconnected unseeded components remain unweighted and are explicitly reported. Returns normalized top-K weights, unweighted_vertices and warnings.",
+            schema_obj(
+                vec![
+                    ("positions", prop_list("Mesh vertices in the same coordinate space as bones", prop_vec3("Vertex position"))),
+                    ("edges", prop_list("Undirected mesh edges [vertex_index,vertex_index]", obj(vec![
+                        ("type", Json::s("array")),
+                        ("items", obj(vec![("type", Json::s("integer")), ("minimum", Json::num(0.0))])),
+                        ("minItems", Json::num(2.0)),
+                        ("maxItems", Json::num(2.0)),
+                    ]))),
+                    ("bones", prop_list("Nonzero-length deform bone segments with unique names", schema_obj(
+                        vec![
+                            ("name", prop_str("Unique nonempty deform bone name")),
+                            ("head", prop_vec3("Bone head")),
+                            ("tail", prop_vec3("Bone tail")),
+                        ], &["name", "head", "tail"]
+                    ))),
+                    ("max_influences", prop_int("Influences per vertex, 1..32 (default 4)")),
+                    ("falloff", prop_num("Positive inverse-distance exponent (default 2)")),
+                ],
+                &["positions", "edges", "bones"],
             ),
         ),
         tool_def(
@@ -998,6 +1070,10 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 ("weights", Json::Arr(out)),
             ]))
         }
+
+        "audit_animation" => audit::audit_animation_json(args),
+        "solve_fabrik" => kinematics::solve_fabrik_json(args),
+        "bind_geodesic" => skin::bind_geodesic_json(args),
 
         "solve_two_bone_ik" => {
             let root = parse_vec3(args.get("root").ok_or("missing 'root'")?, "root")?;

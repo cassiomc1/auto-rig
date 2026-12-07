@@ -48,12 +48,27 @@ USAGE:
   arp-clone quickrig <bones.json> [--out FILE]
   arp-clone skeleton <rig.json> [--out FILE]
   arp-clone audit <rig.json> [--out FILE]
+  arp-clone audit-animation <clip.json> [--out FILE]
+  arp-clone fabrik <chain.json> [--out FILE]
+  arp-clone bind-geodesic <mesh.json> [--out FILE]
   arp-clone classify <points.json> [--out FILE]
   arp-clone skeletonize <points.json> [--voxel F] [--out FILE]
   arp-clone normalize-pose <rig.json> [--angle DEG] [--out FILE]
   arp-clone foot-lock <positions.json> [--ground Z] [--out FILE]
   arp-clone gen-data <output-dir>
   arp-clone help
+
+JSON INPUTS (new headless tools):
+  audit-animation: {times:[seconds,...], tracks:[{name,positions?:[[x,y,z],...],
+    rotations?:[[x,y,z,w],...]}], looping?:false, position_tolerance?:0.001,
+    rotation_tolerance?:0.01 (radians), velocity_tolerance?:0.1}
+    Loop clips include a duplicated endpoint; reports errors and warnings.
+  fabrik: {positions:[[x,y,z],...], target:[x,y,z], tolerance?:0.0001,
+    max_iterations?:64}; fixed root, no joint limits, reports convergence.
+  bind-geodesic: {positions:[[x,y,z],...], edges:[[i,j],...],
+    bones:[{name,head:[x,y,z],tail:[x,y,z]}], max_influences?:4, falloff?:2}
+    Surface-edge distances, not volumetric voxels; reports unweighted vertices.
+  audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
 ";
 
 fn fail(msg: &str) -> ! {
@@ -512,6 +527,25 @@ fn main() {
                 args.flag("out"),
             );
             if report.score < 100 {
+                exit(1);
+            }
+        }
+        "audit-animation" | "fabrik" | "bind-geodesic" => {
+            let path = args.pos(0, "input JSON path");
+            let input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let result = match command.as_str() {
+                "audit-animation" => audit::audit_animation_json(&input),
+                "fabrik" => kinematics::solve_fabrik_json(&input),
+                _ => arp_clone::skin::bind_geodesic_json(&input),
+            }
+            .unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&result), args.flag("out"));
+            let audit_failed = result.get("valid").and_then(Json::as_bool) == Some(false);
+            let unweighted = result
+                .get("unweighted_vertices")
+                .and_then(Json::as_arr)
+                .is_some_and(|vertices| !vertices.is_empty());
+            if audit_failed || unweighted {
                 exit(1);
             }
         }
