@@ -164,6 +164,22 @@ Headless verification of the binding:
 blender --background --factory-startup --python tests/test_blender_host.py
 ```
 
+### Blocky R15 preset and accessories with their own skeleton
+
+- `arp_host.retarget_ops` — `blocky_r15` preset (the 12-bone R15-like skeleton of the Nellinha Blox
+  `avatar_fino`, data in `data/remap_blocky_r15.json`): `build_blocky_r15()` creates it (leg IK driven by the
+  `ik_pernas` property, off by default) and `retarget_bake(source, target, f0, f1)` bakes its motion onto a Mixamo
+  skeleton (Tripo/Meshy characters) by bone **direction**, so a T-pose target and an arms-down source match and the
+  target keeps its proportions; facing is detected from the target's legs and feet.
+- `arp_host.accessory_ops` — accessories imported with their own armature (Sketchfab ponytails pinned to the head):
+  `rigidify_accessory()` freezes the mesh on the bone and drops the nested armature; `merge_accessory()` applies the
+  displayed pose as rest, joins the bones under the target bone of the character skeleton (one skeleton, exports
+  correctly to glTF/lampião) and marks them for `bake_spring()`, a damped spring bake so hair lags and settles.
+
+```bash
+blender --background --factory-startup --python tests/test_blocky_accessory.py
+```
+
 ## CLI guide
 
 ```bash
