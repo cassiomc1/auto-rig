@@ -7,7 +7,7 @@
 
 use crate::json::Json;
 use crate::mathx::{self, Vec3};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub const SCHEMA: &str = "arpc.rig";
 pub const SCHEMA_VERSION: u32 = 1;
@@ -116,30 +116,60 @@ impl RigDef {
         self.bones.iter().find(|b| b.name == name)
     }
 
-    /// Validation errors (empty = valid). Checks: duplicate names, missing
-    /// parents, zero-length bones, non-finite coordinates.
+    /// Validate hierarchy, bone geometry, and unit scale; an empty list means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for b in &self.bones {
-            if !seen.insert(b.name.as_str()) {
+        if !self.unit_scale.is_finite() || self.unit_scale <= 0.0 {
+            errors.push("unit_scale must be finite and positive".into());
+        }
+        let mut indices: HashMap<&str, usize> = HashMap::new();
+        for (i, b) in self.bones.iter().enumerate() {
+            if indices.insert(b.name.as_str(), i).is_some() {
                 errors.push(format!("duplicate reference bone '{}'", b.name));
             }
+        }
+        let mut parents = vec![None; self.bones.len()];
+        for (i, b) in self.bones.iter().enumerate() {
             if !b.head.is_finite() || !b.tail.is_finite() {
                 errors.push(format!("bone '{}' has non-finite coordinates", b.name));
-                continue;
-            }
-            if (b.tail - b.head).length() < mathx::MIN_BONE_LENGTH {
+            } else if (b.tail - b.head).length() < mathx::MIN_BONE_LENGTH {
                 errors.push(format!("bone '{}' has (near-)zero length", b.name));
             }
             if let Some(parent) = &b.parent {
-                if !seen.contains(parent.as_str()) && !self.bones.iter().any(|x| &x.name == parent)
-                {
+                parents[i] = indices.get(parent.as_str()).copied();
+                if parents[i].is_none() {
                     errors.push(format!(
                         "bone '{}' references missing parent '{}'",
                         b.name, parent
                     ));
                 }
+            }
+        }
+
+        // 0 = unvisited, 1 = on the current path, 2 = finished.
+        let mut states = vec![0u8; self.bones.len()];
+        for start in 0..self.bones.len() {
+            let mut current = Some(start);
+            while let Some(i) = current {
+                if states[i] != 0 {
+                    if states[i] == 1 {
+                        errors.push(format!(
+                            "parent cycle involving bone '{}'",
+                            self.bones[i].name
+                        ));
+                    }
+                    break;
+                }
+                states[i] = 1;
+                current = parents[i];
+            }
+            current = Some(start);
+            while let Some(i) = current {
+                if states[i] != 1 {
+                    break;
+                }
+                states[i] = 2;
+                current = parents[i];
             }
         }
         errors
@@ -251,8 +281,8 @@ impl RigDef {
         if schema != SCHEMA {
             return Err(format!("expected schema '{SCHEMA}', got '{schema}'"));
         }
-        let version = v.get("version").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64;
-        if version != SCHEMA_VERSION as i64 {
+        let version = v.get("version").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if version != SCHEMA_VERSION as f64 {
             return Err(format!("unsupported {SCHEMA} version {version}"));
         }
         let get_str = |key: &str| -> String {
@@ -440,6 +470,90 @@ mod tests {
     #[test]
     fn wrong_schema_rejected() {
         assert!(RigDef::from_json_str(r#"{"schema":"nope","version":1}"#).is_err());
+    }
+
+    fn bone(name: &str, parent: Option<&str>) -> RefBone {
+        RefBone {
+            name: name.into(),
+            head: Vec3::new(0.0, 0.0, 0.0),
+            tail: Vec3::new(0.0, 0.0, 1.0),
+            parent: parent.map(str::to_string),
+            limb: "spine".into(),
+        }
+    }
+
+    #[test]
+    fn self_parent_detected() {
+        let mut rig = RigDef::new("t", "empty");
+        rig.bones = vec![bone("root", Some("root"))];
+        assert!(rig.validate().iter().any(|e| e.contains("parent cycle")));
+    }
+
+    #[test]
+    fn multi_node_cycle_detected() {
+        let mut rig = RigDef::new("t", "empty");
+        rig.bones = vec![
+            bone("child", Some("a")),
+            bone("a", Some("b")),
+            bone("b", Some("c")),
+            bone("c", Some("a")),
+        ];
+        let errors = rig.validate();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("parent cycle"));
+    }
+
+    #[test]
+    fn out_of_order_parents_valid() {
+        let mut rig = RigDef::new("t", "empty");
+        rig.bones = vec![
+            bone("child", Some("middle")),
+            bone("sibling", Some("middle")),
+            bone("middle", Some("root")),
+            bone("root", None),
+        ];
+        assert!(rig.validate().is_empty(), "{:?}", rig.validate());
+    }
+
+    #[test]
+    fn missing_parent_and_invalid_coordinates_reported() {
+        let mut rig = RigDef::new("t", "empty");
+        let mut b = bone("child", Some("missing"));
+        b.head = Vec3::new(f32::NAN, 0.0, 0.0);
+        rig.bones.push(b);
+        let errors = rig.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("non-finite coordinates")));
+        assert!(errors.iter().any(|e| e.contains("missing parent")));
+    }
+
+    #[test]
+    fn unit_scale_must_be_finite_and_positive() {
+        let mut rig = RigDef::new("t", "empty");
+        for scale in [0.0, -0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            rig.unit_scale = scale;
+            assert!(rig.validate().iter().any(|e| e.contains("unit_scale")));
+        }
+        rig.unit_scale = 0.01;
+        assert!(rig.validate().is_empty());
+    }
+
+    #[test]
+    fn empty_preset_valid() {
+        assert!(RigDef::new("t", "empty").validate().is_empty());
+    }
+
+    #[test]
+    fn only_exact_schema_version_accepted() {
+        for version in ["1.5", "1.0000001", "0", "-1", "2", "null", "\"1\""] {
+            let text = format!(r#"{{"schema":"arpc.rig","version":{version}}}"#);
+            assert!(RigDef::from_json_str(&text).is_err(), "{text}");
+        }
+        assert!(RigDef::from_json_str(r#"{"schema":"arpc.rig"}"#).is_err());
+        for version in ["1", "1.0"] {
+            let text = format!(r#"{{"schema":"arpc.rig","version":{version}}}"#);
+            assert!(RigDef::from_json_str(&text).is_ok(), "{text}");
+        }
     }
 
     #[test]

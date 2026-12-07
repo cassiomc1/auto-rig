@@ -5,7 +5,7 @@
 //! - Two-bone IK: analytic joint position (law of cosines) for pole
 //!   calibration and host evaluators.
 //! - Root-motion / bake helpers: per-frame delta extraction and keyframe
-//!   simplification by translation epsilon.
+//!   simplification by translation epsilon while preserving rotation and scale.
 
 use crate::mathx::{Mat4, Vec3};
 
@@ -88,6 +88,258 @@ pub fn two_bone_ik(root: Vec3, pole: Vec3, target: Vec3, len1: f32, len2: f32) -
     Some(proj + perp_dir * h)
 }
 
+/// Result of a fixed-root FABRIK solve; `error` is the final endpoint distance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FabrikResult {
+    pub positions: Vec<Vec3>,
+    pub converged: bool,
+    pub iterations: usize,
+    pub error: f32,
+}
+
+// Double precision avoids overflow and cancellation during projection of f32 coordinates.
+type FabrikPoint = [f64; 3];
+fn fabrik_sub(a: FabrikPoint, b: FabrikPoint) -> FabrikPoint {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn fabrik_offset(a: FabrikPoint, d: FabrikPoint, scale: f64) -> FabrikPoint {
+    [
+        a[0] + d[0] * scale,
+        a[1] + d[1] * scale,
+        a[2] + d[2] * scale,
+    ]
+}
+fn fabrik_norm(a: FabrikPoint) -> f64 {
+    a[0].hypot(a[1]).hypot(a[2])
+}
+fn fabrik_unit(a: FabrikPoint, fallback: FabrikPoint) -> FabrikPoint {
+    let length = fabrik_norm(a);
+    if length == 0.0 {
+        fallback
+    } else {
+        [a[0] / length, a[1] / length, a[2] / length]
+    }
+}
+fn fabrik_point(v: Vec3) -> FabrikPoint {
+    [v.x as f64, v.y as f64, v.z as f64]
+}
+fn fabrik_distance_ok(distance: f64) -> bool {
+    distance.is_finite() && distance <= f32::MAX as f64
+}
+
+/// Fixed-root, constant-length FABRIK without angular limits or branches; iterations count full passes.
+pub fn solve_fabrik(
+    positions: &[Vec3],
+    target: Vec3,
+    tolerance: f32,
+    max_iterations: usize,
+) -> Result<FabrikResult, String> {
+    if positions.len() < 2 {
+        return Err("FABRIK requires at least two joints".into());
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err("tolerance must be positive and finite".into());
+    }
+    if !(1..=10_000).contains(&max_iterations) {
+        return Err("max_iterations must be in 1..=10000".into());
+    }
+    let mut p: Vec<_> = positions.iter().copied().map(fabrik_point).collect();
+    let target = fabrik_point(target);
+    if p.iter()
+        .chain(std::iter::once(&target))
+        .flatten()
+        .any(|v| !v.is_finite())
+    {
+        return Err("joint and target coordinates must be finite".into());
+    }
+    let lengths: Vec<_> = p
+        .windows(2)
+        .map(|w| fabrik_norm(fabrik_sub(w[1], w[0])))
+        .collect();
+    if lengths.iter().any(|&l| l == 0.0 || !fabrik_distance_ok(l)) {
+        return Err("segments must be nonzero with finite f32 distances".into());
+    }
+    let total: f64 = lengths.iter().sum();
+    let root = p[0];
+    let distance = fabrik_norm(fabrik_sub(target, root));
+    if !fabrik_distance_ok(total)
+        || !fabrik_distance_ok(distance)
+        || p.iter()
+            .any(|&v| !fabrik_distance_ok(fabrik_norm(fabrik_sub(v, target))))
+    {
+        return Err("chain or target distance exceeds f32 range".into());
+    }
+    let n = p.len() - 1;
+    let axis = fabrik_unit(
+        fabrik_sub(target, root),
+        fabrik_unit(fabrik_sub(p[1], root), [1.0, 0.0, 0.0]),
+    );
+    // Cross with the least aligned coordinate axis for a stable perpendicular.
+    let helper = if axis[0].abs() <= axis[1].abs() && axis[0].abs() <= axis[2].abs() {
+        [1.0, 0.0, 0.0]
+    } else if axis[1].abs() <= axis[2].abs() {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let perpendicular = fabrik_unit(
+        [
+            axis[1] * helper[2] - axis[2] * helper[1],
+            axis[2] * helper[0] - axis[0] * helper[2],
+            axis[0] * helper[1] - axis[1] * helper[0],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let mut iterations = 0;
+    let mut error = fabrik_norm(fabrik_sub(p[n], target));
+    let longest = (1..lengths.len()).fold(0, |longest, i| {
+        if lengths[i] >= lengths[longest] {
+            i
+        } else {
+            longest
+        }
+    });
+    let min_reach = (2.0 * lengths[longest] - total).max(0.0);
+    if error > tolerance as f64 && (distance >= total || distance <= min_reach && min_reach > 0.0) {
+        // Inner-unreachable targets require folding against the dominant segment.
+        for i in 0..n {
+            let sign = if distance < total && i != longest {
+                -1.0
+            } else {
+                1.0
+            };
+            p[i + 1] = fabrik_offset(p[i], axis, sign * lengths[i]);
+        }
+    } else {
+        let mut seeded = false;
+        while error > tolerance as f64 && iterations < max_iterations {
+            if !seeded && n > 1 && distance < total {
+                let collinear = p.iter().skip(1).all(|&point| {
+                    let d = fabrik_sub(point, root);
+                    let dot = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
+                    fabrik_norm(fabrik_offset(d, axis, -dot)) <= total * 1e-12
+                });
+                if collinear {
+                    // A deterministic bend escapes collinear stalls without stretching.
+                    let arc = std::f64::consts::TAU * (1.0 - distance / total);
+                    for i in 0..n {
+                        let angle = arc * (i as f64 + 0.5) / n as f64;
+                        let direction = fabrik_offset(
+                            [
+                                axis[0] * angle.cos(),
+                                axis[1] * angle.cos(),
+                                axis[2] * angle.cos(),
+                            ],
+                            perpendicular,
+                            angle.sin(),
+                        );
+                        p[i + 1] = fabrik_offset(p[i], direction, lengths[i]);
+                    }
+                    seeded = true;
+                }
+            }
+            p[n] = target;
+            for i in (0..n).rev() {
+                let direction = fabrik_unit(fabrik_sub(p[i], p[i + 1]), perpendicular);
+                p[i] = fabrik_offset(p[i + 1], direction, lengths[i]);
+            }
+            p[0] = root;
+            for i in 0..n {
+                let direction = fabrik_unit(fabrik_sub(p[i + 1], p[i]), perpendicular);
+                p[i + 1] = fabrik_offset(p[i], direction, lengths[i]);
+            }
+            iterations += 1;
+            error = fabrik_norm(fabrik_sub(p[n], target));
+        }
+    }
+    if p.iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v.abs() > f32::MAX as f64)
+    {
+        return Err("solved coordinates exceed f32 range".into());
+    }
+    let positions: Vec<_> = p
+        .iter()
+        .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
+        .collect();
+    if positions.windows(2).any(|w| w[0] == w[1]) {
+        return Err("solved segment collapses at f32 precision".into());
+    }
+    // Report the error of the returned (rounded) coordinates, not the workspace.
+    error = fabrik_norm(fabrik_sub(fabrik_point(positions[n]), target));
+    if !fabrik_distance_ok(error) {
+        return Err("solved error exceeds f32 range".into());
+    }
+    Ok(FabrikResult {
+        positions,
+        converged: error <= tolerance as f64,
+        iterations,
+        error: error as f32,
+    })
+}
+
+/// JSON adapter with default tolerance 0.0001 and iteration budget 64.
+pub fn solve_fabrik_json(args: &crate::json::Json) -> Result<crate::json::Json, String> {
+    use crate::json::Json;
+    fn number(value: &Json) -> Result<f32, String> {
+        let n = value.as_f64().ok_or("expected a number")?;
+        if !n.is_finite() || n.abs() > f32::MAX as f64 {
+            return Err("number must be finite and within f32 range".into());
+        }
+        Ok(n as f32)
+    }
+    fn point(value: &Json) -> Result<Vec3, String> {
+        let a = value.as_arr().ok_or("expected [x,y,z]")?;
+        if a.len() != 3 {
+            return Err("expected exactly three coordinates".into());
+        }
+        Ok(Vec3::new(number(&a[0])?, number(&a[1])?, number(&a[2])?))
+    }
+    let input = args
+        .get("positions")
+        .and_then(Json::as_arr)
+        .ok_or("positions must be an array")?;
+    let positions = input.iter().map(point).collect::<Result<Vec<_>, _>>()?;
+    let target = point(args.get("target").ok_or("target is required")?)?;
+    let tolerance = args
+        .get("tolerance")
+        .map(number)
+        .transpose()?
+        .unwrap_or(0.0001);
+    let max_iterations = match args.get("max_iterations") {
+        None => 64,
+        Some(v) => {
+            let n = v.as_f64().ok_or("max_iterations must be an integer")?;
+            if !n.is_finite() || n.fract() != 0.0 || !(1.0..=10_000.0).contains(&n) {
+                return Err("max_iterations must be an integer in 1..=10000".into());
+            }
+            n as usize
+        }
+    };
+    let result = solve_fabrik(&positions, target, tolerance, max_iterations)?;
+    Ok(Json::obj(vec![
+        (
+            "positions".into(),
+            Json::Arr(
+                result
+                    .positions
+                    .iter()
+                    .map(|p| {
+                        Json::Arr(vec![
+                            Json::num(p.x as f64),
+                            Json::num(p.y as f64),
+                            Json::num(p.z as f64),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("converged".into(), Json::Bool(result.converged)),
+        ("iterations".into(), Json::num(result.iterations as f64)),
+        ("error".into(), Json::num(result.error as f64)),
+    ]))
+}
+
 /// Per-frame root-motion delta: how the trajectory transform moved since
 /// the previous sample (`cur * prev^-1`, applied at the parent level).
 pub fn root_motion_delta(previous: Mat4, current: Mat4) -> Mat4 {
@@ -104,9 +356,7 @@ pub fn root_motion_deltas(samples: &[Mat4]) -> Vec<Mat4> {
     out
 }
 
-/// Simplify baked keys: keep the first sample, then any sample whose
-/// translation moved more than `epsilon` from the last kept sample, and
-/// always the last sample. Returns kept indices (for Simplify Factor).
+/// Translation-only reduction; rotation/scale transitions retain both adjacent samples.
 pub fn simplify_keys(samples: &[Mat4], epsilon: f32) -> Vec<usize> {
     if samples.is_empty() {
         return Vec::new();
@@ -116,7 +366,16 @@ pub fn simplify_keys(samples: &[Mat4], epsilon: f32) -> Vec<usize> {
     let mut last = translation(&samples[0]);
     for (i, m) in samples.iter().enumerate().skip(1) {
         let t = translation(m);
-        if (t - last).length() > epsilon {
+        let basis_changed = [0, 1, 2, 4, 5, 6, 8, 9, 10]
+            .iter()
+            .any(|&j| m.m[j] != samples[i - 1].m[j]);
+        if basis_changed {
+            // Retain the start of a rotation/scale transition, not just its end.
+            if kept.last().copied() != Some(i - 1) {
+                kept.push(i - 1);
+            }
+        }
+        if basis_changed || (t - last).length() > epsilon {
             kept.push(i);
             last = t;
         }
@@ -194,14 +453,15 @@ pub fn solve_foot_locking(
             p.z = ground_z;
         }
         // Smooth blend-out after stance release to avoid foot pop.
-        let blend = blend_frames.max(1);
+        let blend = blend_frames;
         for k in 0..blend {
             let idx = end + k;
             if idx >= n || locked[idx] {
                 break;
             }
             let t = (k as f32 + 1.0) / (blend as f32 + 1.0);
-            let s = t * t * (3.0 - 2.0 * t); // smoothstep
+            // Quintic easing has zero first and second derivatives at both endpoints.
+            let s = t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
             out[idx].x = ax * (1.0 - s) + positions[idx].x * s;
             out[idx].y = ay * (1.0 - s) + positions[idx].y * s;
             out[idx].z = (ground_z * (1.0 - s) + positions[idx].z * s).max(ground_z);
@@ -268,6 +528,147 @@ pub fn simulate_spring_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_fabrik_invariants(input: &[Vec3], result: &FabrikResult, target: Vec3) {
+        assert_eq!(input[0], result.positions[0]);
+        assert_eq!(input.len(), result.positions.len());
+        for (before, after) in input.windows(2).zip(result.positions.windows(2)) {
+            assert!(
+                ((before[1] - before[0]).length() - (after[1] - after[0]).length()).abs() < 2e-5
+            );
+        }
+        assert!(
+            ((result.positions.last().copied().unwrap() - target).length() - result.error).abs()
+                < 2e-5
+        );
+        assert!(result.iterations <= 64);
+    }
+
+    #[test]
+    fn fabrik_reachable_curved_and_long_chain() {
+        let curved = vec![
+            Vec3::new(2.0, 3.0, 4.0),
+            Vec3::new(3.0, 3.0, 4.0),
+            Vec3::new(3.0, 4.0, 4.0),
+            Vec3::new(4.0, 4.0, 4.0),
+        ];
+        let long: Vec<_> = (0..=32).map(|i| Vec3::new(i as f32, 0.0, 0.0)).collect();
+        for (chain, target) in [
+            (curved, Vec3::new(3.0, 3.5, 5.0)),
+            (long, Vec3::new(16.0, 8.0, 3.0)),
+        ] {
+            let result = solve_fabrik(&chain, target, 0.0001, 64).unwrap();
+            assert!(result.converged, "{result:?}");
+            check_fabrik_invariants(&chain, &result, target);
+        }
+    }
+
+    #[test]
+    fn fabrik_straight_interior_root_and_determinism() {
+        for bones in [2, 3, 4, 32] {
+            let chain: Vec<_> = (0..=bones).map(|i| Vec3::new(i as f32, 0.0, 0.0)).collect();
+            for target in [Vec3::new(0.5, 0.0, 0.0), chain[0]] {
+                let result = solve_fabrik(&chain, target, 0.0001, 64).unwrap();
+                assert!(
+                    result.converged,
+                    "bones={bones} target={target:?} {result:?}"
+                );
+                check_fabrik_invariants(&chain, &result, target);
+                assert_eq!(result, solve_fabrik(&chain, target, 0.0001, 64).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn fabrik_unreachable_and_already_solved() {
+        let chain = [
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(2.0, 2.0, 3.0),
+            Vec3::new(2.0, 3.0, 3.0),
+        ];
+        let target = Vec3::new(1.0, 7.0, 3.0);
+        let result = solve_fabrik(&chain, target, 0.0001, 64).unwrap();
+        assert!(!result.converged);
+        assert_eq!(result.error, 3.0);
+        assert_eq!(result.positions[2], Vec3::new(1.0, 4.0, 3.0));
+        check_fabrik_invariants(&chain, &result, target);
+        let result = solve_fabrik(&chain, chain[2], 0.0001, 64).unwrap();
+        assert!(result.converged);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.positions, chain);
+        let near = solve_fabrik(&chain, Vec3::new(1.0, 4.00001, 3.0), 0.0001, 64).unwrap();
+        assert!(near.converged);
+        let unequal = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+        ];
+        let result = solve_fabrik(&unequal, unequal[0], 0.0001, 64).unwrap();
+        assert!(!result.converged);
+        assert_eq!(result.error, 2.0);
+        check_fabrik_invariants(&unequal, &result, unequal[0]);
+    }
+
+    #[test]
+    fn fabrik_invalid_geometry_and_options() {
+        let zero = Vec3::new(0.0, 0.0, 0.0);
+        let chain = [zero, Vec3::new(1.0, 0.0, 0.0)];
+        for points in [
+            &[][..],
+            &chain[..1],
+            &[zero, zero][..],
+            &[zero, Vec3::new(f32::NAN, 0.0, 0.0)][..],
+            &[
+                Vec3::new(-f32::MAX, 0.0, 0.0),
+                Vec3::new(f32::MAX, 0.0, 0.0),
+            ][..],
+        ] {
+            assert!(solve_fabrik(points, zero, 0.0001, 64).is_err());
+        }
+        for tolerance in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(solve_fabrik(&chain, zero, tolerance, 64).is_err());
+        }
+        for iterations in [0, 10001, usize::MAX] {
+            assert!(solve_fabrik(&chain, zero, 0.0001, iterations).is_err());
+        }
+        assert!(solve_fabrik(&chain, Vec3::new(f32::INFINITY, 0.0, 0.0), 0.0001, 64).is_err());
+        let huge = [zero, Vec3::new(f32::MAX, 0.0, 0.0), zero];
+        assert!(solve_fabrik(&huge, zero, 0.0001, 64).is_err());
+    }
+
+    #[test]
+    fn fabrik_json_contract_and_validation() {
+        use crate::json::{parse, Json};
+        let valid = parse(r#"{"positions":[[0,0,0],[1,0,0],[2,0,0]],"target":[0.5,0,0]}"#).unwrap();
+        let output = solve_fabrik_json(&valid).unwrap();
+        assert_eq!(output.get("converged"), Some(&Json::Bool(true)));
+        assert_eq!(output.get("positions").unwrap().as_arr().unwrap().len(), 3);
+        assert!(output.get("error").unwrap().as_f64().unwrap() <= 0.0001);
+        assert!(output.get("iterations").unwrap().as_f64().unwrap() <= 64.0);
+        for (key, value) in [
+            ("max_iterations", Json::num(1.5)),
+            ("max_iterations", Json::num(0.0)),
+            ("max_iterations", Json::num(10001.0)),
+            ("max_iterations", Json::num(f64::INFINITY)),
+            ("max_iterations", Json::s("64")),
+            ("max_iterations", Json::Null),
+            ("tolerance", Json::num(0.0)),
+            ("tolerance", Json::num(1e-100)),
+            ("tolerance", Json::num(f64::NAN)),
+            ("tolerance", Json::Null),
+            ("target", Json::Arr(vec![Json::num(1e100); 3])),
+            ("target", Json::Arr(vec![Json::num(0.0); 2])),
+            ("positions", Json::Arr(vec![])),
+        ] {
+            let mut args = valid.clone();
+            if let Json::Obj(ref mut pairs) = args {
+                pairs.retain(|(k, _)| k != key);
+                pairs.push((key.into(), value));
+            }
+            assert!(solve_fabrik_json(&args).is_err(), "{args:?}");
+        }
+        assert!(solve_fabrik_json(&Json::Null).is_err());
+    }
 
     #[test]
     fn soft_ik_hard_when_zero() {
@@ -356,6 +757,53 @@ mod tests {
         assert!(kept.len() < 10 && kept.len() >= 2, "{kept:?}");
         assert!(simplify_keys(&[], 0.1).is_empty());
         assert_eq!(simplify_keys(&samples[..1], 0.1), vec![0]);
+    }
+
+    #[test]
+    fn simplify_keys_preserves_rotation_and_scale_transitions() {
+        let rotated = crate::mathx::Quat::from_axis_angle(
+            Vec3::new(0.0, 0.0, 1.0),
+            std::f32::consts::FRAC_PI_2,
+        )
+        .to_mat4();
+        let mut scaled = Mat4::IDENTITY;
+        scaled.m[0] = 2.0;
+        for changed in [rotated, scaled] {
+            let samples = [Mat4::IDENTITY, Mat4::IDENTITY, changed, Mat4::IDENTITY];
+            assert_eq!(simplify_keys(&samples, 0.1), vec![0, 1, 2, 3]);
+        }
+        assert_eq!(simplify_keys(&[rotated; 5], 0.1), vec![0, 4]);
+    }
+
+    #[test]
+    fn foot_locking_zero_blend_preserves_released_samples() {
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.5),
+        ];
+        let (out, locked) = solve_foot_locking(&positions, 0.0, 0.03, 0.03, 0);
+        assert_eq!(locked, vec![true, true, false]);
+        assert_eq!(out, positions);
+    }
+
+    #[test]
+    fn foot_locking_quintic_release_stays_between_anchor_and_motion() {
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.5),
+            Vec3::new(2.0, 0.0, 0.5),
+            Vec3::new(3.0, 0.0, 0.5),
+            Vec3::new(4.0, 0.0, 0.5),
+        ];
+        let (out, locked) = solve_foot_locking(&positions, 0.0, 0.03, 0.03, 3);
+        assert_eq!(locked, vec![true, true, false, false, false, false]);
+        for (i, factor) in [(2, 53.0 / 512.0), (3, 0.5), (4, 459.0 / 512.0)] {
+            assert!((out[i].x - positions[i].x * factor).abs() < 1e-6);
+            assert!((out[i].z - positions[i].z * factor).abs() < 1e-6);
+        }
+        assert_eq!(out[5], positions[5]);
     }
 
     #[test]
