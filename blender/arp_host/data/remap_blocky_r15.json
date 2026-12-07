@@ -1,0 +1,231 @@
+{
+ "schema": "arpc.remap",
+ "version": 1,
+ "preset": "blocky_r15",
+ "about": "Esqueleto R15-like do avatar_fino (Nellinha Blox): 12 ossos, roll 0, ossos verticais, frente para -Y, lado L em +X. Mapa para esqueletos Mixamo (personagens Tripo/Meshy).",
+ "source_facing": {
+  "forward": [
+   0,
+   -1,
+   0
+  ],
+  "left": [
+   1,
+   0,
+   0
+  ],
+  "up": [
+   0,
+   0,
+   1
+  ]
+ },
+ "root": {
+  "source": "root",
+  "target": "Hips"
+ },
+ "map": {
+  "quadril": "Hips",
+  "tronco": "Spine",
+  "cabeca": "Head",
+  "braco_sup.L": "LeftArm",
+  "braco_inf.L": "LeftForeArm",
+  "braco_sup.R": "RightArm",
+  "braco_inf.R": "RightForeArm",
+  "perna_sup.L": "LeftUpLeg",
+  "perna_inf.L": "LeftLeg",
+  "perna_sup.R": "RightUpLeg",
+  "perna_inf.R": "RightLeg"
+ },
+ "spread": {
+  "Spine": [
+   "Spine1",
+   "Spine2"
+  ]
+ },
+ "skeleton": [
+  [
+   "root",
+   [
+    0,
+    0,
+    0.88
+   ],
+   [
+    0,
+    0,
+    0.98
+   ],
+   null
+  ],
+  [
+   "quadril",
+   [
+    0,
+    0,
+    0.88
+   ],
+   [
+    0,
+    0,
+    1.04
+   ],
+   "root"
+  ],
+  [
+   "tronco",
+   [
+    0,
+    0,
+    1.04
+   ],
+   [
+    0,
+    0,
+    1.48
+   ],
+   "quadril"
+  ],
+  [
+   "cabeca",
+   [
+    0,
+    0,
+    1.48
+   ],
+   [
+    0,
+    0,
+    1.91
+   ],
+   "tronco"
+  ],
+  [
+   "braco_sup.R",
+   [
+    -0.25,
+    0,
+    1.43
+   ],
+   [
+    -0.25,
+    0,
+    1.1
+   ],
+   "tronco"
+  ],
+  [
+   "braco_inf.R",
+   [
+    -0.25,
+    0,
+    1.1
+   ],
+   [
+    -0.25,
+    0,
+    0.8
+   ],
+   "braco_sup.R"
+  ],
+  [
+   "perna_sup.R",
+   [
+    -0.085,
+    0,
+    0.88
+   ],
+   [
+    -0.085,
+    0,
+    0.48
+   ],
+   "quadril"
+  ],
+  [
+   "perna_inf.R",
+   [
+    -0.085,
+    0,
+    0.48
+   ],
+   [
+    -0.085,
+    0,
+    0.08
+   ],
+   "perna_sup.R"
+  ],
+  [
+   "braco_sup.L",
+   [
+    0.25,
+    0,
+    1.43
+   ],
+   [
+    0.25,
+    0,
+    1.1
+   ],
+   "tronco"
+  ],
+  [
+   "braco_inf.L",
+   [
+    0.25,
+    0,
+    1.1
+   ],
+   [
+    0.25,
+    0,
+    0.8
+   ],
+   "braco_sup.L"
+  ],
+  [
+   "perna_sup.L",
+   [
+    0.085,
+    0,
+    0.88
+   ],
+   [
+    0.085,
+    0,
+    0.48
+   ],
+   "quadril"
+  ],
+  [
+   "perna_inf.L",
+   [
+    0.085,
+    0,
+    0.48
+   ],
+   [
+    0.085,
+    0,
+    0.08
+   ],
+   "perna_sup.L"
+  ]
+ ],
+ "leg_ik": [
+  {
+   "bone": "perna_inf.L",
+   "chain": 2,
+   "target": "ik_pe.L",
+   "pole": "ik_joelho.L"
+  },
+  {
+   "bone": "perna_inf.R",
+   "chain": 2,
+   "target": "ik_pe.R",
+   "pole": "ik_joelho.R"
+  }
+ ],
+ "altura": 1.86
+}
