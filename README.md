@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-23%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-93%20Rust%20%2B%2092%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/MCP-26%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/tests-127%20Rust%20%2B%2095%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -49,10 +49,11 @@ src/
   smart.rs                  deterministic Smart markers: raycast projection,
                             geometric body solver, voxel-centroid fingers
   skin.rs                   weight clean/limit(4)/C0-continuous sparsification,
-                            twist smoothing, prop/weapon rigidify, voxel transfer
-  kinematics.rs             analytic 2-bone IK, Soft IK, foot-locking grounding,
+                            twist smoothing, prop rigidify, voxel transfer,
+                            surface-geodesic binding
+  kinematics.rs             analytic 2-bone IK, FABRIK, Soft IK, foot locking,
                             Verlet/XPBD spring-bone physics, root-motion delta
-  audit.rs                  pure-Rust Rig Perfection Auditor (G1..G6, 0-100 score)
+  audit.rs                  Rig Perfection Auditor (G1..G6) and animation auditing
   skeletonize.rs            creature classifier, 1D medial-axis curve-skeleton,
                             auto A-Pose/T-Pose rest-pose normalization
   facial.rs                 facial bone derivation + shape-key naming
@@ -73,7 +74,7 @@ blender/
                             custom shapes, Smart snap/mirror
     skin_ops.py             UV-seam-welded capsule-diffusion + heat binding,
                             C0 top-4 sparsification, prop rigidify
-    anim_library.py         zero-marker 1-click auto-rig & 6 procedural anims
+    anim_library.py         zero-marker 1-click auto-rig & 11 procedural anims
     export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
     ui.py                   N-panel tabs (ARP), operators, control picker
     data/                   Rust-generated preset + skeleton JSON (gen-data)
@@ -105,14 +106,15 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **23 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **26 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
 `get_export_profile`, `export_skeleton_glb`, `validate_glb`,
 `list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
 `classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
-`solve_foot_locking`, and optional `blender_run_pipeline`), **20 resources**
+`solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
+and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -121,7 +123,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 93 tests: 90 unit + 3 end-to-end integration
+cargo test            # 127 tests: 120 unit + 7 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -206,6 +208,35 @@ profile, joint names, rest bounds, and animation frame ranges — the exact
 artifact the lampiao bridge (`py/lampiao_blender.py` hook) and DuMalEngine
 Studio consume.
 
+### Animation auditing, FABRIK, and surface-geodesic binding
+
+These extensions run in the Rust library, CLI, or MCP without Blender. They
+are not Blender UI operators and do not replace the host's existing IK or
+binding pipeline automatically.
+
+| CLI command | MCP tool | Purpose |
+|---|---|---|
+| `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair |
+| `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
+| `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
+
+```bash
+arp-clone audit-animation clip.json --out audit.json
+arp-clone fabrik chain.json --out solved-chain.json
+arp-clone bind-geodesic mesh.json --out weights.json
+```
+
+Use the [JSON examples and contracts](docs/MCP.md#5-headless-geometry-and-animation-tools)
+to create these input files. All three commands emit JSON to stdout unless
+`--out` is supplied. Audit errors and unweighted geodesic vertices produce a
+report and exit status 1; warnings alone do not. FABRIK nonconvergence is a
+valid result with `converged: false`, not a command failure. Malformed input
+fails validation. MCP clients must inspect report fields as well as `isError`.
+
+Geodesic binding never bridges disconnected components: components without
+bone seeds remain unweighted and are reported for the caller to resolve.
+Real-asset deformation quality and engine playback still require external QA.
+
 ## Coordinate and naming conventions
 
 - Character faces **−Y**, up is **+Z**, `.l` = **+X**, `.r` = **−X**, `.x` = center.
@@ -232,7 +263,7 @@ See `docs/SPEC.md` §13 and `docs/IMPLEMENTATION.md`. The Rust core (presets,
 skeleton derivation, Smart solving, skinning math, facial derivation,
 remap, quick rig detection, export profiles, GLB skeleton export) is
 implemented and tested, and the Blender host binding is implemented and
-verified headlessly (92 Blender checks: reference creation, Match to Rig,
+verified headlessly (95 Blender checks: reference creation, Match to Rig,
 IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
 Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
 Optimize + head/hips/heel refinements, dumal/lampiao GLB and UE FBX

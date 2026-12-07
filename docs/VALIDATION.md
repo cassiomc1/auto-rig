@@ -26,11 +26,11 @@ installed; they cannot be completed from this repository alone.
 ```bash
 cargo fmt --check                                              # Rust formatting
 cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
-cargo test                                                     # Rust core (93 tests: 90 unit + 3 integration)
+cargo test                                                     # Rust core (127 tests: 120 unit + 7 integration)
 ./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
 ./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \
-  --python tests/test_blender_host.py                          # Blender binding (92 checks, 4.2–5.x)
+  --python-exit-code 1 --python tests/test_blender_host.py                          # Blender binding (95 checks locally on 5.3; CI uses 4.5)
 python3 scripts/validate_glb.py --lampiao <file.glb>           # Python glTF structural validation
 blender --background --factory-startup \
   --python scripts/benchmark_blender.py                        # bind/export timings
@@ -39,6 +39,39 @@ INPUT_GLB=/path/to/char.glb blender --background --factory-startup \
 INPUT_GLB=/path/to/char.glb blender --background --factory-startup \
   --python scripts/test_30s_animation.py                       # 30s (900-frame) multi-stage animation benchmark
 ```
+
+## Headless extension regression coverage
+
+These tests cover extensions beyond SPEC §17, not additional engine-import
+or visual-quality certifications.
+
+| Area | Automated coverage | Remaining limitation |
+|---|---|---|
+| Animation audit | Malformed shapes/options, nonfinite/out-of-range samples, timestamp ordering, quaternion norms/sign equivalence, loop position/rotation and velocity seams | Sampled JSON channels only; no automatic clip repair or GLB channel extraction |
+| FABRIK | Curved and 32-segment chains, collinear starts, target at root, unreachable/already-solved targets, fixed root, segment lengths, determinism, invalid inputs | No joint limits, multiple effectors, or Blender IK integration |
+| Surface-geodesic binding | Folded-U topology, independent components, isolated/zero-cost vertices, tied seeds, scale invariance, top-K normalization, malformed graphs/bones | Surface-edge graph only; real-asset deformation and large-mesh profiling remain external |
+| CLI/MCP | All three tools discovered/called over stdio; stdout/file output; rejected requests; diagnostic reports and CLI failure exit codes | Clients must inspect `valid`, `converged`, and `unweighted_vertices` |
+| Core robustness | Rig cycles, invalid unit scale/exact schema version, invalid/tiny/large weights, rotation/scale key retention, quintic foot-lock release and zero-blend behavior | Does not replace visual rig QA |
+
+```bash
+cargo test animation_
+cargo test fabrik_
+cargo test geodesic_
+cargo test --test integration headless_features_
+```
+
+For manual CLI checks, create the input JSON files from the
+[MCP guide examples](MCP.md#5-headless-geometry-and-animation-tools), then run:
+
+```bash
+./target/release/arp-clone audit-animation clip.json --out audit.json
+./target/release/arp-clone fabrik chain.json --out solved-chain.json
+./target/release/arp-clone bind-geodesic mesh.json --out weights.json
+```
+
+The local Blender 5.3 host regression completed with 95 checks and zero
+failures. Export logs still contain missing-animation-target warnings; the
+passing structural tests do not establish visual animation parity.
 
 ## External checklist (per engine)
 
