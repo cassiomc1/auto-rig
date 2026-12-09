@@ -2,7 +2,7 @@
  "schema": "arpc.remap",
  "version": 1,
  "preset": "blocky_r15",
- "about": "Esqueleto R15-like do avatar_fino (Nellinha Blox): 12 ossos, roll 0, ossos verticais, frente para -Y, lado L em +X. Mapa para esqueletos Mixamo (personagens Tripo/Meshy).",
+ "about": "R15-like skeleton of avatar_fino (Nellinha Blox): 12 bones, roll 0, vertical bones, facing -Y, L side on +X. Bone names are the avatar's own. Map to Mixamo skeletons (Tripo/Meshy characters).",
  "source_facing": {
   "forward": [
    0,
@@ -217,15 +217,15 @@
   {
    "bone": "perna_inf.L",
    "chain": 2,
-   "target": "ik_pe.L",
-   "pole": "ik_joelho.L"
+   "target": "ik_foot.L",
+   "pole": "ik_knee.L"
   },
   {
    "bone": "perna_inf.R",
    "chain": 2,
-   "target": "ik_pe.R",
-   "pole": "ik_joelho.R"
+   "target": "ik_foot.R",
+   "pole": "ik_knee.R"
   }
  ],
- "altura": 1.86
+ "height": 1.86
 }
