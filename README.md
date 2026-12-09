@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.jpg" alt="Auto-Rig — Pure Rust Core • Blender • MCP" width="100%">
+  <img src="docs/hero.gif" alt="Auto-Rig — Pure Rust Core • Blender • MCP" width="100%">
 </p>
 
 <p align="center">
