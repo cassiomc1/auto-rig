@@ -127,6 +127,11 @@ cargo test            # 127 tests: 120 unit + 7 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
+Everything in this repository is written in English (code, comments, messages, docs, names, PR titles). CI's
+`english` job fails a pull request that adds Portuguese lines; run `python3 scripts/check_english.py` (added lines
+vs `origin/main`) before pushing. A line that must keep Portuguese (such as the avatar_fino bone names in
+`data/remap_blocky_r15.json`) carries `pt-ok`.
+
 ## Blender host binding
 
 `blender/arp_host` is a thin Blender addon that realizes the Rust-derived
@@ -168,7 +173,7 @@ blender --background --factory-startup --python tests/test_blender_host.py
 
 - `arp_host.retarget_ops` — `blocky_r15` preset (the 12-bone R15-like skeleton of the Nellinha Blox
   `avatar_fino`, data in `data/remap_blocky_r15.json`): `build_blocky_r15()` creates it (leg IK driven by the
-  `ik_pernas` property, off by default) and `retarget_bake(source, target, f0, f1)` bakes its motion onto a Mixamo
+  `leg_ik_amount` property, off by default) and `retarget_bake(source, target, f0, f1)` bakes its motion onto a Mixamo
   skeleton (Tripo/Meshy characters) by bone **direction**, so a T-pose target and an arms-down source match and the
   target keeps its proportions; facing is detected from the target's legs and feet.
 - `arp_host.accessory_ops` — accessories imported with their own armature (Sketchfab ponytails pinned to the head):

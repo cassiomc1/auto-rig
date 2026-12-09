@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Teste headless do preset blocky_r15 (retarget por direção) e dos acessórios com esqueleto próprio.
+"""Headless test of the blocky_r15 preset (direction-based retargeting) and of accessories with their own skeleton.
 
 Run: blender --background --factory-startup --python tests/test_blocky_accessory.py
 
-Sem assets externos: monta um alvo estilo Mixamo (braços em T, frente +X), anima o blocky_r15 e confere a direção
-dos ossos no alvo; monta um personagem com um "rabo de cavalo" de esqueleto próprio (repouso diferente da pose,
-como os GLB do Sketchfab), funde/achata e confere que a malha não sai do lugar e que a mola atrasa a ponta.
+No external assets: builds a Mixamo-style target (T-pose arms, facing +X), animates blocky_r15 and checks the bone
+directions on the target; builds a character with a "ponytail" that has its own skeleton (rest different from the
+pose, like Sketchfab GLBs), merges/flattens it and checks that the mesh stays in place and that the spring delays
+the tip. `braco_sup.L` is a bone of the avatar_fino skeleton (its names are kept as they are).
 """
 import math
 import os
@@ -23,9 +24,9 @@ def check(condition, message):
         FAILURES.append(message)
 
 
-def _arm(nome, ossos, loc=(0, 0, 0)):
-    ad = bpy.data.armatures.new(nome)
-    arm = bpy.data.objects.new(nome, ad)
+def _arm(name, bones, loc=(0, 0, 0)):
+    ad = bpy.data.armatures.new(name)
+    arm = bpy.data.objects.new(name, ad)
     bpy.context.scene.collection.objects.link(arm)
     arm.location = loc
     for o in bpy.context.selected_objects:
@@ -34,7 +35,7 @@ def _arm(nome, ossos, loc=(0, 0, 0)):
     arm.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
     eb = {}
-    for n, h, t, p in ossos:
+    for n, h, t, p in bones:
         b = ad.edit_bones.new(n)
         b.head, b.tail = h, t
         if p:
@@ -45,9 +46,9 @@ def _arm(nome, ossos, loc=(0, 0, 0)):
 
 
 def _mixamo():
-    """Alvo Mixamo mínimo: frente +X, esquerda +Y, braços em T."""
+    """Minimal Mixamo target: facing +X, left +Y, T-pose arms."""
     ns = "mixamorig:"
-    return _arm("alvo", [
+    return _arm("target", [
         (ns + "Hips", (0, 0, 0.5), (0, 0, 0.56), None),
         (ns + "Spine", (0, 0, 0.56), (0, 0, 0.7), ns + "Hips"),
         (ns + "Head", (0, 0, 0.8), (0, 0, 0.9), ns + "Spine"),
@@ -64,59 +65,59 @@ def _mixamo():
     ])
 
 
-def _dir(arm, nome):
-    pb = arm.pose.bones[nome]
+def _dir(arm, name):
+    pb = arm.pose.bones[name]
     return (pb.tail - pb.head).normalized()
 
 
-def teste_retarget(RO):
-    src = RO.build_blocky_r15("fonte")
-    check(len(src.data.bones) == 16 and src.get("arpc_preset") == "blocky_r15", "blocky_r15: 12 ossos + 4 alvos de IK")
-    alvo = _mixamo()
-    # quadro 1: repouso (braços para baixo); quadro 2: braço esquerdo levantado para a frente (−Y no avatar)
+def test_retarget(RO):
+    src = RO.build_blocky_r15("source")
+    check(len(src.data.bones) == 16 and src.get("arpc_preset") == "blocky_r15", "blocky_r15: 12 bones + 4 IK targets")
+    target = _mixamo()
+    # frame 1: rest (arms down); frame 2: left arm raised forward (−Y on the avatar)
     pb = src.pose.bones["braco_sup.L"]
     pb.rotation_mode = "QUATERNION"
     pb.rotation_quaternion = (1, 0, 0, 0)
     pb.keyframe_insert("rotation_quaternion", frame=1)
-    pb.rotation_quaternion = Euler((math.radians(-90), 0, 0)).to_quaternion()   # aponta para −Y (frente)
+    pb.rotation_quaternion = Euler((math.radians(-90), 0, 0)).to_quaternion()   # points to −Y (forward)
     pb.keyframe_insert("rotation_quaternion", frame=2)
-    n = RO.retarget_bake(src, alvo, 1, 2)
-    check(n == 11, f"retarget: 11 ossos mapeados ({n})")
-    cena = bpy.context.scene
-    cena.frame_set(1)
-    d1 = _dir(alvo, "mixamorig:LeftArm")
-    check(d1.z < -0.95, f"repouso do avatar (braço para baixo) vira braço para baixo no alvo em T ({d1})")
-    cena.frame_set(2)
-    d2 = _dir(alvo, "mixamorig:LeftArm")
-    check(d2.x > 0.95, f"braço à frente do avatar (−Y) vira frente do alvo (+X) ({d2})")
-    dperna = _dir(alvo, "mixamorig:LeftUpLeg")
-    check(dperna.z < -0.95, f"perna segue o repouso ({dperna})")
+    n = RO.retarget_bake(src, target, 1, 2)
+    check(n == 11, f"retarget: 11 bones mapped ({n})")
+    scene = bpy.context.scene
+    scene.frame_set(1)
+    d1 = _dir(target, "mixamorig:LeftArm")
+    check(d1.z < -0.95, f"avatar rest (arm down) becomes arm down on the T-pose target ({d1})")
+    scene.frame_set(2)
+    d2 = _dir(target, "mixamorig:LeftArm")
+    check(d2.x > 0.95, f"avatar arm forward (−Y) becomes target forward (+X) ({d2})")
+    dleg = _dir(target, "mixamorig:LeftUpLeg")
+    check(dleg.z < -0.95, f"leg follows the rest pose ({dleg})")
 
 
-def _personagem_com_rabo():
-    corpo = _arm("corpo", [("tronco", (0, 0, 0), (0, 0, 1), None), ("cabeca", (0, 0, 1), (0, 0, 1.4), "tronco")])
-    rabo = _arm("rabo", [("r1", (0, 0, 0), (0, 0, -0.2), None), ("r2", (0, 0, -0.2), (0, 0, -0.4), "r1")])
-    rabo.parent, rabo.parent_type, rabo.parent_bone = corpo, "BONE", "cabeca"
+def _character_with_ponytail():
+    body = _arm("body", [("spine", (0, 0, 0), (0, 0, 1), None), ("head", (0, 0, 1), (0, 0, 1.4), "spine")])
+    ponytail = _arm("ponytail", [("r1", (0, 0, 0), (0, 0, -0.2), None), ("r2", (0, 0, -0.2), (0, 0, -0.4), "r1")])
+    ponytail.parent, ponytail.parent_type, ponytail.parent_bone = body, "BONE", "head"
     bpy.context.view_layer.update()
-    rabo.matrix_world = Matrix.Translation((0, 0.15, 1.3))
-    # pose exibida diferente do repouso (como os GLB do Sketchfab)
-    rabo.pose.bones["r1"].rotation_mode = "XYZ"
-    rabo.pose.bones["r1"].rotation_euler = (math.radians(30), 0, 0)
+    ponytail.matrix_world = Matrix.Translation((0, 0.15, 1.3))
+    # displayed pose different from the rest pose (like Sketchfab GLBs)
+    ponytail.pose.bones["r1"].rotation_mode = "XYZ"
+    ponytail.pose.bones["r1"].rotation_euler = (math.radians(30), 0, 0)
     bpy.ops.mesh.primitive_cube_add(size=0.1, location=(0, 0.15, 1.0))
     m = bpy.context.object
-    m.name = "rabo_malha"
-    m.parent = rabo
+    m.name = "ponytail_mesh"
+    m.parent = ponytail
     bpy.context.view_layer.update()
     m.matrix_world = Matrix.Translation((0, 0.15, 1.0))
     md = m.modifiers.new("Armature", "ARMATURE")
-    md.object = rabo
+    md.object = ponytail
     vg = m.vertex_groups.new(name="r2")
     vg.add(range(len(m.data.vertices)), 1.0, "REPLACE")
     bpy.context.view_layer.update()
-    return corpo, rabo, m
+    return body, ponytail, m
 
 
-def _verts_mundo(m):
+def _world_verts(m):
     dg = bpy.context.evaluated_depsgraph_get()
     ev = m.evaluated_get(dg)
     me = ev.to_mesh()
@@ -125,50 +126,50 @@ def _verts_mundo(m):
     return pts
 
 
-def _desvio(a, b):
+def _deviation(a, b):
     return max((x - y).length for x, y in zip(a, b))
 
 
-def teste_acessorio(AO, modo):
+def test_accessory(AO, mode):
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    corpo, rabo, m = _personagem_com_rabo()
-    check(AO.nested_accessory_armatures(corpo) == [rabo], f"{modo}: acha a armature aninhada")
-    antes = _verts_mundo(m)
-    if modo == "rigido":
-        AO.rigidify_accessory(rabo)
+    body, ponytail, m = _character_with_ponytail()
+    check(AO.nested_accessory_armatures(body) == [ponytail], f"{mode}: finds the nested armature")
+    before = _world_verts(m)
+    if mode == "rigid":
+        AO.rigidify_accessory(ponytail)
     else:
-        nomes = AO.merge_accessory(rabo, corpo, bone="cabeca", spring=dict(stiffness=0.2, damping=0.7))
-        check(len(nomes) == 2 and all(n in corpo.data.bones for n in nomes), f"{modo}: ossos fundidos no corpo")
-        check(corpo.data.bones[nomes[0]].parent.name == "cabeca", f"{modo}: raiz do rabo filha de cabeca")
+        names = AO.merge_accessory(ponytail, body, bone="head", spring=dict(stiffness=0.2, damping=0.7))
+        check(len(names) == 2 and all(n in body.data.bones for n in names), f"{mode}: bones merged into the body")
+        check(body.data.bones[names[0]].parent.name == "head", f"{mode}: ponytail root is a child of head")
     bpy.context.view_layer.update()
-    check(not AO.nested_accessory_armatures(corpo), f"{modo}: sem esqueleto aninhado")
-    dv = _desvio(antes, _verts_mundo(m))
-    check(dv < 1e-4, f"{modo}: malha não sai do lugar (desvio {dv:.2e})")
-    # a cabeça gira: o rabo acompanha (e, fundido com mola, a ponta atrasa)
-    cab = corpo.pose.bones["cabeca"]
-    cab.rotation_mode = "XYZ"
-    cab.rotation_euler = (0, 0, 0)
-    cab.keyframe_insert("rotation_euler", frame=1)
-    cab.rotation_euler = (0, 0, math.radians(60))
-    cab.keyframe_insert("rotation_euler", frame=4)
-    if modo == "fundido":
-        AO.bake_spring(corpo, 1, 12)
-        cena = bpy.context.scene
-        cena.frame_set(4)
-        ponta = corpo.pose.bones[nomes[-1]]
-        alvo_sem_mola = corpo.pose.bones["cabeca"].matrix @ corpo.data.bones["cabeca"].matrix_local.inverted() @ \
-            corpo.data.bones[nomes[-1]].tail_local
-        atraso = (ponta.tail - alvo_sem_mola).length
-        check(atraso > 0.005, f"fundido: a mola atrasa a ponta quando a cabeça gira ({atraso:.3f} m)")
-        cena.frame_set(12)
-        ponta = corpo.pose.bones[nomes[-1]]
-        alvo_sem_mola = corpo.pose.bones["cabeca"].matrix @ corpo.data.bones["cabeca"].matrix_local.inverted() @ \
-            corpo.data.bones[nomes[-1]].tail_local
-        check((ponta.tail - alvo_sem_mola).length < atraso, "fundido: a mola assenta depois que a cabeça para")
+    check(not AO.nested_accessory_armatures(body), f"{mode}: no nested skeleton")
+    dv = _deviation(before, _world_verts(m))
+    check(dv < 1e-4, f"{mode}: mesh stays in place (deviation {dv:.2e})")
+    # the head turns: the ponytail follows (and, merged with a spring, the tip lags)
+    head = body.pose.bones["head"]
+    head.rotation_mode = "XYZ"
+    head.rotation_euler = (0, 0, 0)
+    head.keyframe_insert("rotation_euler", frame=1)
+    head.rotation_euler = (0, 0, math.radians(60))
+    head.keyframe_insert("rotation_euler", frame=4)
+    if mode == "merged":
+        AO.bake_spring(body, 1, 12)
+        scene = bpy.context.scene
+        scene.frame_set(4)
+        tip = body.pose.bones[names[-1]]
+        target_no_spring = body.pose.bones["head"].matrix @ body.data.bones["head"].matrix_local.inverted() @ \
+            body.data.bones[names[-1]].tail_local
+        lag = (tip.tail - target_no_spring).length
+        check(lag > 0.005, f"merged: the spring delays the tip when the head turns ({lag:.3f} m)")
+        scene.frame_set(12)
+        tip = body.pose.bones[names[-1]]
+        target_no_spring = body.pose.bones["head"].matrix @ body.data.bones["head"].matrix_local.inverted() @ \
+            body.data.bones[names[-1]].tail_local
+        check((tip.tail - target_no_spring).length < lag, "merged: the spring settles after the head stops")
     else:
         bpy.context.scene.frame_set(4)
-        depois = _verts_mundo(m)
-        check(_desvio(antes, depois) > 0.05, "rígido: o rabo acompanha a cabeça")
+        after = _world_verts(m)
+        check(_deviation(before, after) > 0.05, "rigid: the ponytail follows the head")
 
 
 def main():
@@ -177,10 +178,10 @@ def main():
     from arp_host import accessory_ops as AO
     from arp_host import retarget_ops as RO
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    teste_retarget(RO)
-    teste_acessorio(AO, "rigido")
-    teste_acessorio(AO, "fundido")
-    print(f"\n{len(FAILURES)} falha(s)" if FAILURES else "\nOK")
+    test_retarget(RO)
+    test_accessory(AO, "rigid")
+    test_accessory(AO, "merged")
+    print(f"\n{len(FAILURES)} failure(s)" if FAILURES else "\nOK")
     sys.exit(1 if FAILURES else 0)
 
 
