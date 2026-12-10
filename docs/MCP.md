@@ -60,7 +60,7 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (30)
+### Tools (32)
 
 | Tool | Description |
 |---|---|
@@ -76,11 +76,11 @@ args = ["mcp"]
 | `solve_two_bone_ik` | Analytic 2-bone IK + Soft IK target adjustment. |
 | `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). |
 | `analyze_quickrig` | Analyze an external skeleton for Quick Rig conversion (mapped bones, limbs, orphans, twist scheme). |
-| `get_export_profile` | Inspect an export profile (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`) and preview bone renames. |
+| `get_export_profile` | Inspect an export profile (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`) and preview bone renames. |
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
-| `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check); with `clips`/`bones`/`min_rot_bones`, also a clip contract (required clips and joints, and moving rotations per clip). |
+| `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, bufferView/accessor bounds, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check); with `clips`/`bones`/`min_rot_bones`, also a clip contract (required clips and joints, and moving rotations per clip). |
 | `repair_loop` | Close loop seams of named clips in a `.glb` (spread the end-to-start difference over the last `fraction`, default 0.12; skips channels with fewer than 3 keys in that window; `translation`: `keep` or `blend`). Writes `out_path`; reports the seam before repair. |
-| `rezero_yaw` | Remove the frame-0 heading of `node` (twist about `axis` in its parent space, default `[0, 1, 0]`) from named clips. Writes `out_path`. |
+| `rezero_yaw` | Remove the frame-0 heading of `node` (twist about `axis` in its parent space, default `[0, 1, 0]`) from named clips; a clip whose node channels are `CUBICSPLINE` is left untouched with a warning. Writes `out_path`. |
 | `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`, `wing_hover`) for multi-stage motion chaining. |
 | `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
 | `audit_rig` | Pure-Rust Rig Perfection Auditor with 0–100 score and recommendations. Always `G1`–`G5` (integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export); with `weights`: `G6` normalization and `G7` active support; with `mesh`: `G8` bone containment; with both: `G9` deformation smoothness; with `reference_rig_json`/`reference_preset`: `G10` skeleton Chamfer. Tune limits with `thresholds`. |
@@ -97,7 +97,7 @@ args = ["mcp"]
 | `export_skeleton_psk` | Write an Unreal ActorX `.psk` (UE5 mannequin names, ×100) from a rig, with an optional bound mesh and a rest-pose `.psa`. |
 | `validate_psk` | Parse a `.psk`/`.psa` and report chunks, bones, mesh counts, or sequences. |
 
-### Resources (21)
+### Resources (20)
 
 - `arp://catalog`
 - `arp://preset/{human|dog|horse|bird|empty}`

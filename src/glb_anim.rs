@@ -76,7 +76,18 @@ struct FloatAccessor {
     comps: usize,
 }
 
-fn float_accessor(glb: &Glb, idx: usize) -> Result<FloatAccessor, String> {
+/// Component count an animation accessor must have: times are scalars, rotations quaternions, the rest vectors.
+fn comps_for(path: &str) -> usize {
+    match path {
+        "rotation" => 4,
+        "translation" | "scale" => 3,
+        _ => 1,
+    }
+}
+
+/// Resolve a FLOAT accessor of exactly `want` components. Every bound is checked (with overflow-safe arithmetic)
+/// before any per-element allocation, so a corrupt `count` or offset is an error, never a huge allocation or panic.
+fn float_accessor(glb: &Glb, idx: usize, want: usize) -> Result<FloatAccessor, String> {
     let acc = arr(&glb.doc, "accessors")
         .get(idx)
         .ok_or(format!("accessor {idx} does not exist"))?;
@@ -94,6 +105,11 @@ fn float_accessor(glb: &Glb, idx: usize) -> Result<FloatAccessor, String> {
         Some("VEC4") => 4,
         other => return Err(format!("accessor {idx} has unsupported type {other:?}")),
     };
+    if comps != want {
+        return Err(format!(
+            "accessor {idx} has {comps} component(s) per element, expected {want}"
+        ));
+    }
     let count = index(acc.get("count")).ok_or(format!("accessor {idx} has no count"))?;
     let view_idx =
         index(acc.get("bufferView")).ok_or(format!("accessor {idx} has no bufferView"))?;
@@ -103,17 +119,32 @@ fn float_accessor(glb: &Glb, idx: usize) -> Result<FloatAccessor, String> {
     if index(view.get("buffer")) != Some(0) {
         return Err(format!("bufferView {view_idx} is not in the GLB BIN chunk"));
     }
-    let base =
-        index(view.get("byteOffset")).unwrap_or(0) + index(acc.get("byteOffset")).unwrap_or(0);
-    let stride = index(view.get("byteStride")).unwrap_or(comps * 4);
-    let offsets: Vec<usize> = (0..count)
-        .map(|k| glb.bin_start + base + k * stride)
-        .collect();
-    if let Some(&last) = offsets.last() {
-        if last + comps * 4 > glb.bin_start + glb.bin_len {
-            return Err(format!("accessor {idx} extends past the BIN chunk"));
-        }
+    let elem = comps * 4;
+    let stride = index(view.get("byteStride")).unwrap_or(elem);
+    if stride < elem {
+        return Err(format!(
+            "bufferView {view_idx} byteStride {stride} is smaller than one element ({elem} bytes)"
+        ));
     }
+    let view_off = index(view.get("byteOffset")).unwrap_or(0);
+    let acc_off = index(acc.get("byteOffset")).unwrap_or(0);
+    let past = || format!("accessor {idx} extends past its bufferView or the BIN chunk");
+    // Bytes the accessor spans inside its view: offset + (count - 1) * stride + one element.
+    let span = match count.checked_sub(1) {
+        None => 0,
+        Some(k) => k
+            .checked_mul(stride)
+            .and_then(|b| b.checked_add(acc_off))
+            .and_then(|b| b.checked_add(elem))
+            .ok_or_else(past)?,
+    };
+    let view_len = index(view.get("byteLength")).unwrap_or(glb.bin_len);
+    let view_end = view_off.checked_add(view_len).ok_or_else(past)?;
+    if span > view_len || view_end > glb.bin_len {
+        return Err(past());
+    }
+    let base = glb.bin_start + view_off + acc_off;
+    let offsets: Vec<usize> = (0..count).map(|k| base + k * stride).collect();
     Ok(FloatAccessor { offsets, comps })
 }
 
@@ -295,7 +326,7 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
             let sampler = index(ch.get("sampler")).and_then(|i| samplers.get(i));
             let Some(sampler) = sampler else { continue };
             if let Some(input) = index(sampler.get("input")) {
-                if let Ok(acc) = float_accessor(&glb, input) {
+                if let Ok(acc) = float_accessor(&glb, input, 1) {
                     if let Some(last) = read(data, &acc).last() {
                         duration = duration.max(last[0]);
                     }
@@ -307,7 +338,16 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
             let Some(out) = index(sampler.get("output")) else {
                 continue;
             };
-            let acc = float_accessor(&glb, out)?;
+            let acc = match float_accessor(&glb, out, 4) {
+                Ok(acc) => acc,
+                Err(e) => {
+                    let node = node_name(doc, index(target.and_then(|t| t.get("node"))));
+                    errors.push(format!(
+                        "clip '{want}': {node}.rotation cannot be read: {e}"
+                    ));
+                    continue;
+                }
+            };
             let q = read(data, &acc);
             if q.first()
                 .is_some_and(|q0| q.iter().any(|qi| qangle(q0, qi) > ROTATION_EPS))
@@ -485,11 +525,11 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
             else {
                 continue;
             };
-            let times: Vec<f64> = read(data, &float_accessor(&glb, input)?)
+            let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?)
                 .into_iter()
                 .map(|v| v[0])
                 .collect();
-            let acc = float_accessor(&glb, output)?;
+            let acc = float_accessor(&glb, output, comps_for(path))?;
             let mut v = read(&out, &acc);
             if v.len() != times.len() || v.len() < 2 {
                 continue;
@@ -640,14 +680,11 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
                     && t.and_then(|t| t.get("path")).and_then(Json::as_str) == Some(path)
             })
         };
+        let sampler_of = |c: &Json| index(c.get("sampler")).and_then(|i| samplers.get(i));
         let output_of = |c: &Json| -> Result<usize, String> {
-            let s = index(c.get("sampler"))
-                .and_then(|i| samplers.get(i))
-                .ok_or("channel without sampler")?;
-            if s.get("interpolation").and_then(Json::as_str) == Some("CUBICSPLINE") {
-                return Err(format!("{want}: CUBICSPLINE samplers are not supported"));
-            }
-            index(s.get("output")).ok_or_else(|| "sampler without output".to_string())
+            sampler_of(c)
+                .and_then(|s| index(s.get("output")))
+                .ok_or_else(|| format!("{want}: channel without a sampler output"))
         };
         let Some(rot) = channel("rotation") else {
             warnings.push(format!(
@@ -656,6 +693,23 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
             ));
             continue;
         };
+        // Rotation and translation are edited together or not at all, so a CUBICSPLINE channel skips the clip.
+        let cubic = [Some(rot), channel("translation")]
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                sampler_of(c)
+                    .and_then(|s| s.get("interpolation"))
+                    .and_then(Json::as_str)
+                    == Some("CUBICSPLINE")
+            });
+        if cubic {
+            warnings.push(format!(
+                "{want}: '{}' has a CUBICSPLINE channel, clip left untouched",
+                opts.node
+            ));
+            continue;
+        }
         let rot_out = output_of(rot)?;
         check_exclusive(
             &glb,
@@ -664,7 +718,7 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
             &format!("{want}: {}.rotation", opts.node),
             &mut warnings,
         )?;
-        let acc = float_accessor(&glb, rot_out)?;
+        let acc = float_accessor(&glb, rot_out, 4)?;
         let mut q = read(&out, &acc);
         let Some(q0) = q.first().cloned() else {
             continue;
@@ -688,7 +742,7 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
                 &mut warnings,
             )?;
             if edited.insert(tr_out) {
-                let acc = float_accessor(&glb, tr_out)?;
+                let acc = float_accessor(&glb, tr_out, 3)?;
                 let mut p = read(&out, &acc);
                 if let Some(p0) = p.first().cloned() {
                     for pi in &mut p {
@@ -768,7 +822,7 @@ mod tests {
             tl = n * 12,
         );
         let mut j = json.into_bytes();
-        while j.len() % 4 != 0 {
+        while !j.len().is_multiple_of(4) {
             j.push(b' ');
         }
         while bin.len() % 4 != 0 {
@@ -795,7 +849,12 @@ mod tests {
 
     fn samples(data: &[u8], acc: usize) -> Vec<Vec<f64>> {
         let g = parse_glb(data).unwrap_or_else(|e| unreachable!("{e}"));
-        let a = float_accessor(&g, acc).unwrap_or_else(|e| unreachable!("{e}"));
+        let want = match acc {
+            1 => 4,
+            2 => 3,
+            _ => 1,
+        };
+        let a = float_accessor(&g, acc, want).unwrap_or_else(|e| unreachable!("{e}"));
         read(data, &a)
     }
 
@@ -991,5 +1050,101 @@ mod tests {
             ..opts
         };
         assert!(rezero_yaw(&data, &missing).is_err());
+    }
+
+    /// Rebuild a GLB with one substring of its JSON chunk replaced (BIN chunk unchanged).
+    fn patch_json(data: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let g = parse_glb(data).unwrap_or_else(|e| unreachable!("{e}"));
+        let json_len = 20 + u32_at(data, 12).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = String::from_utf8_lossy(&data[20..json_len]);
+        assert!(text.contains(from), "fixture JSON lacks {from}");
+        let mut j = text.replacen(from, to, 1).into_bytes();
+        while !j.len().is_multiple_of(4) {
+            j.push(b' ');
+        }
+        let bin = &data[g.bin_start..g.bin_start + g.bin_len];
+        let total = 12 + 8 + j.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\x00");
+        out.extend_from_slice(bin);
+        out
+    }
+
+    fn walk_yaw() -> YawZero {
+        YawZero {
+            clips: vec!["Walk".into()],
+            node: "root".into(),
+            axis: [0.0, 1.0, 0.0],
+        }
+    }
+
+    fn walk_loop() -> LoopRepair {
+        LoopRepair {
+            clips: vec!["Walk".into()],
+            fraction: 0.5,
+            translation: TranslationMode::Blend,
+        }
+    }
+
+    #[test]
+    fn corrupt_accessor_count_is_an_error_not_an_allocation() {
+        let (rot, tr) = ramp(8);
+        let data = patch_json(
+            &glb(&rot, &tr),
+            r#""count":8,"type":"VEC4""#,
+            r#""count":1000000000000000,"type":"VEC4""#,
+        );
+        assert!(repair_loops(&data, &walk_loop()).is_err());
+        assert!(rezero_yaw(&data, &walk_yaw()).is_err());
+        let contract = ClipContract {
+            clips: vec!["Walk".into()],
+            bones: vec![],
+            min_rot_bones: 1,
+        };
+        let (errors, _) = check_contract(&data, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            errors.iter().any(|e| e.contains("cannot be read")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_component_count_is_an_error_not_a_panic() {
+        let (rot, tr) = ramp(8);
+        // The rotation accessor declared as VEC3 (fits in its view, but is not a quaternion).
+        let data = patch_json(
+            &glb(&rot, &tr),
+            r#""count":8,"type":"VEC4""#,
+            r#""count":8,"type":"VEC3""#,
+        );
+        assert!(rezero_yaw(&data, &walk_yaw()).is_err());
+        assert!(repair_loops(&data, &walk_loop()).is_err());
+    }
+
+    #[test]
+    fn rezero_yaw_skips_cubicspline_clips_with_a_warning() {
+        let (rot, tr) = ramp(9);
+        let data = patch_json(
+            &glb(&rot, &tr),
+            r#"{"input":0,"output":2}"#,
+            r#"{"input":0,"output":2,"interpolation":"CUBICSPLINE"}"#,
+        );
+        let (out, report) = rezero_yaw(&data, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            out, data,
+            "nothing is edited when one channel is CUBICSPLINE"
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(Json::as_arr)
+            .map_or(0, Vec::len);
+        assert_eq!(warnings, 1);
     }
 }
