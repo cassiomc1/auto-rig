@@ -48,3 +48,5 @@ jobs:
           echo "/tmp/blender-4.5.0-linux-x64" >> "$GITHUB_PATH"
       - name: Headless host acceptance test
         run: blender --background --factory-startup --python tests/test_blender_host.py
+      - name: Headless spring-bone bake test
+        run: blender --background --factory-startup --python tests/test_spring_bake.py

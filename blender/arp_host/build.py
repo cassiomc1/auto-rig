@@ -1816,6 +1816,11 @@ def set_pose_bone_select(pb, selected: bool) -> None:
         pb.bone.select = selected
 
 
+def pose_bone_selected(pb) -> bool:
+    """Blender 4.2–4.5 (`pb.bone.select`) and 5.x (`pb.select`) compatible getter."""
+    return bool(pb.select) if hasattr(pb, "select") else bool(pb.bone.select)
+
+
 def set_pose_bone_hide(pb, hidden: bool) -> None:
     """Blender 4.2–4.5 (`pb.bone.hide`) and 5.x (`pb.hide`) compatible setter."""
     if hasattr(pb, "hide"):
