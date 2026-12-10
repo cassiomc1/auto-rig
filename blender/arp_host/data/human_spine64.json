@@ -2150,7 +2150,6 @@
     "max_influences": 4
   },
   "export_profiles": [
-    "dumal_gltf",
     "lampiao_gltf",
     "unity_humanoid",
     "ue5_mannequin",

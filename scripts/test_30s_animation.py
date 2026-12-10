@@ -70,10 +70,10 @@ def main():
     f_start, f_end = anim_library.chain_animations(arm, STAGES, frames_per_clip=FRAMES_PER_STAGE)
     print(f"[30s] Chained {len(STAGES)} stages -> frames [{f_start}, {f_end}] ({(f_end - f_start + 1)/30.0:.2f}s)")
 
-    # 3. Export full 30-second baked GLB for DuMalEngine
+    # 3. Export full 30-second baked GLB for lampiao
     glb_out = os.path.join(DIST_DIR, "suited_figure_30s_anim.glb")
     export_ops.export_character(
-        arm, [mesh], "dumal_gltf", "HUMANOID", glb_out,
+        arm, [mesh], "lampiao_gltf", "HUMANOID", glb_out,
         bake=True, frame_start=f_start, frame_end=f_end,
     )
     print(f"[30s] Exported 30s baked GLB: {glb_out}")

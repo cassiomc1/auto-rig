@@ -64,7 +64,7 @@ args = ["mcp"]
 
 | Tool | Description |
 |---|---|
-| `list_catalog` | List all rig presets, export profiles (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`), and remap presets. |
+| `list_catalog` | List all rig presets, export profiles (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`), and remap presets. |
 | `generate_preset` | Generate a validated `RigDef` (`arpc.rig` v1) for `human` (with optional `spine_count` 1–64), `dog`, `horse`, `bird`, or `empty`. |
 | `validate_rig` | Validate a `RigDef` JSON (inline or file path). |
 | `derive_skeleton` | Run Match-to-Rig derivation: deform bones, control bones, IK chains, bone collections, bendy/additive/kilt/spline/breast metadata, and picker layout. |
@@ -76,7 +76,7 @@ args = ["mcp"]
 | `solve_two_bone_ik` | Analytic 2-bone IK + Soft IK target adjustment. |
 | `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). |
 | `analyze_quickrig` | Analyze an external skeleton for Quick Rig conversion (mapped bones, limbs, orphans, twist scheme). |
-| `get_export_profile` | Inspect an export profile (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`) and preview bone renames. |
+| `get_export_profile` | Inspect an export profile (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`) and preview bone renames. |
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check). |
 | `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`, `wing_hover`) for multi-stage motion chaining. |
@@ -99,7 +99,7 @@ args = ["mcp"]
 
 - `arp://catalog`
 - `arp://preset/{human|dog|horse|bird|empty}`
-- `arp://profile/{dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk}`
+- `arp://profile/{lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk}`
 - `arp://remap-preset/{mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4}`
 
 ### Prompts (3)

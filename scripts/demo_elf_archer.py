@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Headless Blender showcase demo: rig the Elf Archer GLB with arp_host,
 animate all major Auto-Rig capabilities, render 1280x720 frames, and export
-verified dumal_gltf, lampiao_gltf, and ue5_mannequin artifacts.
+verified lampiao_gltf and ue5_mannequin artifacts.
 """
 
 from __future__ import annotations
@@ -383,14 +383,9 @@ def main():
             pb_head.keyframe_insert(data_path="rotation_euler", frame=f)
     build.set_mode(arm, "OBJECT")
 
-    dumal_path = os.path.join(DIST_DIR, "elf_archer_dumal.glb")
     lampiao_path = os.path.join(DIST_DIR, "elf_archer_lampiao.glb")
     ue5_path = os.path.join(DIST_DIR, "elf_archer_ue5.fbx")
 
-    export_ops.export_character(
-        arm, [mesh], "dumal_gltf", "HUMANOID", dumal_path,
-        bake=True, frame_start=1, frame_end=60,
-    )
     export_ops.export_character(
         arm, [mesh], "lampiao_gltf", "UNIVERSAL", lampiao_path,
         bake=True, frame_start=1, frame_end=60,
@@ -399,7 +394,7 @@ def main():
         arm, [mesh], "ue5_mannequin", "HUMANOID", ue5_path,
         bake=False, add_ik_bones=True,
     )
-    print("[demo] Exported dumal_gltf, lampiao_gltf, and ue5_mannequin!")
+    print("[demo] Exported lampiao_gltf and ue5_mannequin!")
 
     # Clear action so we drive the 540-frame showcase procedurally with crisp choreography
     if arm.animation_data:
@@ -529,7 +524,6 @@ def main():
         "max_influences": max_inf,
         "weighted_verts": weighted_verts,
         "check_rig_issues": len(issues),
-        "dumal_glb": dumal_path,
         "lampiao_glb": lampiao_path,
         "ue5_fbx": ue5_path,
     }
