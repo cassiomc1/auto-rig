@@ -103,7 +103,6 @@ impl RigDef {
             custom_bones: Vec::new(),
             bind: BindSettings::default(),
             export_profiles: vec![
-                "dumal_gltf".into(),
                 "lampiao_gltf".into(),
                 "unity_humanoid".into(),
                 "ue5_mannequin".into(),
