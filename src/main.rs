@@ -488,7 +488,9 @@ fn main() {
         }
         "export-skeleton" => {
             let path = args.pos(0, "rig.json path");
-            let profile_name = args.flag("profile").unwrap_or(export_profiles::DEFAULT_PROFILE);
+            let profile_name = args
+                .flag("profile")
+                .unwrap_or(export_profiles::DEFAULT_PROFILE);
             let profile = export_profiles::builtin(profile_name).unwrap_or_else(|e| fail(&e));
             let out_path = args
                 .flag("out")
