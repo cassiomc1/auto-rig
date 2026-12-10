@@ -26,11 +26,15 @@ installed; they cannot be completed from this repository alone.
 ```bash
 cargo fmt --check                                              # Rust formatting
 cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
-cargo test                                                     # Rust core (127 tests: 120 unit + 7 integration)
+cargo test                                                     # Rust core (160 tests: 153 unit + 7 integration)
 ./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
 ./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_blender_host.py                          # Blender binding (95 checks locally on 5.3; CI uses 4.5)
+  --python-exit-code 1 --python tests/test_blender_host.py     # Blender binding (104 checks locally on 5.3; CI uses 4.5)
+blender --background --factory-startup \
+  --python-exit-code 1 --python tests/test_spring_bake.py      # spring-bone bake (16 checks)
+blender --background --factory-startup \
+  --python-exit-code 1 --python tests/test_blocky_accessory.py # blocky_r15 + accessory merge (16 checks)
 python3 scripts/validate_glb.py --lampiao <file.glb>           # Python glTF structural validation
 blender --background --factory-startup \
   --python scripts/benchmark_blender.py                        # bind/export timings
@@ -47,7 +51,8 @@ or visual-quality certifications.
 
 | Area | Automated coverage | Remaining limitation |
 |---|---|---|
-| Animation audit | Malformed shapes/options, nonfinite/out-of-range samples, timestamp ordering, quaternion norms/sign equivalence, loop position/rotation and velocity seams | Sampled JSON channels only; no automatic clip repair or GLB channel extraction |
+| Animation audit | Malformed shapes/options, nonfinite/out-of-range samples, timestamp ordering, quaternion norms/sign equivalence, loop position/rotation and velocity seams | Sampled JSON channels only; GLB clips are checked and repaired by the GLB clip tools below |
+| GLB clip tools | Clip contract (missing clips/joints, static rotations), seam spread over the window, closed loops byte-identical, too few window keys, samples shared with another clip refused, yaw zeroing of rotation and translation, corrupt accessor counts, wrong component types, CUBICSPLINE skipping | `LINEAR`/`STEP` float samplers only; `CUBICSPLINE` channels are reported and left alone, quantized or sparse accessors are refused |
 | FABRIK | Curved and 32-segment chains, collinear starts, target at root, unreachable/already-solved targets, fixed root, segment lengths, determinism, invalid inputs | No joint limits, multiple effectors, or Blender IK integration |
 | Surface-geodesic binding | Folded-U topology, independent components, isolated/zero-cost vertices, tied seeds, scale invariance, top-K normalization, malformed graphs/bones | Surface-edge graph only; real-asset deformation and large-mesh profiling remain external |
 | CLI/MCP | All three tools discovered/called over stdio; stdout/file output; rejected requests; diagnostic reports and CLI failure exit codes | Clients must inspect `valid`, `converged`, and `unweighted_vertices` |
@@ -57,6 +62,7 @@ or visual-quality certifications.
 cargo test animation_
 cargo test fabrik_
 cargo test geodesic_
+cargo test glb_anim
 cargo test --test integration headless_features_
 ```
 
@@ -69,8 +75,8 @@ For manual CLI checks, create the input JSON files from the
 ./target/release/arp-clone bind-geodesic mesh.json --out weights.json
 ```
 
-The local Blender 5.3 host regression completed with 95 checks and zero
-failures. Export logs still contain missing-animation-target warnings; the
+The local Blender 5.3 regression completed with 104 host checks, 16
+spring-bake checks, and 16 blocky/accessory checks, with zero failures. Export logs still contain missing-animation-target warnings; the
 passing structural tests do not establish visual animation parity.
 
 ## External checklist (per engine)
