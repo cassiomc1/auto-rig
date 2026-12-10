@@ -17,7 +17,7 @@ import sys
 import bpy
 
 from . import build as host_build
-from . import skin_ops
+from . import psk_io, skin_ops
 
 # Profile defaults (mirror of src/export_profiles.rs builtins).
 PROFILES = {
@@ -29,6 +29,7 @@ PROFILES = {
     "vrm_humanoid": {"format": "GLB", "rig_type": "HUMANOID", "engine": "VRM"},
     "mixamo": {"format": "FBX", "rig_type": "HUMANOID", "engine": "MIXAMO"},
     "universal": {"format": "GLTF_SEPARATE", "rig_type": "UNIVERSAL", "engine": "OTHER"},
+    "unreal_psk": {"format": "PSK", "rig_type": "HUMANOID", "engine": "UNREAL"},
 }
 
 
@@ -476,8 +477,11 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     fmt = PROFILES[profile_name]["format"]
 
     # --- Duplicate armature + meshes --------------------------------------
-    export_arm_data = arm.data.copy()
-    export_arm = bpy.data.objects.new(arm.name + "_export", export_arm_data)
+    # Copy the object (not just its data) so the pose keeps its constraints, drivers and action: the visual
+    # bake below samples the deform bones as the controls drive them.
+    export_arm = arm.copy()
+    export_arm.data = arm.data.copy()
+    export_arm.name = arm.name + "_export"
     bpy.context.scene.collection.objects.link(export_arm)
     export_meshes = []
     for mesh_obj in mesh_objects:
@@ -503,6 +507,16 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
                 pb["arp_stretch_amount"] = 0.0
     if bake:
         baked_action = _bake_deform_action(export_arm, frame_start, frame_end, root_motion, stretch_mode)
+    # The copy's control bones are stripped below: drop its constraints and drivers so the deform bones follow
+    # only the baked keys (or stay in rest pose), and never key the original's shared action.
+    for pb in export_arm.pose.bones:
+        for constraint in list(pb.constraints):
+            pb.constraints.remove(constraint)
+    if export_arm.animation_data is not None:
+        for driver in list(export_arm.animation_data.drivers):
+            export_arm.animation_data.drivers.remove(driver)
+        if baked_action is None:
+            export_arm.animation_data.action = None
 
     # --- Strip to deform bones (+ cc_ custom bones), rename ---------------
     bpy.ops.object.select_all(action="DESELECT")
@@ -576,7 +590,17 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
         mesh_obj.select_set(True)
     bpy.context.view_layer.objects.active = export_arm
 
-    if fmt == "FBX":
+    if fmt == "PSK":
+        # PSK mesh + skeleton; with a bake, the baked action also goes to <name>.psa next to it.
+        psk_io.write_psk(filepath, export_arm, export_meshes, unit_scale=100.0)
+        if baked_action is not None:
+            psa_path = os.path.splitext(filepath)[0] + ".psa"
+            start = frame_start if frame_start is not None else bpy.context.scene.frame_start
+            end = frame_end if frame_end is not None else bpy.context.scene.frame_end
+            psk_io.write_psa(psa_path, export_arm, [(arm.animation_data.action.name if arm.animation_data and
+                                                     arm.animation_data.action else "baked",
+                                                     baked_action, start, end)], unit_scale=100.0)
+    elif fmt == "FBX":
         kwargs = _filtered_kwargs(bpy.ops.export_scene.fbx, {
             "filepath": filepath,
             "use_selection": True,

@@ -18,13 +18,16 @@ use crate::json::{self, Json};
 use crate::kinematics;
 use crate::mathx::Vec3;
 use crate::presets;
+use crate::psk;
 use crate::quickrig;
 use crate::remap;
 use crate::rigdef::{FacialSettings, RigDef};
 use crate::skeleton;
 use crate::skeletonize;
 use crate::skin;
+use crate::skin_metrics;
 use crate::smart::{self, Marker};
+use crate::spring;
 use std::io::{self, BufRead, Write};
 use std::process::Command;
 
@@ -199,6 +202,91 @@ fn prop_vec3(desc: &str) -> Json {
     ])
 }
 
+fn metric_mesh_schema() -> Json {
+    schema_obj(
+        vec![
+            (
+                "positions",
+                prop_list("Mesh vertices", prop_vec3("Vertex position")),
+            ),
+            (
+                "triangles",
+                prop_list(
+                    "Triangles as vertex index triples",
+                    obj(vec![
+                        ("type", Json::s("array")),
+                        (
+                            "items",
+                            obj(vec![
+                                ("type", Json::s("integer")),
+                                ("minimum", Json::num(0.0)),
+                            ]),
+                        ),
+                        ("minItems", Json::num(3.0)),
+                        ("maxItems", Json::num(3.0)),
+                    ]),
+                ),
+            ),
+        ],
+        &["positions", "triangles"],
+    )
+}
+
+fn metric_bones_schema(desc: &str) -> Json {
+    prop_list(
+        desc,
+        schema_obj(
+            vec![
+                ("name", prop_str("Unique bone name")),
+                ("parent", prop_str("Optional parent bone name")),
+                ("head", prop_vec3("Bone head")),
+                ("tail", prop_vec3("Bone tail")),
+            ],
+            &["name", "head", "tail"],
+        ),
+    )
+}
+
+fn metric_thresholds_schema() -> Json {
+    schema_obj(
+        vec![
+            (
+                "max_influences",
+                prop_int("Active influences allowed per vertex, 1..32 (default 4)"),
+            ),
+            (
+                "max_uncovered_fraction",
+                prop_num("Allowed fraction of vertices without a weight >= 0.1 (default 0)"),
+            ),
+            (
+                "max_over_limit_fraction",
+                prop_num("Allowed fraction of vertices over max_influences (default 0)"),
+            ),
+            (
+                "min_bone_inside",
+                prop_num("Minimum fraction of each bone inside the mesh (default 0.5)"),
+            ),
+            (
+                "max_edge_stretch",
+                prop_num("Maximum LBS edge stretch ratio (default 2.0)"),
+            ),
+            (
+                "pose_angle",
+                prop_num("Test pose bend angle in radians (default pi/4)"),
+            ),
+            (
+                "max_j2j_normalized",
+                prop_num("Maximum J2J distance over the reference diagonal (default 0.05)"),
+            ),
+            (
+                "voxel_resolution",
+                prop_int("Voxels along the longest axis, 8..256 (default 64)"),
+            ),
+        ],
+        &[],
+    )
+}
+
 fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
     obj(vec![
         ("name", Json::s(name)),
@@ -211,7 +299,7 @@ pub fn tools_list() -> Json {
     let tools = vec![
         tool_def(
             "list_catalog",
-            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, universal), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
+            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, mixamo, universal, unreal_psk), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
             schema_obj(vec![], &[]),
         ),
         tool_def(
@@ -508,7 +596,7 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "audit_rig",
-            "Run the pure-Rust Rig Perfection Auditor (G1..G6 gates: RigDef integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export validation, and optional skin-weights quality) returning a 0..100 score and actionable recommendations.",
+            "Run the pure-Rust Rig Perfection Auditor returning a 0..100 score and actionable recommendations. Always: G1 RigDef integrity, G2 skeleton derivation, G3 finite rolls, G4 L/R symmetry, G5 multi-engine GLB export. With weights: G6 weight normalization and G7 active support (no vertex without a weight >= 0.1, none with more than max_influences such weights). With mesh: G8 bone containment in the voxelized solid mesh. With mesh + weights: G9 deformation smoothness (worst LBS edge stretch under per-joint test poses). With a reference rig: G10 skeleton Chamfer J2J/J2B/B2B.",
             schema_obj(
                 vec![
                     ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
@@ -522,9 +610,94 @@ pub fn tools_list() -> Json {
                             ("description", Json::s("Optional array of per-vertex [[bone_name, weight], ...] pairs to include G6 skin-weight quality gate")),
                         ]),
                     ),
+                    ("mesh", metric_mesh_schema()),
+                    ("reference_rig_json", obj(vec![("description", Json::s("Reference RigDef JSON object or string for G10"))])),
+                    ("reference_preset", prop_str("Or a built-in preset as the G10 reference")),
+                    ("thresholds", metric_thresholds_schema()),
                 ],
                 &[],
             ),
+        ),
+        tool_def(
+            "evaluate_skinning",
+            "Deterministic SkinTokens-style rig metrics on raw data: active support (R_z: vertices without a weight >= 0.1; R_m: vertices over the influence limit), bone containment in the voxelized solid mesh, LBS deformation stretch under per-joint test poses, and skeleton Chamfer J2J/J2B/B2B against reference_bones. Each metric runs when its inputs are present; the rest are listed in 'skipped'.",
+            schema_obj(
+                vec![
+                    ("bones", metric_bones_schema("Deform bones in mesh space")),
+                    ("weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-vertex [[bone_name, weight], ...] arrays, aligned with mesh.positions")),
+                    ])),
+                    ("mesh", metric_mesh_schema()),
+                    ("reference_bones", metric_bones_schema("Reference skeleton for Chamfer distances")),
+                    ("thresholds", metric_thresholds_schema()),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "simulate_spring_chain",
+            "Simulate a spring-bone chain (hair, cape, tail) for baking: Verlet step with exact segment lengths, sphere/capsule colliders (static or per-frame) so the chain does not pass through the body, pre-roll, and loop mode (pre-roll wraps the cycle and the last loop_blend frames ease into frame 0). Returns per-frame world positions, contact count and the deepest remaining penetration.",
+            schema_obj(
+                vec![
+                    ("root_trajectory", prop_list("Chain root world position per frame", prop_vec3("Root position"))),
+                    ("rest_offsets", prop_list("Static rest segment vectors from each node to the next", prop_vec3("Segment"))),
+                    ("offset_frames", prop_list("Or animated rest segments: one list of segment vectors per frame", prop_list("Segments of one frame", prop_vec3("Segment")))),
+                    ("colliders", prop_list("Collision shapes", schema_obj(
+                        vec![
+                            ("shape", prop_str("sphere (default) | capsule")),
+                            ("radius", prop_num("Collider radius")),
+                            ("center", prop_vec3("Sphere center")),
+                            ("a", prop_vec3("Capsule segment start")),
+                            ("b", prop_vec3("Capsule segment end")),
+                            ("frames", obj(vec![
+                                ("type", Json::s("array")),
+                                ("description", Json::s("Optional per-frame states ({center} or {a,b}, optionally radius) overriding the static fields; length must equal the frame count")),
+                            ])),
+                        ],
+                        &["radius"],
+                    ))),
+                    ("stiffness", prop_num("Pull towards the rest target per step, 0..1 (default 0.2)")),
+                    ("damping", prop_num("Velocity loss per step, 0..0.99 (default 0.1)")),
+                    ("gravity", prop_vec3("Gravity vector (default [0,0,-9.81])")),
+                    ("dt", prop_num("Time step in seconds (default 1/30)")),
+                    ("node_radius", prop_num("Collision radius of every chain node (default 0)")),
+                    ("friction", prop_num("Velocity kept along a contact, 0..1 (default 0.5)")),
+                    ("preroll", prop_int("Frames simulated before the first recorded frame (default 0)")),
+                    ("looping", prop_bool("Treat the trajectory as a cycle (default false)")),
+                    ("loop_blend", prop_int("Frames at the loop end eased into frame 0 (default 0)")),
+                    ("iterations", prop_int("Collision/length passes per node, 1..32 (default 3)")),
+                ],
+                &["root_trajectory"],
+            ),
+        ),
+        tool_def(
+            "export_skeleton_psk",
+            "Write an Unreal ActorX PSK skeletal mesh from a rig's deform skeleton (unreal_psk profile: UE5 mannequin names, x100 units). With mesh + weights the mesh is bound; without, a dummy triangle on the root keeps Unreal's importer happy. Optionally also writes a rest-pose PSA next to it.",
+            schema_obj(
+                vec![
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file")),
+                    ("preset", prop_str("Or a built-in preset")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    ("out_path", prop_str("Output .psk path")),
+                    ("profile", prop_str("Export profile for bone names (default unreal_psk)")),
+                    ("unit_scale", prop_num("Position scale (default from profile: 100, meters to cm)")),
+                    ("mesh", metric_mesh_schema()),
+                    ("weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-vertex [[deform_bone, weight], ...] arrays, required with mesh")),
+                    ])),
+                    ("material", prop_str("Material name for the mesh (default 'material')")),
+                    ("rest_psa_frames", prop_int("If set, also write <name>.psa with a rest-pose sequence of this many frames")),
+                ],
+                &["out_path"],
+            ),
+        ),
+        tool_def(
+            "validate_psk",
+            "Parse a PSK or PSA file and report its chunks (id, TypeFlag, record size and count), bones, mesh counts or sequences; any structural problem is returned as an error.",
+            schema_obj(vec![("path", prop_str("Path to a .psk or .psa file"))], &["path"]),
         ),
         tool_def(
             "classify_creature",
@@ -1272,6 +1445,84 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             ]))
         }
 
+        "export_skeleton_psk" => {
+            let rig = load_rig_from_args(args)?;
+            let errs = rig.validate();
+            if !errs.is_empty() {
+                return Err(format!("rig invalid: {}", errs.join("; ")));
+            }
+            let profile = export_profiles::builtin(
+                args.get("profile")
+                    .and_then(Json::as_str)
+                    .unwrap_or("unreal_psk"),
+            )?;
+            let out_path = args
+                .get("out_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'out_path'")?;
+            let scale = args
+                .get("unit_scale")
+                .and_then(Json::as_f64)
+                .unwrap_or_else(|| profile.setting_f64("unit_scale", 100.0))
+                as f32;
+            let mesh = match args.get("mesh") {
+                Some(m) => {
+                    let parsed = skin_metrics::parse_mesh(m)?;
+                    let weights = skin_metrics::parse_weights(
+                        args.get("weights")
+                            .ok_or("'mesh' needs per-vertex 'weights'")?,
+                    )?;
+                    Some(psk::PskMeshInput {
+                        positions: parsed.positions,
+                        triangles: parsed.triangles,
+                        uvs: None,
+                        weights,
+                        material: args
+                            .get("material")
+                            .and_then(Json::as_str)
+                            .unwrap_or("material")
+                            .into(),
+                    })
+                }
+                None => None,
+            };
+            let data = psk::psk_from_rig(&rig, &profile, scale, mesh.as_ref())?;
+            let bytes = psk::write_psk(&data)?;
+            std::fs::write(out_path, &bytes)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            let mut out = vec![
+                ("psk_path", Json::s(out_path)),
+                ("bytes", Json::num(bytes.len() as f64)),
+                ("bone_count", Json::num(data.bones.len() as f64)),
+                ("profile", Json::s(&profile.name)),
+            ];
+            if let Some(frames) = args.get("rest_psa_frames").and_then(Json::as_f64) {
+                let psa = psk::Psa {
+                    bones: data.bones.clone(),
+                    sequences: vec![psk::rest_sequence(
+                        &data.bones,
+                        "rest",
+                        frames.max(1.0) as usize,
+                        30.0,
+                    )],
+                };
+                let psa_path = format!("{}.psa", out_path.strip_suffix(".psk").unwrap_or(out_path));
+                std::fs::write(&psa_path, psk::write_psa(&psa)?)
+                    .map_err(|e| format!("cannot write '{psa_path}': {e}"))?;
+                out.push(("psa_path", Json::s(&psa_path)));
+            }
+            Ok(obj(out))
+        }
+
+        "validate_psk" => {
+            let path = args
+                .get("path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'path'")?;
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            psk::describe(&data)
+        }
+
         "validate_glb" => {
             let path = args
                 .get("glb_path")
@@ -1345,43 +1596,35 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
 
         "audit_rig" => {
             let rig = load_rig_from_args(args)?;
-            let parsed_weights: Option<Vec<skin::VertexWeights>> = match args.get("weights") {
-                Some(wval) => {
-                    let arr = wval.as_arr().ok_or(
-                        "'weights' must be an array of per-vertex [[bone, weight], ...] arrays",
-                    )?;
-                    let mut out = Vec::with_capacity(arr.len());
-                    for (vi, v) in arr.iter().enumerate() {
-                        let pairs = v
-                            .as_arr()
-                            .ok_or_else(|| format!("weights[{vi}] must be an array"))?;
-                        let mut vw = Vec::with_capacity(pairs.len());
-                        for p in pairs {
-                            let pa = p.as_arr().ok_or_else(|| {
-                                format!("weights[{vi}] item must be [bone, weight]")
-                            })?;
-                            if pa.len() != 2 {
-                                return Err(format!("weights[{vi}] item must have 2 elements"));
-                            }
-                            let b = pa[0]
-                                .as_str()
-                                .ok_or_else(|| format!("weights[{vi}] bone must be a string"))?
-                                .to_string();
-                            let w = pa[1]
-                                .as_f64()
-                                .ok_or_else(|| format!("weights[{vi}] weight must be a number"))?
-                                as f32;
-                            vw.push((b, w));
-                        }
-                        out.push(vw);
-                    }
-                    Some(out)
-                }
+            let weights = match args.get("weights") {
+                Some(w) => Some(skin_metrics::parse_weights(w)?),
                 None => None,
             };
-            let report = audit::audit_rig(&rig, parsed_weights.as_deref());
-            Ok(report.to_json())
+            let mesh = match args.get("mesh") {
+                Some(m) => Some(skin_metrics::parse_mesh(m)?),
+                None => None,
+            };
+            let reference = match args.get("reference_rig_json") {
+                Some(r) => Some(match r.as_str() {
+                    Some(text) => RigDef::from_json_str(text)?,
+                    None => RigDef::from_json(r)?,
+                }),
+                None => match args.get("reference_preset").and_then(Json::as_str) {
+                    Some(p) => Some(presets::by_name(p, "reference")?),
+                    None => None,
+                },
+            };
+            let inputs = audit::AuditInputs {
+                weights: weights.as_deref(),
+                mesh: mesh.as_ref(),
+                reference: reference.as_ref(),
+                thresholds: skin_metrics::MetricThresholds::from_json(args.get("thresholds"))?,
+            };
+            Ok(audit::audit_rig_with(&rig, &inputs).to_json())
         }
+
+        "evaluate_skinning" => skin_metrics::evaluate_skinning_json(args),
+        "simulate_spring_chain" => spring::simulate_spring_chain_json(args),
 
         "classify_creature" => {
             let arr = args
@@ -2034,5 +2277,103 @@ mod tests {
         ))
         .unwrap();
         assert!(pget.get("result").is_some());
+    }
+
+    fn tool_json(result: &Json) -> Json {
+        assert_eq!(
+            result.get("isError").and_then(Json::as_bool),
+            Some(false),
+            "{result:?}"
+        );
+        let text = result
+            .get("content")
+            .and_then(Json::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("text"))
+            .and_then(Json::as_str)
+            .unwrap();
+        json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn new_tools_are_listed_and_callable() {
+        let list = tools_list();
+        let names: Vec<&str> = list
+            .get("tools")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Json::as_str))
+            .collect();
+        for n in [
+            "evaluate_skinning",
+            "simulate_spring_chain",
+            "export_skeleton_psk",
+            "validate_psk",
+        ] {
+            assert!(names.contains(&n), "{n} missing");
+        }
+
+        // audit_rig with a reference preset adds G10.
+        let audit = tool_json(&call_tool(
+            "audit_rig",
+            &obj(vec![
+                ("preset", Json::s("human")),
+                ("reference_preset", Json::s("human")),
+            ]),
+        ));
+        let gates = audit.get("gates").and_then(Json::as_arr).unwrap();
+        assert!(gates.iter().any(|g| g.get("id").and_then(Json::as_str)
+            == Some("G10_reference_chamfer")
+            && g.get("pass").and_then(Json::as_bool) == Some(true)));
+
+        let eval = tool_json(&call_tool(
+            "evaluate_skinning",
+            &json::parse(r#"{"weights": [[["a", 0.05]]]}"#).unwrap(),
+        ));
+        assert_eq!(
+            eval.get("active_support")
+                .and_then(|a| a.get("uncovered_count"))
+                .and_then(Json::as_f64),
+            Some(1.0)
+        );
+
+        let spring = tool_json(&call_tool(
+            "simulate_spring_chain",
+            &json::parse(
+                r#"{"rest_offsets": [[0,0,-0.2]], "root_trajectory": [[0,0,1],[0,0,1]],
+                    "colliders": [{"center": [0,0,0.85], "radius": 0.1}]}"#,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(spring.get("frame_count").and_then(Json::as_f64), Some(2.0));
+
+        let dir = std::env::temp_dir().join(format!("arpc_psk_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("hero.psk");
+        let exported = tool_json(&call_tool(
+            "export_skeleton_psk",
+            &obj(vec![
+                ("preset", Json::s("human")),
+                ("out_path", Json::s(out.to_str().unwrap())),
+                ("rest_psa_frames", Json::num(2.0)),
+            ]),
+        ));
+        let psa_path = exported
+            .get("psa_path")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        let checked = tool_json(&call_tool(
+            "validate_psk",
+            &obj(vec![("path", Json::s(out.to_str().unwrap()))]),
+        ));
+        assert_eq!(checked.get("kind").and_then(Json::as_str), Some("psk"));
+        let checked = tool_json(&call_tool(
+            "validate_psk",
+            &obj(vec![("path", Json::s(&psa_path))]),
+        ));
+        assert_eq!(checked.get("kind").and_then(Json::as_str), Some("psa"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

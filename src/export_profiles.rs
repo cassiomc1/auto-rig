@@ -22,7 +22,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportProfile {
     pub name: String,
-    pub format: String,   // "GLB" | "FBX" | "GLTF_SEPARATE"
+    pub format: String,   // "GLB" | "FBX" | "GLTF_SEPARATE" | "PSK"
     pub rig_type: String, // "UNIVERSAL" | "HUMANOID"
     pub engine: String,   // DUMAL | LAMPIAO | UNITY | UNREAL | GODOT | OTHER
     pub settings: Json,
@@ -243,6 +243,27 @@ pub fn universal() -> ExportProfile {
     }
 }
 
+/// `unreal_psk` — Unreal ActorX PSK skeletal mesh + PSA animations, UE5
+/// mannequin names, meters -> centimeters (x100), 16-bit indices.
+pub fn unreal_psk() -> ExportProfile {
+    ExportProfile {
+        name: "unreal_psk".into(),
+        format: "PSK".into(),
+        rig_type: "HUMANOID".into(),
+        engine: "UNREAL".into(),
+        settings: obj(vec![
+            ("export_def_bones", Json::Bool(true)),
+            ("export_all_influences", Json::Bool(false)),
+            ("max_influences", n(4.0)),
+            ("units_scale_100", Json::Bool(true)),
+            ("unit_scale", n(100.0)),
+            ("bake_animations", Json::Bool(true)),
+            ("export_psa", Json::Bool(true)),
+            ("dummy_mesh", Json::Bool(true)),
+        ]),
+    }
+}
+
 pub fn builtin(name: &str) -> Result<ExportProfile, String> {
     match name {
         "dumal_gltf" => Ok(dumal_gltf()),
@@ -253,13 +274,14 @@ pub fn builtin(name: &str) -> Result<ExportProfile, String> {
         "vrm_humanoid" => Ok(vrm_humanoid()),
         "mixamo" => Ok(mixamo()),
         "universal" => Ok(universal()),
+        "unreal_psk" => Ok(unreal_psk()),
         other => Err(format!(
-            "unknown export profile '{other}' (expected dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal)"
+            "unknown export profile '{other}' (expected dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk)"
         )),
     }
 }
 
-pub const PROFILE_NAMES: [&str; 8] = [
+pub const PROFILE_NAMES: [&str; 9] = [
     "dumal_gltf",
     "lampiao_gltf",
     "unity_humanoid",
@@ -268,6 +290,7 @@ pub const PROFILE_NAMES: [&str; 8] = [
     "vrm_humanoid",
     "mixamo",
     "universal",
+    "unreal_psk",
 ];
 
 /// Rename a deform bone for export under a profile.
