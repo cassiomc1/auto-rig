@@ -344,15 +344,12 @@ def main():
     )
     g8_pass = min(lhand_move, rhand_move, head_move, root_move) >= 0.04
 
-    # --- G9: Clean GLB Exports (dumal_gltf + lampiao_gltf validated by Rust CLI) ---
+    # --- G9: Clean GLB Exports (lampiao_gltf validated by Rust CLI) ---
     reset_pose(arm)
-    dumal_glb = os.path.join(OUT_DIR, "eval_dumal.glb")
     lampiao_glb = os.path.join(OUT_DIR, "eval_lampiao.glb")
-    export_ops.export_character(arm, [mesh], "dumal_gltf", "HUMANOID", dumal_glb, bake=False)
     export_ops.export_character(arm, [mesh], "lampiao_gltf", "UNIVERSAL", lampiao_glb, bake=False)
-    v_dumal = subprocess.run([ARP_BIN, "validate-glb", dumal_glb], capture_output=True, text=True)
     v_lamp = subprocess.run([ARP_BIN, "validate-glb", lampiao_glb, "--lampiao"], capture_output=True, text=True)
-    g9_pass = v_dumal.returncode == 0 and v_lamp.returncode == 0
+    g9_pass = v_lamp.returncode == 0
 
     # --- G10: Render 4-pose Visual QA images ---
     render_qa_poses(arm, mesh, OUT_DIR)
@@ -382,7 +379,6 @@ def main():
         },
         "G9_clean_glb_exports": {
             "pass": g9_pass,
-            "dumal_rc": v_dumal.returncode,
             "lampiao_rc": v_lamp.returncode,
         },
     }

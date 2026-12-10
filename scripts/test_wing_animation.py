@@ -144,7 +144,7 @@ def main():
 
     out_glb = os.path.join(DIST_DIR, "winged_character_anim.glb")
     export_ops.export_character(
-        arm, [mesh], "dumal_gltf", "UNIVERSAL", out_glb,
+        arm, [mesh], "lampiao_gltf", "UNIVERSAL", out_glb,
         bake=True, frame_start=f_start, frame_end=f_end,
     )
     print(f"[wings] exported {out_glb} ({os.path.getsize(out_glb)} bytes)")

@@ -196,9 +196,9 @@ pub fn audit_rig_with(rig: &RigDef, inputs: &AuditInputs) -> AuditReport {
         detail: format!("{pairs} L/R pairs, max mirror error = {max_sym_err:.4} m"),
     });
 
-    // G5: Multi-engine GLB export validation (dumal_gltf, lampiao_gltf, vrm_humanoid)
+    // G5: Multi-engine GLB export validation (lampiao_gltf, vrm_humanoid, universal)
     let mut export_errors = Vec::new();
-    for pname in ["dumal_gltf", "lampiao_gltf", "vrm_humanoid"] {
+    for pname in ["lampiao_gltf", "vrm_humanoid", "universal"] {
         if let Ok(prof) = export_profiles::builtin(pname) {
             let glb = skeleton_glb(rig, &prof);
             let mode = if pname == "lampiao_gltf" {
@@ -223,7 +223,7 @@ pub fn audit_rig_with(rig: &RigDef, inputs: &AuditInputs) -> AuditReport {
         id: "G5_multi_engine_glb_export".into(),
         pass: g5,
         detail: if g5 {
-            "dumal_gltf, lampiao_gltf, vrm_humanoid valid (0 errors)".into()
+            "lampiao_gltf, vrm_humanoid, universal valid (0 errors)".into()
         } else {
             export_errors.join(" | ")
         },

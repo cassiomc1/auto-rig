@@ -19,7 +19,6 @@ PRESET_ITEMS = [
 ]
 
 PROFILE_ITEMS = [
-    ("dumal_gltf", "DuMalEngine (dumal_gltf)", "Single-file GLB for DuMalEngine"),
     ("lampiao_gltf", "lampiao (lampiao_gltf)", "Single-file GLB for the lampiao renderer"),
     ("unity_humanoid", "Unity Humanoid", "Unity humanoid skeleton"),
     ("ue5_mannequin", "Unreal Engine 5 Mannequin", "UE5 mannequin naming, FBX x100"),
@@ -847,7 +846,7 @@ def register():
         name="Max Influences", default=4, min=1, max=8
     )
     bpy.types.Scene.arpc_export_profile = EnumProperty(
-        name="Export Profile", items=PROFILE_ITEMS, default="dumal_gltf"
+        name="Export Profile", items=PROFILE_ITEMS, default="lampiao_gltf"
     )
     bpy.types.Scene.arpc_export_rig_type = EnumProperty(
         name="Skeleton Type",

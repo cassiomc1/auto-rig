@@ -21,7 +21,6 @@ from . import psk_io, skin_ops
 
 # Profile defaults (mirror of src/export_profiles.rs builtins).
 PROFILES = {
-    "dumal_gltf": {"format": "GLB", "rig_type": "HUMANOID", "engine": "DUMAL"},
     "lampiao_gltf": {"format": "GLB", "rig_type": "UNIVERSAL", "engine": "LAMPIAO"},
     "unity_humanoid": {"format": "GLB", "rig_type": "HUMANOID", "engine": "UNITY"},
     "ue5_mannequin": {"format": "FBX", "rig_type": "HUMANOID", "engine": "UNREAL"},
@@ -31,6 +30,16 @@ PROFILES = {
     "universal": {"format": "GLTF_SEPARATE", "rig_type": "UNIVERSAL", "engine": "OTHER"},
     "unreal_psk": {"format": "PSK", "rig_type": "HUMANOID", "engine": "UNREAL"},
 }
+
+# Retired names that still resolve (mirror of export_profiles::DEPRECATED_ALIASES).
+# `dumal_gltf` targeted DuMalEngine, which is discontinued.
+DEPRECATED_ALIASES = {"dumal_gltf": "lampiao_gltf"}
+DEFAULT_PROFILE = "lampiao_gltf"
+
+
+def canonical_profile(name):
+    """Return the profile `name` resolves to (itself, or a deprecated alias's replacement)."""
+    return DEPRECATED_ALIASES.get(name, name)
 
 
 def _split_side(name: str):
@@ -264,7 +273,7 @@ def _add_ue_ik_bones(edit_bones) -> None:
 def _write_ecosystem_manifest(export_arm, profile_name: str, rig_type: str,
                               filepath: str, frame_start=None, frame_end=None,
                               action_name: str | None = None) -> str:
-    """Write `<out>.manifest.json` sidecar for dumal_gltf / lampiao_gltf (SPEC §9.4.2)."""
+    """Write `<out>.manifest.json` sidecar for lampiao_gltf (SPEC §9.4.2)."""
     bones = list(export_arm.data.bones)
     min_pt = [1e9, 1e9, 1e9]
     max_pt = [-1e9, -1e9, -1e9]
@@ -472,6 +481,7 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     ``stretch_mode`` supports ``NONE``, ``FIX_RIG``, ``NO_PARENTS``, and
     ``SOFT_LINK`` (SPEC §9.5).
     """
+    profile_name = canonical_profile(profile_name)
     if profile_name not in PROFILES:
         raise RuntimeError(f"unknown export profile '{profile_name}'")
     fmt = PROFILES[profile_name]["format"]
@@ -618,7 +628,6 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     else:
         gltf_format = "GLB" if fmt == "GLB" else "GLTF_SEPARATE"
         is_lampiao = profile_name == "lampiao_gltf"
-        is_dumal = profile_name == "dumal_gltf"
         kwargs = _filtered_kwargs(bpy.ops.export_scene.gltf, {
             "filepath": filepath,
             "export_format": gltf_format,
@@ -626,14 +635,14 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             "export_def_bones": True,
             "export_yup": True,
             "export_apply": True,
-            "export_extras": bool(is_dumal or is_lampiao),
+            "export_extras": bool(is_lampiao),
             "export_animations": bool(bake),
             "export_bake_animation": bool(bake) and baked_action is None,
             "export_force_sampling": bool(is_lampiao),
             "export_optimize_animation_size": not bool(is_lampiao),
             "export_anim_slide_to_zero": bool(is_lampiao),
             "export_nla_strips": True,
-            "export_morph": bool(is_lampiao or is_dumal),
+            "export_morph": bool(is_lampiao),
             "export_morph_normal": bool(is_lampiao),
             "export_all_influences": False,
             "export_skins": True,
@@ -642,7 +651,7 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
 
     # Ecosystem sidecar manifest + optional lampiao bridge hook (SPEC §9.4.2).
     manifest_path = None
-    if write_manifest and profile_name in ("dumal_gltf", "lampiao_gltf"):
+    if write_manifest and profile_name == "lampiao_gltf":
         act_name = baked_action.name if baked_action is not None else None
         manifest_path = _write_ecosystem_manifest(
             export_arm, profile_name, rig_type, filepath, frame_start, frame_end, act_name

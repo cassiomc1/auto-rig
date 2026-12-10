@@ -4,7 +4,7 @@
 Run: blender --background --factory-startup --python scripts/benchmark_blender.py
 
 Builds the human rig once, generates metaball characters at several
-resolutions, times heat binding and dumal_gltf export per size, and
+resolutions, times heat binding and lampiao_gltf export per size, and
 prints one JSON line per configuration.
 """
 
@@ -68,7 +68,7 @@ def main():
         bind_s = time.perf_counter() - start
         out_path = f"/tmp/arpc-bench-{resolution}.glb"
         start = time.perf_counter()
-        export_ops.export_character(arm, [mesh_obj], "dumal_gltf", "UNIVERSAL", out_path)
+        export_ops.export_character(arm, [mesh_obj], "lampiao_gltf", "UNIVERSAL", out_path)
         export_s = time.perf_counter() - start
         print(json.dumps({
             "resolution": resolution,

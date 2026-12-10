@@ -2,7 +2,7 @@
 //! Minimal glTF 2.0 skeleton export: GLB writer + ecosystem sidecar manifest.
 //!
 //! Meshes, materials, and animation channels are produced by the host
-//! application (Blender's glTF exporter, or DuMalEngine/lampiao tooling).
+//! application (Blender's glTF exporter, or lampiao tooling).
 //! What this crate emits headlessly — and what both ecosystem consumers
 //! key off — is the deform skeleton: named nodes with rest transforms, a
 //! skin with inverse bind matrices, profile metadata in `asset.extras`,
@@ -214,7 +214,7 @@ pub fn skeleton_glb(rig: &RigDef, profile: &ExportProfile) -> Vec<u8> {
     out
 }
 
-/// Ecosystem sidecar manifest (lampiao bridge / DuMalEngine Studio):
+/// Ecosystem sidecar manifest (lampiao bridge):
 /// profile, bone count, rest bounds, and animation ranges. The lampiao
 /// bridge hook (`py/lampiao_blender.py`) consumes exactly this shape.
 pub fn sidecar_manifest(
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn glb_header_and_chunks() {
         let rig = presets::human("character1");
-        let glb = skeleton_glb(&rig, &export_profiles::dumal_gltf());
+        let glb = skeleton_glb(&rig, &export_profiles::lampiao_gltf());
         assert_eq!(&glb[0..4], b"glTF");
         assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
         let total = u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize;

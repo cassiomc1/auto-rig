@@ -75,7 +75,6 @@ passing structural tests do not establish visual animation parity.
 
 ## External checklist (per engine)
 
-- [ ] Import `dumal_gltf` GLB in DuMalEngine Studio + runtime; play baked clip
 - [ ] Load `lampiao_gltf` GLB in lampiao (`src/anim.rs` evaluation vs. reference frames)
 - [ ] Configure Unity Humanoid avatar from `unity_humanoid` GLB; check T-pose mapping
 - [ ] Import UE5 FBX (`ue5_mannequin`); verify mannequin bone names + IK bones

@@ -21,12 +21,12 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
 - **No proprietary binaries, assets, presets, icons, or text copied** from the
   original addon.
 - **License:** [PolyForm-Noncommercial-1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) (see [`LICENSE`](LICENSE)).
-- **Standalone repository** — decoupled from DuMalEngine (C++) and lampiao
-  (Rust); integration happens only through `.glb` artifacts and JSON manifests.
-- **Native ecosystem export profiles:** `dumal_gltf` (DuMalEngine) and
-  `lampiao_gltf` (lampiao headless renderer), plus Unity, Unreal Engine,
+- **Standalone repository** — decoupled from lampiao (Rust); integration happens only through `.glb` artifacts and JSON manifests.
+- **Native ecosystem export profile:** `lampiao_gltf` (lampiao headless
+  renderer, the default), plus Unity, Unreal Engine,
   Godot, VRM 1.0 (`vrm_humanoid`), Mixamo (`mixamo`), Unreal PSK/PSA
-  (`unreal_psk`), and Universal profiles.
+  (`unreal_psk`), and Universal profiles. The retired `dumal_gltf` name
+  (DuMalEngine is discontinued) still resolves, to `lampiao_gltf`.
 - **Everything is in English:** code, CLI, docs, and tests.
 
 > Clean-room note: this project was specified from public documentation only.
@@ -65,7 +65,7 @@ src/
   facial.rs                 facial bone derivation + shape-key naming
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
-  export_profiles.rs        dumal_gltf / lampiao_gltf / unity / ue / godot /
+  export_profiles.rs        lampiao_gltf / unity / ue / godot /
                             vrm_humanoid / mixamo / universal
   gltf.rs                   GLB skeleton writer, structural GLB validator,
                             and ecosystem sidecar manifest
@@ -153,7 +153,7 @@ data (bundled in `blender/arp_host/data/`, regenerated with
    custom shapes, IK, and IK/FK switch drivers (`arp_ik_fk` property).
 4. Select the mesh(es) → **Bind (Heat)** (clean/limit-4/normalize included).
 5. Animate with the **Control Picker** or directly on `c_*` controls.
-6. **Export** with profile `dumal_gltf`, `lampiao_gltf`, Unity, UE5, Godot,
+6. **Export** with profile `lampiao_gltf`, Unity, UE5, Godot,
    or Universal (GLB/FBX via Blender's native exporters).
 
 Advanced systems: parameterized spine (1–64 segments via
@@ -203,17 +203,14 @@ arp-clone preset dog --name rex --out dog.json
 arp-clone validate human.json
 
 # Print an export profile (schema arpc.export)
-arp-clone profile dumal_gltf
 arp-clone profile lampiao_gltf
 
 # Solve a rig from Smart markers (deterministic; --mirror mirrors .l -> .r)
 arp-clone solve markers.json --preset human --mirror --out solved.json
 
-# Export a skeleton GLB + sidecar manifest for DuMalEngine / lampiao
-arp-clone export-skeleton human.json --profile dumal_gltf \
-          --out character1.glb --action Walk:0:24 --action Idle:25:50
+# Export a skeleton GLB + sidecar manifest for lampiao (the default profile)
 arp-clone export-skeleton human.json --profile lampiao_gltf \
-          --out character1_lampiao.glb
+          --out character1.glb --action Walk:0:24 --action Idle:25:50
 
 # Detect fingers from hand-surface points (voxel centroid, no AI)
 arp-clone fingers points.json --voxel 0.008 --origin 0,0,0.84
@@ -233,8 +230,7 @@ arp-clone foot-lock positions.json --ground 0.0
 
 `export-skeleton` writes `<out>.manifest.json` next to the GLB with the
 profile, joint names, rest bounds, and animation frame ranges — the exact
-artifact the lampiao bridge (`py/lampiao_blender.py` hook) and DuMalEngine
-Studio consume.
+artifact the lampiao bridge (`py/lampiao_blender.py` hook) consumes.
 
 ### Animation auditing, FABRIK, and surface-geodesic binding
 
@@ -281,7 +277,7 @@ This crate is the headless core. Host applications realize the derived data:
   armatures, bone collections, constraints (IK, Copy Transforms, Child Of),
   drivers, custom shapes, and the picker UI from `SkeletonBone`/`IkDef`
   values, and runs `parent_set(ARMATURE_AUTO)` / `voxel_remesh` for binding.
-- **DuMalEngine / lampiao** consume the exported `.glb` + manifest directly.
+- **lampiao** consumes the exported `.glb` + manifest directly.
 
 See `docs/IMPLEMENTATION.md` for the per-module contract and status.
 
@@ -294,7 +290,7 @@ implemented and tested, and the Blender host binding is implemented and
 verified headlessly (104 host checks + 16 spring-bake checks: reference creation, Match to Rig,
 IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
 Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
-Optimize + head/hips/heel refinements, dumal/lampiao GLB and UE FBX
+Optimize + head/hips/heel refinements, lampiao GLB and UE FBX
 export, Bendy Bones, additive controls, Spline IK, kilt, foot roll,
 wing fold, facial shape keys/blink/correctives, breast controls, custom
 limbs, live Remap and Quick Rig, Check/Fix Rig, action assignment, and

@@ -7,7 +7,7 @@ it checks everything that can be checked without the target engine —
 GLB chunk structure, node/skin/accessor consistency, inverse-bind-matrix
 counts, JOINTS/WEIGHTS attribute shapes and weight normalization, and
 animation channel/sampler consistency (LINEAR interpolation required for
-lampiao-profile files). Importing inside Unity/Unreal/Godot/DuMalEngine/
+lampiao-profile files). Importing inside Unity/Unreal/Godot/
 lampiao remains the external checklist.
 
 Usage:
