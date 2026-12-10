@@ -328,6 +328,96 @@ impl GlbValidationReport {
     }
 }
 
+/// Size in bytes of one accessor component, or `None` for an unknown `componentType`.
+fn component_size(component_type: usize) -> Option<usize> {
+    match component_type {
+        5120 | 5121 => Some(1),
+        5122 | 5123 => Some(2),
+        5125 | 5126 => Some(4),
+        _ => None,
+    }
+}
+
+/// Components per element of an accessor `type`, or `None` when unknown.
+fn type_components(ty: &str) -> Option<usize> {
+    match ty {
+        "SCALAR" => Some(1),
+        "VEC2" => Some(2),
+        "VEC3" => Some(3),
+        "VEC4" | "MAT2" => Some(4),
+        "MAT3" => Some(9),
+        "MAT4" => Some(16),
+        _ => None,
+    }
+}
+
+/// Check that every bufferView of buffer 0 fits in the BIN chunk and every accessor fits in its bufferView.
+/// Matrix column padding is ignored, so the element size is a lower bound and no valid file is rejected.
+/// All arithmetic is checked: a corrupt `count` or offset is reported, never allocated or overflowed.
+fn buffer_bounds_errors(doc: &Json, bin_len: Option<usize>) -> Vec<String> {
+    let idx = |v: Option<&Json>| {
+        v.and_then(Json::as_f64)
+            .filter(|f| *f >= 0.0 && f.fract() == 0.0 && *f <= usize::MAX as f64)
+            .map(|f| f as usize)
+    };
+    let list = |key: &str| {
+        doc.get(key)
+            .and_then(Json::as_arr)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let views = list("bufferViews");
+    let mut errors = Vec::new();
+    for (vi, view) in views.iter().enumerate() {
+        let (Some(len), Some(bin)) = (idx(view.get("byteLength")), bin_len) else {
+            continue;
+        };
+        if idx(view.get("buffer")) != Some(0) {
+            continue;
+        }
+        let end = idx(view.get("byteOffset")).unwrap_or(0).checked_add(len);
+        if end.is_none_or(|e| e > bin) {
+            errors.push(format!("bufferView {vi} extends past the BIN chunk"));
+        }
+    }
+    for (ai, acc) in list("accessors").iter().enumerate() {
+        let Some(view) = idx(acc.get("bufferView")).and_then(|v| views.get(v)) else {
+            continue;
+        };
+        let (Some(count), Some(view_len)) = (idx(acc.get("count")), idx(view.get("byteLength")))
+        else {
+            continue;
+        };
+        let elem = idx(acc.get("componentType"))
+            .and_then(component_size)
+            .zip(
+                acc.get("type")
+                    .and_then(Json::as_str)
+                    .and_then(type_components),
+            )
+            .map(|(size, comps)| size * comps);
+        let Some(elem) = elem else {
+            errors.push(format!(
+                "accessor {ai} has an unknown componentType or type"
+            ));
+            continue;
+        };
+        let stride = idx(view.get("byteStride")).unwrap_or(elem).max(elem);
+        let span = match count.checked_sub(1) {
+            None => Some(0),
+            Some(k) => k
+                .checked_mul(stride)
+                .and_then(|b| b.checked_add(idx(acc.get("byteOffset")).unwrap_or(0)))
+                .and_then(|b| b.checked_add(elem)),
+        };
+        if span.is_none_or(|s| s > view_len) {
+            errors.push(format!(
+                "accessor {ai} (count {count}) extends past its bufferView"
+            ));
+        }
+    }
+    errors
+}
+
 /// Validation strictness for [`validate_glb_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlbValidationMode {
@@ -401,6 +491,7 @@ pub fn validate_glb_bytes(data: &[u8], mode: GlbValidationMode) -> GlbValidation
     };
     // Optional BIN chunk verification.
     let bin_off = 20 + json_len;
+    let mut bin_chunk_len = None;
     if bin_off + 8 <= data.len() {
         let bin_len = u32::from_le_bytes([
             data[bin_off],
@@ -412,8 +503,13 @@ pub fn validate_glb_bytes(data: &[u8], mode: GlbValidationMode) -> GlbValidation
             report.warnings.push("second chunk is not 'BIN\\0'".into());
         } else if bin_off + 8 + bin_len > data.len() {
             report.errors.push("BIN chunk extends past EOF".into());
+        } else {
+            bin_chunk_len = Some(bin_len);
         }
     }
+    report
+        .errors
+        .extend(buffer_bounds_errors(&doc, bin_chunk_len));
 
     let asset_ver = doc
         .get("asset")
@@ -653,6 +749,41 @@ mod tests {
         assert!(ok.node_count > 30);
         assert_eq!(ok.skin_count, 1);
 
+        // An accessor whose count runs past its bufferView is reported, without allocating it.
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let text = String::from_utf8_lossy(&glb[20..20 + json_len]).into_owned();
+        // First digit of the first accessor count (the serializer may put spaces after the colon).
+        let at = text
+            .find("\"count\":")
+            .and_then(|i| text[i..].find(|c: char| c.is_ascii_digit()).map(|d| i + d));
+        let corrupt_text = at.map(|i| {
+            let end = i + text[i..].find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+            format!("{}1000000000000000{}", &text[..i], &text[end..])
+        });
+        let corrupt_text =
+            corrupt_text.unwrap_or_else(|| unreachable!("skeleton GLB has an accessor"));
+        let mut j = corrupt_text.into_bytes();
+        while !j.len().is_multiple_of(4) {
+            j.push(b' ');
+        }
+        let bin = &glb[20 + json_len..];
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&glb[0..8]);
+        corrupt.extend_from_slice(&((20 + j.len() + bin.len()) as u32).to_le_bytes());
+        corrupt.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        corrupt.extend_from_slice(b"JSON");
+        corrupt.extend_from_slice(&j);
+        corrupt.extend_from_slice(bin);
+        let report = validate_glb_bytes(&corrupt, GlbValidationMode::Standard);
+        assert!(!report.valid);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("extends past its bufferView")),
+            "{:?}",
+            report.errors
+        );
         let bad = validate_glb_bytes(b"not a glb", GlbValidationMode::Standard);
         assert!(!bad.valid);
         assert!(!bad.errors.is_empty());

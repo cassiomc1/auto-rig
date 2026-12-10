@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-32%20tools%20%C2%B7%2021%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-148%20Rust%20%2B%20120%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/MCP-32%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/tests-160%20Rust%20%2B%20136%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -66,9 +66,11 @@ src/
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
   export_profiles.rs        lampiao_gltf / unity / ue / godot /
-                            vrm_humanoid / mixamo / universal
-  gltf.rs                   GLB skeleton writer, structural GLB validator,
-                            and ecosystem sidecar manifest
+                            vrm_humanoid / mixamo / universal / unreal_psk
+  gltf.rs                   GLB skeleton writer, structural GLB validator
+                            (incl. accessor bounds), ecosystem sidecar manifest
+  glb_anim.rs               GLB clip contract, loop-seam repair, frame-0 yaw
+                            zeroing (rewrites BIN floats only)
   json.rs                   minimal JSON parser/serializer (std-only)
   mcp.rs                    universal MCP server over stdio (JSON-RPC 2.0)
 mcp.json                    ready-to-use MCP client config template
@@ -82,11 +84,17 @@ blender/
                             C0 top-4 sparsification, prop rigidify
     anim_library.py         zero-marker 1-click auto-rig & 11 procedural anims
     export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
+    psk_io.py               Unreal ActorX PSK/PSA writer
+    retarget_ops.py         blocky_r15 preset + direction-based retarget bake
+    accessory_ops.py        accessory rigidify/merge + spring-bone bake
     ui.py                   N-panel tabs (ARP), operators, control picker
     data/                   Rust-generated preset + skeleton JSON (gen-data)
 tests/
   integration.rs            end-to-end pipeline tests (Rust)
   test_blender_host.py      headless Blender acceptance test for the binding
+  test_spring_bake.py       headless spring-bone bake test
+  test_blocky_accessory.py  headless blocky_r15 + accessory merge test
+scripts/                    validators, benchmarks, demos, packaging, English check
 docs/
   SPEC.md                   full English implementation specification
   IMPLEMENTATION.md         module traceability and phase status
@@ -121,7 +129,7 @@ It exposes **32 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
-`validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **21 resources**
+`validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -130,7 +138,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 148 tests: 141 unit + 7 end-to-end integration
+cargo test            # 160 tests: 153 unit + 7 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -173,7 +181,8 @@ and Fix-Rig/Soft-Link stretch modes.
 Headless verification of the binding:
 
 ```bash
-blender --background --factory-startup --python tests/test_blender_host.py
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_host.py
+blender --background --factory-startup --python-exit-code 1 --python tests/test_spring_bake.py
 ```
 
 ### Blocky R15 preset and accessories with their own skeleton
@@ -189,7 +198,7 @@ blender --background --factory-startup --python tests/test_blender_host.py
   correctly to glTF/lampião) and marks them for `bake_spring()`, a damped spring bake so hair lags and settles.
 
 ```bash
-blender --background --factory-startup --python tests/test_blocky_accessory.py
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blocky_accessory.py
 ```
 
 ## CLI guide
@@ -260,8 +269,12 @@ Clip names match exactly or by the part after the last `|` (Blender exports
 `Armature|Walk`). `repair-loop` and `rezero-yaw` edit only `LINEAR`/`STEP`
 samplers with float outputs, leave the JSON chunk byte-identical, and report
 `CUBICSPLINE` channels (or clips without the node's rotation) as warnings
-instead of changing them. `repair-loop` keeps translations by default, because
-blending a travelling root back to its start would pull the character back.
+instead of changing them (`rezero-yaw` then leaves the whole clip untouched, so
+rotation and translation stay consistent). `repair-loop` keeps translations by
+default, because blending a travelling root back to its start would pull the
+character back. Accessors are bounds-checked and must have the component count
+of their channel (`VEC4` rotation, `VEC3` translation/scale), so a corrupt file
+is an error, never a crash.
 
 Use the [JSON examples and contracts](docs/MCP.md#5-headless-geometry-and-animation-tools)
 to create these input files. All three commands emit JSON to stdout unless
@@ -286,7 +299,7 @@ Real-asset deformation quality and engine playback still require external QA.
 
 This crate is the headless core. Host applications realize the derived data:
 
-- **Blender** (via a thin Python binding, a separate host project) creates
+- **Blender** (via the thin Python binding in `blender/arp_host`) creates
   armatures, bone collections, constraints (IK, Copy Transforms, Child Of),
   drivers, custom shapes, and the picker UI from `SkeletonBone`/`IkDef`
   values, and runs `parent_set(ARMATURE_AUTO)` / `voxel_remesh` for binding.
@@ -300,7 +313,7 @@ See `docs/SPEC.md` §13 and `docs/IMPLEMENTATION.md`. The Rust core (presets,
 skeleton derivation, Smart solving, skinning math, facial derivation,
 remap, quick rig detection, export profiles, GLB skeleton export) is
 implemented and tested, and the Blender host binding is implemented and
-verified headlessly (104 host checks + 16 spring-bake checks: reference creation, Match to Rig,
+verified headlessly (104 host checks + 16 spring-bake checks + 16 blocky/accessory checks: reference creation, Match to Rig,
 IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
 Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
 Optimize + head/hips/heel refinements, lampiao GLB and UE FBX
