@@ -556,8 +556,39 @@ pub fn tools_list() -> Json {
                 vec![
                     ("glb_path", prop_str("Path to the .glb file to validate")),
                     ("strict_lampiao", prop_bool("Enforce LINEAR interpolation on all animation samplers (default: false)")),
+                    ("clips", prop_arr("Required animation clips (exact name or the part after the last '|')", "string")),
+                    ("bones", prop_arr("Required skin joint names", "string")),
+                    ("min_rot_bones", prop_int("Joints whose rotation must change in each required clip (default 1 when clips are given)")),
                 ],
                 &["glb_path"],
+            ),
+        ),
+        tool_def(
+            "repair_loop",
+            "Close the loop seam of cyclic clips in a .glb: spread the end-to-start difference over the last fraction of each channel (smoothstep), rewriting only BIN floats (LINEAR/STEP samplers). Reports the seam before repair.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("out_path", prop_str("Output .glb")),
+                    ("clips", prop_arr("Clips to repair (exact name or the part after the last '|')", "string")),
+                    ("fraction", prop_num("Fraction of the clip blended back, in (0, 0.5] (default 0.12)")),
+                    ("translation", prop_str("keep (default; clips that travel) or blend (in-place clips)")),
+                ],
+                &["glb_path", "out_path", "clips"],
+            ),
+        ),
+        tool_def(
+            "rezero_yaw",
+            "Remove the frame-0 heading (twist about an axis in the parent space of one node) from whole clips in a .glb, rotating that node's rotation and translation, so a clip that starts turned faces forward.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("out_path", prop_str("Output .glb")),
+                    ("clips", prop_arr("Clips to edit", "string")),
+                    ("node", prop_str("Root/hips joint name")),
+                    ("axis", prop_vec3("Up axis in the node's parent space (default [0, 1, 0])")),
+                ],
+                &["glb_path", "out_path", "clips", "node"],
             ),
         ),
         tool_def(
@@ -1538,7 +1569,105 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             } else {
                 GlbValidationMode::Standard
             };
-            Ok(validate_glb_bytes(&data, mode).to_json())
+            let report = validate_glb_bytes(&data, mode);
+            let strings = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(Json::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let clips = strings("clips");
+            let bones = strings("bones");
+            if clips.is_empty() && bones.is_empty() {
+                return Ok(report.to_json());
+            }
+            let min_rot_bones = args
+                .get("min_rot_bones")
+                .and_then(Json::as_f64)
+                .map_or(usize::from(!clips.is_empty()), |n| n.max(0.0) as usize);
+            let contract = crate::glb_anim::ClipContract {
+                clips,
+                bones,
+                min_rot_bones,
+            };
+            let (errors, detail) = crate::glb_anim::check_contract(&data, &contract)?;
+            let mut doc = report.to_json();
+            if let Json::Obj(pairs) = &mut doc {
+                for (k, v) in pairs.iter_mut() {
+                    if k == "valid" {
+                        *v = Json::Bool(report.valid && errors.is_empty());
+                    } else if k == "errors" {
+                        if let Json::Arr(list) = v {
+                            list.extend(errors.iter().map(|e| Json::s(e)));
+                        }
+                    }
+                }
+                pairs.push(("contract".into(), detail));
+            }
+            Ok(doc)
+        }
+
+        "repair_loop" | "rezero_yaw" => {
+            let path = args
+                .get("glb_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'glb_path'")?;
+            let out_path = args
+                .get("out_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'out_path'")?;
+            let clips: Vec<String> = args
+                .get("clips")
+                .and_then(Json::as_arr)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let (glb, report) = if name == "repair_loop" {
+                let translation = match args
+                    .get("translation")
+                    .and_then(Json::as_str)
+                    .unwrap_or("keep")
+                {
+                    "keep" => crate::glb_anim::TranslationMode::Keep,
+                    "blend" => crate::glb_anim::TranslationMode::Blend,
+                    other => return Err(format!("translation must be keep or blend, got {other}")),
+                };
+                let fraction = args.get("fraction").and_then(Json::as_f64).unwrap_or(0.12);
+                crate::glb_anim::repair_loops(
+                    &data,
+                    &crate::glb_anim::LoopRepair {
+                        clips,
+                        fraction,
+                        translation,
+                    },
+                )?
+            } else {
+                let node = args
+                    .get("node")
+                    .and_then(Json::as_str)
+                    .ok_or("missing required argument 'node'")?
+                    .to_string();
+                let axis = match args.get("axis").and_then(Json::as_arr) {
+                    None => [0.0, 1.0, 0.0],
+                    Some(a) if a.len() == 3 => {
+                        let c = |i: usize| a[i].as_f64().ok_or("axis must contain numbers");
+                        [c(0)?, c(1)?, c(2)?]
+                    }
+                    Some(_) => return Err("axis must be [x, y, z]".into()),
+                };
+                crate::glb_anim::rezero_yaw(&data, &crate::glb_anim::YawZero { clips, node, axis })?
+            };
+            std::fs::write(out_path, &glb)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            Ok(report)
         }
 
         "auto_detect_joints" => {

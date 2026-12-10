@@ -37,7 +37,9 @@ USAGE:
   arp-clone list
   arp-clone preset <human|dog|horse|bird|empty> [--name N] [--spine-count N] [--out FILE]
   arp-clone validate <rig.json>
-  arp-clone validate-glb <file.glb> [--lampiao]
+  arp-clone validate-glb <file.glb> [--lampiao] [--clips A,B] [--bones X,Y] [--min-rot-bones N]
+  arp-clone repair-loop <in.glb> --clips A,B --out <out.glb> [--fraction 0.12] [--translation keep|blend]
+  arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone validate-psk <file.psk|file.psa> [--out FILE]
   arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
@@ -70,6 +72,14 @@ JSON INPUTS (new headless tools):
     bones:[{name,head:[x,y,z],tail:[x,y,z]}], max_influences?:4, falloff?:2}
     Surface-edge distances, not volumetric voxels; reports unweighted vertices.
   audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
+
+GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Walk):
+  validate-glb --clips/--bones: required clips and skin joints; each required clip must rotate at least
+    --min-rot-bones joints (default 1 when --clips is given). Exits 1 on any failure.
+  repair-loop: spreads the end-to-start difference over the last --fraction of each channel (smoothstep), so a
+    repeated clip has no pop; translations are kept unless --translation blend (in-place clips).
+  rezero-yaw: removes the frame-0 twist about --axis (parent space of --node) from rotation and
+    translation of that node. Both rewrite only BIN floats (LINEAR/STEP); the JSON chunk is unchanged.
 ";
 
 fn fail(msg: &str) -> ! {
@@ -111,7 +121,14 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 13] = [
+const FLAG_LIKE: [&str; 20] = [
+    "clips",
+    "bones",
+    "min-rot-bones",
+    "fraction",
+    "translation",
+    "node",
+    "axis",
     "name",
     "out",
     "preset",
@@ -161,6 +178,45 @@ fn emit(text: &str, out: Option<&str>) {
             eprintln!("wrote {path}");
         }
         None => print!("{text}"),
+    }
+}
+
+fn csv(v: Option<&str>) -> Vec<String> {
+    v.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_axis(v: &str) -> [f64; 3] {
+    let p: Vec<f64> = v
+        .split(',')
+        .map(|x| {
+            x.trim()
+                .parse::<f64>()
+                .unwrap_or_else(|_| fail("--axis must be x,y,z"))
+        })
+        .collect();
+    if p.len() != 3 {
+        fail("--axis must be x,y,z");
+    }
+    [p[0], p[1], p[2]]
+}
+
+fn glb_contract_from_args(args: &Args) -> arp_clone::glb_anim::ClipContract {
+    let clips = csv(args.flag("clips"));
+    let min_rot_bones = args
+        .flag("min-rot-bones")
+        .map_or(usize::from(!clips.is_empty()), |v| {
+            v.parse()
+                .unwrap_or_else(|_| fail("--min-rot-bones must be a non-negative integer"))
+        });
+    arp_clone::glb_anim::ClipContract {
+        clips,
+        bones: csv(args.flag("bones")),
+        min_rot_bones,
     }
 }
 
@@ -229,13 +285,71 @@ fn main() {
                 GlbValidationMode::Standard
             };
             let report = validate_glb_bytes(&data, mode);
-            emit(
-                &arp_clone::json::stringify(&report.to_json()),
-                args.flag("out"),
-            );
-            if !report.valid {
+            let mut doc = report.to_json();
+            let mut valid = report.valid;
+            let contract = glb_contract_from_args(&args);
+            if !contract.clips.is_empty() || !contract.bones.is_empty() {
+                let (errors, detail) = arp_clone::glb_anim::check_contract(&data, &contract)
+                    .unwrap_or_else(|e| fail(&e));
+                valid &= errors.is_empty();
+                if let Json::Obj(pairs) = &mut doc {
+                    for (k, v) in pairs.iter_mut() {
+                        if k == "valid" {
+                            *v = Json::Bool(valid);
+                        } else if k == "errors" {
+                            if let Json::Arr(list) = v {
+                                list.extend(errors.iter().map(|e| Json::s(e)));
+                            }
+                        }
+                    }
+                    pairs.push(("contract".into(), detail));
+                }
+            }
+            emit(&arp_clone::json::stringify(&doc), args.flag("out"));
+            if !valid {
                 exit(1);
             }
+        }
+        "repair-loop" | "rezero-yaw" => {
+            let path = args.pos(0, "glb path");
+            let out_path = args
+                .flag("out")
+                .unwrap_or_else(|| fail("--out <repaired.glb> is required"))
+                .to_string();
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let clips = csv(args.flag("clips"));
+            let (glb, report) = if command == "repair-loop" {
+                let fraction = args
+                    .flag("fraction")
+                    .map_or(Ok(0.12), str::parse::<f64>)
+                    .unwrap_or_else(|_| fail("--fraction must be a number"));
+                let translation = match args.flag("translation").unwrap_or("keep") {
+                    "keep" => arp_clone::glb_anim::TranslationMode::Keep,
+                    "blend" => arp_clone::glb_anim::TranslationMode::Blend,
+                    other => fail(&format!("--translation must be keep or blend, got {other}")),
+                };
+                let opts = arp_clone::glb_anim::LoopRepair {
+                    clips,
+                    fraction,
+                    translation,
+                };
+                arp_clone::glb_anim::repair_loops(&data, &opts)
+            } else {
+                let node = args
+                    .flag("node")
+                    .unwrap_or_else(|| fail("--node <root joint> is required"))
+                    .to_string();
+                let axis = parse_axis(args.flag("axis").unwrap_or("0,1,0"));
+                let opts = arp_clone::glb_anim::YawZero { clips, node, axis };
+                arp_clone::glb_anim::rezero_yaw(&data, &opts)
+            }
+            .unwrap_or_else(|e| fail(&e));
+            if let Err(e) = std::fs::write(&out_path, glb) {
+                fail(&format!("cannot write {out_path}: {e}"));
+            }
+            eprintln!("wrote {out_path}");
+            print!("{}", arp_clone::json::stringify(&report));
         }
         "validate-psk" => {
             let path = args.pos(0, "psk/psa path");

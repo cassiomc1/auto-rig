@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-30%20tools%20%C2%B7%2021%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/MCP-32%20tools%20%C2%B7%2021%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
   <img src="https://img.shields.io/badge/tests-148%20Rust%20%2B%20120%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
@@ -112,7 +112,7 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **26 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **32 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
@@ -121,7 +121,7 @@ It exposes **26 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
-`validate_psk`, and optional `blender_run_pipeline`), **21 resources**
+`validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **21 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -243,12 +243,25 @@ binding pipeline automatically.
 | `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair |
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
+| `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`) | Clip contract: required clips and skin joints, and at least N joints whose rotation changes in each required clip |
+| `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); closed loops stay byte-identical; rewrites only BIN floats |
+| `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space) from rotation and translation of that node |
 
 ```bash
 arp-clone audit-animation clip.json --out audit.json
 arp-clone fabrik chain.json --out solved-chain.json
 arp-clone bind-geodesic mesh.json --out weights.json
+arp-clone validate-glb hero.glb --clips Idle,Walk,Run --bones hips,hand_r --min-rot-bones 3
+arp-clone repair-loop hero.glb --clips Idle,Walk --out hero_loops.glb
+arp-clone rezero-yaw hero.glb --clips Attack --node hips --out hero_forward.glb
 ```
+
+Clip names match exactly or by the part after the last `|` (Blender exports
+`Armature|Walk`). `repair-loop` and `rezero-yaw` edit only `LINEAR`/`STEP`
+samplers with float outputs, leave the JSON chunk byte-identical, and report
+`CUBICSPLINE` channels (or clips without the node's rotation) as warnings
+instead of changing them. `repair-loop` keeps translations by default, because
+blending a travelling root back to its start would pull the character back.
 
 Use the [JSON examples and contracts](docs/MCP.md#5-headless-geometry-and-animation-tools)
 to create these input files. All three commands emit JSON to stdout unless
