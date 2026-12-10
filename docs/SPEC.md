@@ -4,10 +4,10 @@
 **Date:** 2026-12-05
 **Scope:** re-implement 100% of the *public behavior* of Auto-Rig Pro (ARP,
 Lucky3D) as a **standalone open-source Rust crate + CLI** (its own repository,
-decoupled from `DuMalEngine` and `lampiao`), **without AI, without proprietary
+decoupled from `lampiao`), **without AI, without proprietary
 binaries, and without copying code, assets, presets, or texts from the
-original addon**, with native export profiles for `DuMalEngine`
-(`dumal_gltf`) and `lampiao` (`lampiao_gltf`). Host applications (Blender)
+original addon**, with a native export profile for `lampiao`
+(`lampiao_gltf`). Host applications (Blender)
 realize bones, constraints, drivers, and mesh/animation export channels from
 the data this core derives; see §1.1 and `docs/IMPLEMENTATION.md`.
 **Method:** clean-room specification from official documentation, official
@@ -18,11 +18,6 @@ code, no copying of the product's `.blend` files.
 their original English forms.
 
 ---
-
-> **Status (2026-12):** DuMalEngine is discontinued. `lampiao_gltf` is the
-> default profile; `dumal_gltf` survives only as a deprecated alias that
-> resolves to `lampiao_gltf`. Sections below that describe `dumal_gltf` are
-> kept as history.
 
 ## Table of contents
 
@@ -116,8 +111,8 @@ their original English forms.
 
 | Decision | Choice | Justification | Source |
 |---|---|---|---|
-| **Repository / distribution** | **Standalone Rust crate + CLI** (GPL-3.0-or-later), decoupled from `DuMalEngine` (C++20/Web) and `lampiao` (Rust renderer) | Keeps the release cycle, headless CI (`cargo test`), and library reuse independent; avoids bloating the DuMalEngine monorepo and avoids GPL friction with the private `lampiao` repo. The implementation language is Rust (decided 2026-12-05), so the core is host-independent data/geometry logic | requirement + architecture decision |
-| **Ecosystem integration** | Dedicated export profiles **`dumal_gltf`** and **`lampiao_gltf`** | The same rig feeds both DuMalEngine and lampiao (incl. `py/lampiao_blender.py` and `src/anim.rs` consumers) through clean `.glb`/`.gltf` artifacts + JSON manifests, with no code coupling | requirement |
+| **Repository / distribution** | **Standalone Rust crate + CLI** (GPL-3.0-or-later), decoupled from `lampiao` (Rust renderer) | Keeps the release cycle, headless CI (`cargo test`), and library reuse independent, and avoids licensing friction with the private `lampiao` repo. The implementation language is Rust (decided 2026-12-05), so the core is host-independent data/geometry logic | requirement + architecture decision |
+| **Ecosystem integration** | Dedicated export profile **`lampiao_gltf`** | The rig feeds lampiao (incl. `py/lampiao_blender.py` and `src/anim.rs` consumers) through clean `.glb`/`.gltf` artifacts + JSON manifests, with no code coupling | requirement |
 | **Process** | Pure Rust library + `arp-clone` CLI; a host (Blender) realizes bones/constraints/drivers/UI from the derived data | Rust cannot run inside Blender as a `bpy` addon; the clean split is: this crate derives *what* the rig is, hosts realize *where* it lives. Skinning heat/voxel ops and mesh export channels are host operations (§12) | decision |
 | **Dependencies** | **None** — std only (`Vec3`/`Quat`/`Mat4`, JSON, GLB writing implemented in-crate) | Builds and tests fully offline; no ABI or version risk | requirement ("pure") |
 | **Data** | Versioned JSON schemas (`arpc.rig`, `arpc.export`, `arpc.manifest`) | Persistence in host files (e.g. armature custom properties) and interoperability | [I] |
@@ -146,7 +141,7 @@ src/
   facial.rs               facial bone derivation, shape-key naming
   remap.rs                bone-map auto-mapping, world-delta retarget
   quickrig.rs             limb detection, name conversion (Convert/Preserve)
-  export_profiles.rs      dumal_gltf, lampiao_gltf, unity, ue, godot, universal
+  export_profiles.rs      lampiao_gltf, unity, ue, godot, vrm, mixamo, universal, unreal_psk
   gltf.rs                 GLB skeleton writer + sidecar manifest
 tests/
   integration.rs          end-to-end pipeline tests
@@ -492,7 +487,7 @@ Limbs** (serialized in the `RigDef` JSON `limbs` list).
   mass-preserving), `Facial Features` (rigid eyes/teeth — `rigidify`,
   tongue, eyelids) [D1, D7].
 - **Finalization (core):** `clean` → `limit_total(4)` (mandatory for
-  Unity/UE/Godot/DuMalEngine/lampiao) → `normalize`, preserving locked
+  Unity/UE/Godot/lampiao) → `normalize`, preserving locked
   vertex groups (`lock_weight`) [D1, D3].
 
 ---
@@ -563,8 +558,7 @@ Export runs from the host's Export tab or `File > Export`:
 1. Select the armature (and optionally meshes).
 2. Choose the **skeleton type**: **Universal** or **Humanoid**.
 3. Choose the **engine/destination**: **Unity**, **Unreal Engine**,
-   **Godot**, **DuMalEngine (`dumal_gltf`)**, **lampiao
-   (`lampiao_gltf`)**, or **Others**.
+   **Godot**, **lampiao (`lampiao_gltf`)**, or **Others**.
 4. Adjust profile options.
 5. Enable **Bake Animations** if animations are wanted.
 6. Export.
@@ -581,7 +575,7 @@ The exporter never exports the control rig directly. It:
 1. Validates the rig (`Check Rig` / `Fix Rig`).
 2. Duplicates the armature and keeps only deform bones (and `cc_` custom bones).
 3. Applies the template (**Universal** or **Humanoid**) and the **engine
-   profile** (`unity`, `ue`, `godot`, `dumal_gltf`, `lampiao_gltf`).
+   profile** (`unity`, `ue`, `godot`, `lampiao_gltf`).
 4. Prepares meshes (modifiers, triangulation, 4-influence limit, shape keys).
 5. Bakes animations (one key per frame) and transfers root motion when applicable.
 6. Calls the native FBX or glTF/GLB exporter (host), or this crate's
@@ -614,30 +608,15 @@ check_rig -> duplicate armature (deform + cc_ bones only)
   `Godot Root Axes`, glTF/GLB preferred [D3, E1, E2].
   Implemented: `godot_humanoid_name`.
 
-### 9.4 Native ecosystem profiles (`dumal_gltf` and `lampiao_gltf`)
+### 9.4 Native ecosystem profile (`lampiao_gltf`)
 
 Because this crate lives in its **own repository**, integration with
-DuMalEngine and lampiao happens exclusively through a glTF 2.0 artifact
-contract (`.glb` / `.gltf` + JSON sidecar) via two dedicated profiles:
+lampiao happens exclusively through a glTF 2.0 artifact contract (`.glb` /
+`.gltf` + JSON sidecar) via a dedicated profile. The retired name
+`dumal_gltf` (DuMalEngine, discontinued) is accepted as a deprecated alias
+and resolves to `lampiao_gltf` (`export_profiles::DEPRECATED_ALIASES`).
 
-#### 9.4.1 Profile `dumal_gltf` (`export_profiles::dumal_gltf`)
-
-Designed for direct consumption by **DuMalEngine** (C++20 runtime, Three.js
-Web SDK, and Studio):
-
-| Parameter | Default | Justification |
-|---|---|---|
-| Format | `GLB` (default) or `GLTF_SEPARATE` | Single self-contained file for Web/Studio and fast C++ loading |
-| Orientation | `export_yup = true`, forward `+Z` (or `-Z` configurable) | glTF 2.0 / Three.js standard |
-| Skeleton | `Universal` or `Humanoid` (clean names, no `c_` prefix) | Humanoids and engine creatures/props alike |
-| Influences per vertex | `export_all_influences = false` (max 4) | Direct compatibility with GPU skinning shaders (WebGL/Vulkan/OpenGL) |
-| Deform bones | `export_def_bones = true`, `use_deform_preserve_volume = false` | No controls exported; viewport/engine LBS parity |
-| Animations | `export_animations`, `export_bake_animation`, `export_nla_strips = true` | Each action becomes a named `AnimationClip` for the mixer/state machine |
-| Root motion | Optional: `c_traj` exported as root bone `root` | Engine chooses in-place vs root-motion animation |
-| Materials/geometry | PBR Metallic-Roughness, `export_apply`, normals, tangents, texcoords | Ready for Three.js and C++ core PBR rendering |
-| Metadata (`extras`) | `arpc_profile: "dumal_gltf"`, `arpc_version`, engine, rig type | Studio auto-identifies the imported rig |
-
-#### 9.4.2 Profile `lampiao_gltf` (`export_profiles::lampiao_gltf`)
+#### 9.4.1 Profile `lampiao_gltf` (`export_profiles::lampiao_gltf`)
 
 Designed for direct consumption by the headless Rust renderer **lampiao**
 (`src/anim.rs`) and optional integration with the **`py/lampiao_blender.py`**
@@ -717,7 +696,7 @@ preserving weights and generating IK/FK [D5]:
   "custom_bones": [],
   "bind": { "engine": "HEAT", "split_parts": true,
             "preserve_volume": false, "max_influences": 4 },
-  "export_profiles": ["dumal_gltf", "lampiao_gltf", "unity_humanoid",
+  "export_profiles": ["lampiao_gltf", "unity_humanoid",
                       "ue5_mannequin", "godot_humanoid"]
 }
 ```
@@ -728,16 +707,17 @@ preserving weights and generating IK/FK [D5]:
 {
   "schema": "arpc.export",
   "version": 1,
-  "name": "dumal_gltf",
+  "name": "lampiao_gltf",
   "format": "GLB",
-  "rig_type": "HUMANOID",
-  "engine": "DUMAL",
+  "rig_type": "UNIVERSAL",
+  "engine": "LAMPIAO",
   "settings": {
     "selected_only": false, "export_def_bones": true,
     "export_all_influences": false, "max_influences": 4,
     "export_yup": true, "bake_animations": true,
-    "export_nla_strips": true, "apply_modifiers": true,
-    "triangulate": false, "root_motion": false, "embed_extras": true
+    "export_anim_slide_to_zero": true, "export_morph": true,
+    "apply_modifiers": true, "lampiao_bridge_hook": false,
+    "lampiao_bridge_script": ""
   }
 }
 ```
@@ -783,19 +763,19 @@ preserving weights and generating IK/FK [D5]:
 | Phase | Name | Scope | Exit criterion | Effort (pw) |
 |---|---|---|---|---|
 | **0** | Foundation | Standalone repo, naming, mathx, RigDef/JSON schemas, presets data, headless tests (`cargo test`) | Tests pass; CLI installs/builds | 2–3 |
-| **1** | **Humanoid MVP** | Human preset; manual markers; Match derivation; deform rig; weight ops; IK/FK definitions; **`dumal_gltf` and `lampiao_gltf` skeleton export** + basic Unity/UE profiles | Rig derived, weighted, and a valid GLB skeleton + manifest produced in both ecosystem profiles | 10–14 |
+| **1** | **Humanoid MVP** | Human preset; manual markers; Match derivation; deform rig; weight ops; IK/FK definitions; **`lampiao_gltf` skeleton export** + basic Unity/UE profiles | Rig derived, weighted, and a valid GLB skeleton + manifest produced in the ecosystem profile | 10–14 |
 | **2** | Full human | Spine 1–64 parameterization, fingers, twist, foot roll, spline, kilt, wings/tail/ears, basic facial, shape keys | All D1 limbs implemented; basic picker (host) | 12–16 |
 | **3** | Deterministic Smart | Marker projection, geometric solver, voxel centroid, symmetry, facial markers | 3 test characters; joint error < 2 cm | 8–10 |
 | **4** | Advanced controls + facial | Soft IK, stretch, Twist/Bendy/Additive, foot-roll break, full facial, blink, full picker | D1/D2 control parity; snap < 1 mm | 10–14 |
 | **5** | Remap + Quick Rig | Full retarget, presets, rest pose, 4 pole modes; Quick Rig Convert/Preserve | Mixamo/Rokoko/XSens retarget; Quick Rig on 3 skeletons | 8–10 |
-| **6** | Export parity + polish | All presets (Unity, UE, Godot, `dumal_gltf`, `lampiao_gltf` + `py/lampiao_blender.py` hook), root motion, action manager, custom bones, check/fix | Parity checklist; import validated in every target engine | 6–8 |
+| **6** | Export parity + polish | All presets (Unity, UE, Godot, `lampiao_gltf` + `py/lampiao_blender.py` hook), root motion, action manager, custom bones, check/fix | Parity checklist; import validated in every target engine | 6–8 |
 | **7** | Parity and hardening | Edge cases, migrations, accessibility, docs, CI matrix | Stable 1.0 release | 4–6 |
 
 **Estimated total:** 60–81 person-weeks. Current status: see
 `docs/IMPLEMENTATION.md` (Rust core of Phases 0–1 complete, plus the Blender
 host binding: reference creation, Match-to-Rig realization, IK/FK drivers,
 custom shapes, picker, Smart snap/mirror, heat binding, and
-dumal/lampiao/UE export — verified headlessly in Blender; Phase-2 systems
+lampiao/UE export — verified headlessly in Blender; Phase-2 systems
 also land in this round: spine 1–64, Soft IK, Bendy Bones, Additive
 controls, Spline IK, Kilt, foot-roll application, facial shape keys,
 data-driven picker layouts, and bake/root-motion export).
@@ -826,9 +806,7 @@ GLB). All fixtures are procedural and generated in-code.
 
 | ID | Test | Criterion |
 |---|---|---|
-| **T-01-11** | `dumal_gltf` export (MVP) | Produces a valid `.glb` (glTF 2.0), Y-up, ≤ 4 influences (profile), deform bones only, baked animation ranges in the sidecar manifest for DuMalEngine (Three.js / C++) |
 | **T-01-12** | `lampiao_gltf` export (MVP) | Produces a valid `.glb`, Y-up, ≤ 4 influences, `LINEAR` animation evaluated from frame 0 by lampiao (`src/anim.rs`) via the manifest |
-| **T-06-11** | Full `dumal_gltf` | Supports Universal and Humanoid, optional root motion, `cc_` custom bones, `extras` metadata |
 | **T-06-12** | `lampiao_gltf` + bridge | Produces `.glb` + JSON manifest and correctly feeds the configurable hook for `py/lampiao_blender.py` with no import coupling |
 
 *(All other T-00-1 … T-07-7 tests from v1.0 remain mandatory and map onto
@@ -843,7 +821,6 @@ the Rust unit/integration suites in §13's phases.)*
   (Chosen for compatibility with Blender-facing hosts; the Rust core itself
   has no dependencies.)
 - **Repository-isolation advantage:**
-  - 100% compatible with **DuMalEngine** (already GPL-3.0).
   - No licensing friction with the private Rust **lampiao** repository:
     communication is exclusively via `.glb`/`.gltf` files and JSON
     manifests — no GPL code linked into, or copied into, the Rust binary.
@@ -864,11 +841,10 @@ action slots) remain the guide for converting **[NC]** items into
 
 ## 18. Unconfirmed items and conclusion
 
-The **standalone GPL-3.0-or-later Rust core** with **`dumal_gltf`** and
-**`lampiao_gltf`** export profiles keeps the rig logic clean, modular, and
-reusable from any host, while offering first-class integration with both
-**DuMalEngine** and **lampiao** — without coupling rig development to the
-C++ or Rust render cores. Deliberate deviations, all marked [I] above:
+The **standalone GPL-3.0-or-later Rust core** with the
+**`lampiao_gltf`** export profile keeps the rig logic clean, modular, and
+reusable from any host, while offering first-class integration with
+**lampiao** — without coupling rig development to its Rust render core. Deliberate deviations, all marked [I] above:
 `c_arm_twist_offset` modeled as a deform bone; Dog/Horse/Bird template names
 inferred; headless GLB exports carry skeletons (hosts add mesh/animation
 channels).
@@ -886,7 +862,7 @@ channels).
 | 5. Control rig | D1, D2, D7 | B5–B9, O1, O3 |
 | 6. Remap | D4, D7 | O3 |
 | 7. Facial | D1, D2, D7 | O1 |
-| 8. Export (`dumal_gltf`, `lampiao_gltf`, engines) | D3, B15, B16, E1–E5 | D7, internal contract |
+| 8. Export (`lampiao_gltf`, engines) | D3, B15, B16, E1–E5 | D7, internal contract |
 | 9. Quick Rig | D5, O2 | D7 |
 
 ## Appendix B — Glossary
@@ -894,6 +870,5 @@ channels).
 - **Reference bone:** guide bone, non-deforming, used to align the rig.
 - **Deform bone:** bone receiving vertex groups and deforming the mesh.
 - **Control bone:** selectable bone (`c_`) used for animation.
-- **`dumal_gltf`:** glTF/GLB export profile optimized for DuMalEngine.
 - **`lampiao_gltf`:** glTF/GLB export profile optimized for lampiao
   (`src/anim.rs`), with an optional hook to `py/lampiao_blender.py`.
