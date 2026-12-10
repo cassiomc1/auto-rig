@@ -12,6 +12,7 @@ GLBs and a UE5 FBX, validating the results.
 import json
 import os
 import struct
+import subprocess
 import sys
 
 import bpy
@@ -19,6 +20,7 @@ from mathutils import Vector
 
 FAILURES = []
 OUT_DIR = "/tmp/arpc-blender-test"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def check(condition, message):
@@ -26,6 +28,63 @@ def check(condition, message):
     print(f"[{status}] {message}")
     if not condition:
         FAILURES.append(message)
+
+
+def _psk_chunks(data):
+    """(id, size, count, offset) of every PSK/PSA chunk."""
+    out, pos = [], 0
+    while pos < len(data):
+        cid = data[pos:pos + 20].split(b"\0")[0].decode()
+        _flag, size, count = struct.unpack_from("<iii", data, pos + 20)
+        out.append((cid, size, count, pos + 32))
+        pos += 32 + size * count
+    return out
+
+
+def check_psk_files(psk_path, psa_path, arm):
+    from mathutils import Quaternion, Vector
+    data = open(psk_path, "rb").read()
+    chunks = {c[0]: c for c in _psk_chunks(data)}
+    check(list(chunks)[:1] == ["ACTRHEAD"] and chunks["REFSKELT"][1] == 120, "PSK chunk layout")
+    check(chunks["FACE0000"][2] > 100 and chunks["RAWWEIGHTS"][2] > 100, "PSK carries the skinned mesh")
+    _, _, count, off = chunks["REFSKELT"]
+    names, parents, pos_w, rot_w = [], [], [], []
+    for i in range(count):
+        rec = off + i * 120
+        names.append(data[rec:rec + 64].split(b"\0")[0].decode())
+        parent = struct.unpack_from("<i", data, rec + 72)[0]
+        qx, qy, qz, qw = struct.unpack_from("<4f", data, rec + 76)
+        p = Vector(struct.unpack_from("<3f", data, rec + 92))
+        q = Quaternion((qw, qx, qy, qz)) if i == 0 else Quaternion((qw, -qx, -qy, -qz))
+        if i == 0:
+            pos_w.append(p)
+            rot_w.append(q)
+        else:
+            pos_w.append(rot_w[parent] @ p + pos_w[parent])
+            rot_w.append(rot_w[parent] @ q)
+        parents.append(parent)
+    check("upperarm_l" in names and "pelvis" in names, "PSK uses UE5 mannequin names")
+    bone = arm.data.bones.get("arm_stretch.l")
+    if bone is not None and "upperarm_l" in names:
+        expected = (arm.matrix_world @ bone.head_local) * 100.0
+        got = pos_w[names.index("upperarm_l")]
+        check((got - expected).length < 0.05, f"PSK rest chain reproduces upperarm_l head ({(got - expected).length:.4f} cm)")
+    pdata = open(psa_path, "rb").read()
+    pchunks = {c[0]: c for c in _psk_chunks(pdata)}
+    check(pchunks["ANIMINFO"][2] == 1 and pchunks["ANIMKEYS"][2] == 10 * count,
+          f"PSA has one 10-frame sequence over {count} bones")
+    _, _, nkeys, koff = pchunks["ANIMKEYS"]
+    first = [struct.unpack_from("<7f", pdata, koff + b * 32) for b in range(count)]
+    last = [struct.unpack_from("<7f", pdata, koff + (9 * count + b) * 32) for b in range(count)]
+    moved = max(max(abs(x - y) for x, y in zip(f, l)) for f, l in zip(first, last))
+    check(moved > 1e-3, f"PSA keys change between frame 1 and frame 10 (max delta {moved:.4f})")
+    builds = [p for p in (os.path.join(REPO_ROOT, "target", d, "arp-clone") for d in ("release", "debug"))
+              if os.path.exists(p)]
+    binary = max(builds, key=os.path.getmtime) if builds else None   # the freshest build
+    if binary:
+        for path in (psk_path, psa_path):
+            res = subprocess.run([binary, "validate-psk", path], capture_output=True, text=True)
+            check(res.returncode == 0, f"arp-clone validate-psk accepts {os.path.basename(path)}")
 
 
 def main():
@@ -475,6 +534,19 @@ def main():
                   f"{label} GLB has animation ({len(anims)} clip(s), {channels} channels)")
         except Exception as exc:
             check(False, f"{label} export raised: {exc}")
+
+    # Unreal PSK/PSA: mesh + skeleton, baked animation next to it; parsed back here and by the Rust CLI.
+    try:
+        psk_path = os.path.join(OUT_DIR, "character1.psk")
+        export_ops.export_character(
+            arm, [mesh_obj], "unreal_psk", "HUMANOID", psk_path,
+            bake=True, root_motion=False, frame_start=1, frame_end=10,
+        )
+        psa_path = psk_path[:-4] + ".psa"
+        check(os.path.exists(psk_path) and os.path.exists(psa_path), "unreal_psk wrote .psk and .psa")
+        check_psk_files(psk_path, psa_path, arm)
+    except Exception as exc:
+        check(False, f"unreal_psk export raised: {exc}")
 
     # Soft-Link export mode (flattened, scale=1, baked animation).
     try:

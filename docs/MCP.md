@@ -60,11 +60,11 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (26)
+### Tools (30)
 
 | Tool | Description |
 |---|---|
-| `list_catalog` | List all rig presets, export profiles (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`), and remap presets. |
+| `list_catalog` | List all rig presets, export profiles (`dumal_gltf`, `lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`), and remap presets. |
 | `generate_preset` | Generate a validated `RigDef` (`arpc.rig` v1) for `human` (with optional `spine_count` 1–64), `dog`, `horse`, `bird`, or `empty`. |
 | `validate_rig` | Validate a `RigDef` JSON (inline or file path). |
 | `derive_skeleton` | Run Match-to-Rig derivation: deform bones, control bones, IK chains, bone collections, bendy/additive/kilt/spline/breast metadata, and picker layout. |
@@ -81,7 +81,7 @@ args = ["mcp"]
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check). |
 | `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`, `wing_hover`) for multi-stage motion chaining. |
 | `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
-| `audit_rig` | Pure-Rust Rig Perfection Auditor (`G1`–`G6` quality gates: integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export, and optional skin-weight quality) with 0–100 score and recommendations. |
+| `audit_rig` | Pure-Rust Rig Perfection Auditor with 0–100 score and recommendations. Always `G1`–`G5` (integrity, skeleton derivation, finite rolls, L/R symmetry, multi-engine GLB export); with `weights`: `G6` normalization and `G7` active support; with `mesh`: `G8` bone containment; with both: `G9` deformation smoothness; with `reference_rig_json`/`reference_preset`: `G10` skeleton Chamfer. Tune limits with `thresholds`. |
 | `classify_creature` | Deterministic anatomy classifier from a 3D point cloud (`biped`, `quadruped`, `bird`, `serpentine`, `generic`) with ground-contact clusters and recommended preset. |
 | `extract_curve_skeleton` | Extract a 1D curve-skeleton / medial-axis tree from any arbitrary 3D mesh point cloud (voxelization + Laplacian contraction + BFS tree + extremities). |
 | `normalize_rig_pose` | Unfold an asymmetric or dynamically posed humanoid `RigDef` into a canonical A-Pose (`45°`) or T-Pose (`0°`) while preserving exact bone lengths. |
@@ -90,12 +90,16 @@ args = ["mcp"]
 | `audit_animation` | Audit sampled positions/quaternions, loop endpoints, and velocity seams without modifying the clip. |
 | `solve_fabrik` | Solve a single fixed-root IK chain with constant segment lengths and explicit convergence reporting. |
 | `bind_geodesic` | Bind weights using Dijkstra distances on supplied surface edges, reporting unseeded components rather than bridging them. |
+| `evaluate_skinning` | SkinTokens-style metrics on raw data: active support (R_z / R_m at weight ≥ 0.1), voxel bone containment, LBS edge stretch under per-joint test poses, skeleton Chamfer J2J/J2B/B2B. |
+| `simulate_spring_chain` | Spring-bone chain with sphere/capsule colliders (static or per-frame), pre-roll, and loop seam blending; returns per-frame positions, contacts, and residual penetration. |
+| `export_skeleton_psk` | Write an Unreal ActorX `.psk` (UE5 mannequin names, ×100) from a rig, with an optional bound mesh and a rest-pose `.psa`. |
+| `validate_psk` | Parse a `.psk`/`.psa` and report chunks, bones, mesh counts, or sequences. |
 
-### Resources (20)
+### Resources (21)
 
 - `arp://catalog`
 - `arp://preset/{human|dog|horse|bird|empty}`
-- `arp://profile/{dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal}`
+- `arp://profile/{dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk}`
 - `arp://remap-preset/{mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4}`
 
 ### Prompts (3)

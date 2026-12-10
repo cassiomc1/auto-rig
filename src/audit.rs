@@ -14,6 +14,10 @@ use crate::naming::mirror_name;
 use crate::rigdef::RigDef;
 use crate::skeleton::{derive_control_bones, derive_deform_bones};
 use crate::skin::{sum_weights, VertexWeights};
+use crate::skin_metrics::{
+    active_support, bone_containment, default_test_poses, deformation_stretch, skeleton_chamfer,
+    triangle_edges, voxelize_solid, MetricBone, MetricMesh, MetricThresholds, ACTIVE_WEIGHT,
+};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -61,8 +65,46 @@ impl AuditReport {
     }
 }
 
+/// Optional evidence for the SkinTokens-style gates G7..G10.
+#[derive(Debug, Clone, Default)]
+pub struct AuditInputs<'a> {
+    /// Per-vertex weights keyed by deform bone name (enables G6, G7).
+    pub weights: Option<&'a [VertexWeights]>,
+    /// Bound mesh in rig space (enables G8; with weights, G9).
+    pub mesh: Option<&'a MetricMesh>,
+    /// Reference rig for skeleton Chamfer distances (enables G10).
+    pub reference: Option<&'a RigDef>,
+    pub thresholds: MetricThresholds,
+}
+
+/// Deform bones of a rig as metric segments.
+pub fn metric_bones(rig: &RigDef) -> Vec<MetricBone> {
+    derive_deform_bones(rig)
+        .into_iter()
+        .filter(|b| b.use_deform)
+        .map(|b| MetricBone {
+            name: b.name,
+            parent: b.parent,
+            head: b.head,
+            tail: b.tail,
+        })
+        .collect()
+}
+
 /// Audit a `RigDef` (and optional per-vertex weights) against production quality gates.
 pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport {
+    audit_rig_with(
+        rig,
+        &AuditInputs {
+            weights,
+            ..AuditInputs::default()
+        },
+    )
+}
+
+/// Full audit: G1..G6 plus the evidence-dependent gates G7..G10.
+pub fn audit_rig_with(rig: &RigDef, inputs: &AuditInputs) -> AuditReport {
+    let weights = inputs.weights;
     let mut gates = Vec::new();
     let mut recs = Vec::new();
 
@@ -224,6 +266,8 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
         });
     }
 
+    extra_gates(rig, inputs, &mut gates, &mut recs);
+
     let total = gates.len();
     let passed = gates.iter().filter(|g| g.pass).count();
     let score = if total == 0 {
@@ -237,6 +281,153 @@ pub fn audit_rig(rig: &RigDef, weights: Option<&[VertexWeights]>) -> AuditReport
         total,
         gates,
         recommendations: recs,
+    }
+}
+
+/// SkinTokens-style gates. Each runs only when its evidence is supplied; a
+/// metric that fails to compute is a failed gate with the error as detail.
+fn extra_gates(
+    rig: &RigDef,
+    inputs: &AuditInputs,
+    gates: &mut Vec<AuditGate>,
+    recs: &mut Vec<String>,
+) {
+    let t = &inputs.thresholds;
+    let bones = metric_bones(rig);
+    // G7: active support (R_z / R_m at weight >= 0.1)
+    if let Some(ws) = inputs.weights {
+        let s = active_support(ws, ACTIVE_WEIGHT, t.max_influences);
+        let pass = s.uncovered_fraction() <= t.max_uncovered_fraction
+            && s.over_limit_fraction() <= t.max_over_limit_fraction;
+        if !pass {
+            recs.push(format!(
+                "Skin support: {} vertices lack any weight >= {ACTIVE_WEIGHT} and {} carry more than {} such weights; re-bind or run limit_total_continuous + normalize",
+                s.uncovered.len(),
+                s.over_limit.len(),
+                t.max_influences
+            ));
+        }
+        gates.push(AuditGate {
+            id: "G7_skin_active_support".into(),
+            pass,
+            detail: format!(
+                "uncovered={:.4}% over_limit={:.4}% (threshold {ACTIVE_WEIGHT}, max {} influences)",
+                100.0 * s.uncovered_fraction(),
+                100.0 * s.over_limit_fraction(),
+                t.max_influences
+            ),
+        });
+    }
+    // G8: bone containment inside the solid mesh
+    if let Some(mesh) = inputs.mesh {
+        match voxelize_solid(&mesh.positions, &mesh.triangles, t.voxel_resolution) {
+            Ok(grid) => {
+                let r = bone_containment(&grid, t.voxel_resolution, &bones);
+                let outside = r.bones_below(t.min_bone_inside);
+                let pass = r.watertight && outside.is_empty();
+                if !r.watertight {
+                    recs.push("Bone containment: mesh is not watertight at this voxel resolution; close holes or raise voxel_resolution".into());
+                } else if !outside.is_empty() {
+                    recs.push(format!(
+                        "Bones outside the mesh volume: {}; re-run Smart markers or move the reference bones inward",
+                        outside.iter().take(8).map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                gates.push(AuditGate {
+                    id: "G8_bone_containment".into(),
+                    pass,
+                    detail: format!(
+                        "watertight={} mean_inside={:.3} min_inside={:.3} bones_below_{:.2}={}",
+                        r.watertight,
+                        r.mean_inside,
+                        r.min_inside,
+                        t.min_bone_inside,
+                        outside.len()
+                    ),
+                });
+            }
+            Err(e) => gates.push(AuditGate {
+                id: "G8_bone_containment".into(),
+                pass: false,
+                detail: e,
+            }),
+        }
+    }
+    // G9: deformation smoothness under per-joint test poses
+    if let (Some(mesh), Some(ws)) = (inputs.mesh, inputs.weights) {
+        let poses = default_test_poses(&bones, t.pose_angle);
+        let edges = triangle_edges(&mesh.triangles);
+        match deformation_stretch(&mesh.positions, &edges, ws, &bones, &poses) {
+            Ok(r) => {
+                let pass = r.max_stretch <= t.max_edge_stretch && r.unknown_bones.is_empty();
+                if r.max_stretch > t.max_edge_stretch {
+                    recs.push(format!(
+                        "Deformation: edges stretch {:.2}x when posing '{}'; smooth the weights around that joint",
+                        r.max_stretch,
+                        r.worst_pose.as_deref().unwrap_or("?")
+                    ));
+                }
+                if !r.unknown_bones.is_empty() {
+                    recs.push(format!(
+                        "Weights reference bones missing from the deform skeleton: {}",
+                        r.unknown_bones
+                            .iter()
+                            .take(8)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                gates.push(AuditGate {
+                    id: "G9_deformation_smoothness".into(),
+                    pass,
+                    detail: format!(
+                        "max_edge_stretch={:.3} (limit {:.2}) worst_pose={} poses={} unknown_bones={}",
+                        r.max_stretch,
+                        t.max_edge_stretch,
+                        r.worst_pose.as_deref().unwrap_or("-"),
+                        r.poses.len(),
+                        r.unknown_bones.len()
+                    ),
+                });
+            }
+            Err(e) => gates.push(AuditGate {
+                id: "G9_deformation_smoothness".into(),
+                pass: false,
+                detail: e,
+            }),
+        }
+    }
+    // G10: skeleton Chamfer distances against a reference rig
+    if let Some(reference) = inputs.reference {
+        match skeleton_chamfer(&bones, &metric_bones(reference)) {
+            Ok(c) => {
+                let pass = c.j2j_normalized() <= t.max_j2j_normalized;
+                if !pass {
+                    recs.push(format!(
+                        "Skeleton drifts from the reference: J2J {:.2}% of its size; re-check marker placement",
+                        100.0 * c.j2j_normalized()
+                    ));
+                }
+                gates.push(AuditGate {
+                    id: "G10_reference_chamfer".into(),
+                    pass,
+                    detail: format!(
+                        "j2j={:.5} j2b={:.5} b2b={:.5} j2j_normalized={:.4} (limit {:.4})",
+                        c.j2j,
+                        c.j2b,
+                        c.b2b,
+                        c.j2j_normalized(),
+                        t.max_j2j_normalized
+                    ),
+                });
+            }
+            Err(e) => gates.push(AuditGate {
+                id: "G10_reference_chamfer".into(),
+                pass: false,
+                detail: e,
+            }),
+        }
     }
 }
 
@@ -876,5 +1067,126 @@ mod tests {
         let rep = audit_rig(&rig, Some(&bad_w));
         assert!(rep.score < 100);
         assert!(!rep.recommendations.is_empty());
+    }
+
+    fn bounding_box_mesh(rig: &RigDef, pad: f32) -> MetricMesh {
+        let bones = metric_bones(rig);
+        let mut lo = bones[0].head;
+        let mut hi = bones[0].head;
+        for b in &bones {
+            for p in [b.head, b.tail] {
+                lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+            }
+        }
+        let pad = Vec3::new(pad, pad, pad);
+        let (lo, hi) = (lo - pad, hi + pad);
+        let c = |x: bool, y: bool, z: bool| {
+            Vec3::new(
+                if x { hi.x } else { lo.x },
+                if y { hi.y } else { lo.y },
+                if z { hi.z } else { lo.z },
+            )
+        };
+        MetricMesh {
+            positions: vec![
+                c(false, false, false),
+                c(true, false, false),
+                c(true, true, false),
+                c(false, true, false),
+                c(false, false, true),
+                c(true, false, true),
+                c(true, true, true),
+                c(false, true, true),
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [2, 3, 7],
+                [2, 7, 6],
+                [1, 2, 6],
+                [1, 6, 5],
+                [0, 4, 7],
+                [0, 7, 3],
+            ],
+        }
+    }
+
+    #[test]
+    fn skintokens_gates_pass_on_enclosing_mesh_and_same_reference() {
+        let rig = presets::human("hero");
+        let mesh = bounding_box_mesh(&rig, 0.05);
+        let root = metric_bones(&rig)
+            .into_iter()
+            .find(|b| b.parent.is_none())
+            .unwrap()
+            .name;
+        let weights: Vec<VertexWeights> = mesh
+            .positions
+            .iter()
+            .map(|_| vec![(root.clone(), 1.0)])
+            .collect();
+        let rep = audit_rig_with(
+            &rig,
+            &AuditInputs {
+                weights: Some(&weights),
+                mesh: Some(&mesh),
+                reference: Some(&rig),
+                thresholds: MetricThresholds::default(),
+            },
+        );
+        for id in [
+            "G7_skin_active_support",
+            "G8_bone_containment",
+            "G9_deformation_smoothness",
+            "G10_reference_chamfer",
+        ] {
+            let g = rep.gates.iter().find(|g| g.id == id).unwrap();
+            assert!(g.pass, "{id}: {}", g.detail);
+        }
+        assert_eq!(rep.score, 100, "{:?}", rep.gates);
+    }
+
+    #[test]
+    fn skintokens_gates_flag_bad_evidence() {
+        let rig = presets::human("hero");
+        // A tiny box far from the skeleton: bones are outside.
+        let mut mesh = bounding_box_mesh(&rig, 0.05);
+        for p in &mut mesh.positions {
+            *p = *p * 0.01 + Vec3::new(50.0, 0.0, 0.0);
+        }
+        let weights: Vec<VertexWeights> = mesh
+            .positions
+            .iter()
+            .map(|_| vec![("ghost".to_string(), 0.05)])
+            .collect();
+        let mut moved = rig.clone();
+        for b in &mut moved.bones {
+            b.head = b.head + Vec3::new(1.0, 0.0, 0.0);
+            b.tail = b.tail + Vec3::new(1.0, 0.0, 0.0);
+        }
+        let rep = audit_rig_with(
+            &rig,
+            &AuditInputs {
+                weights: Some(&weights),
+                mesh: Some(&mesh),
+                reference: Some(&moved),
+                thresholds: MetricThresholds::default(),
+            },
+        );
+        for id in [
+            "G7_skin_active_support",
+            "G8_bone_containment",
+            "G9_deformation_smoothness",
+            "G10_reference_chamfer",
+        ] {
+            let g = rep.gates.iter().find(|g| g.id == id).unwrap();
+            assert!(!g.pass, "{id} should fail: {}", g.detail);
+        }
+        assert!(rep.recommendations.len() >= 4);
     }
 }

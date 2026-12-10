@@ -26,13 +26,16 @@ pub mod mathx;
 pub mod mcp;
 pub mod naming;
 pub mod presets;
+pub mod psk;
 pub mod quickrig;
 pub mod remap;
 pub mod rigdef;
 pub mod skeleton;
 pub mod skeletonize;
 pub mod skin;
+pub mod skin_metrics;
 pub mod smart;
+pub mod spring;
 
 pub use export_profiles::ExportProfile;
 pub use rigdef::RigDef;

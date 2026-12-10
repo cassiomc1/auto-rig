@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-26%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-127%20Rust%20%2B%2095%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/MCP-30%20tools%20%C2%B7%2021%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/tests-148%20Rust%20%2B%20120%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -25,7 +25,8 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
   (Rust); integration happens only through `.glb` artifacts and JSON manifests.
 - **Native ecosystem export profiles:** `dumal_gltf` (DuMalEngine) and
   `lampiao_gltf` (lampiao headless renderer), plus Unity, Unreal Engine,
-  Godot, VRM 1.0 (`vrm_humanoid`), Mixamo (`mixamo`), and Universal profiles.
+  Godot, VRM 1.0 (`vrm_humanoid`), Mixamo (`mixamo`), Unreal PSK/PSA
+  (`unreal_psk`), and Universal profiles.
 - **Everything is in English:** code, CLI, docs, and tests.
 
 > Clean-room note: this project was specified from public documentation only.
@@ -53,7 +54,12 @@ src/
                             surface-geodesic binding
   kinematics.rs             analytic 2-bone IK, FABRIK, Soft IK, foot locking,
                             Verlet/XPBD spring-bone physics, root-motion delta
-  audit.rs                  Rig Perfection Auditor (G1..G6) and animation auditing
+  audit.rs                  Rig Perfection Auditor (G1..G10) and animation auditing
+  skin_metrics.rs           SkinTokens-style metrics: active support, voxel bone
+                            containment, LBS edge stretch, skeleton Chamfer
+  spring.rs                 spring chains with sphere/capsule colliders,
+                            pre-roll and loop seam blending
+  psk.rs                    Unreal ActorX PSK/PSA writer + reader
   skeletonize.rs            creature classifier, 1D medial-axis curve-skeleton,
                             auto A-Pose/T-Pose rest-pose normalization
   facial.rs                 facial bone derivation + shape-key naming
@@ -114,7 +120,8 @@ It exposes **26 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
 `classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
-and optional `blender_run_pipeline`), **20 resources**
+`evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
+`validate_psk`, and optional `blender_run_pipeline`), **21 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -123,7 +130,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 127 tests: 120 unit + 7 end-to-end integration
+cargo test            # 148 tests: 141 unit + 7 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -284,7 +291,7 @@ See `docs/SPEC.md` §13 and `docs/IMPLEMENTATION.md`. The Rust core (presets,
 skeleton derivation, Smart solving, skinning math, facial derivation,
 remap, quick rig detection, export profiles, GLB skeleton export) is
 implemented and tested, and the Blender host binding is implemented and
-verified headlessly (95 Blender checks: reference creation, Match to Rig,
+verified headlessly (104 host checks + 16 spring-bake checks: reference creation, Match to Rig,
 IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
 Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
 Optimize + head/hips/heel refinements, dumal/lampiao GLB and UE FBX
