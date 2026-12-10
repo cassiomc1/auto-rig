@@ -4,7 +4,7 @@
 //! Commands:
 //!   preset <human|dog|horse|bird|empty> [--name N] [--out FILE]
 //!   validate <rig.json>
-//!   profile <dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|universal>
+//!   profile <lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|universal>
 //!   solve <markers.json> --preset <p> [--mirror] [--out FILE]
 //!   fingers <points.json> [--voxel F] [--origin x,y,z]
 //!   export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
@@ -488,7 +488,7 @@ fn main() {
         }
         "export-skeleton" => {
             let path = args.pos(0, "rig.json path");
-            let profile_name = args.flag("profile").unwrap_or("dumal_gltf");
+            let profile_name = args.flag("profile").unwrap_or(export_profiles::DEFAULT_PROFILE);
             let profile = export_profiles::builtin(profile_name).unwrap_or_else(|e| fail(&e));
             let out_path = args
                 .flag("out")

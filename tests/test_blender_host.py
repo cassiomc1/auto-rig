@@ -5,8 +5,8 @@ Run: blender --background --factory-startup --python tests/test_blender_host.py
 
 Builds the human preset, matches the rig, generates a watertight character
 mesh from metaballs laid along the deform skeleton, heat-binds it, checks
-IK/FK switching moves the deform hand, and exports dumal_gltf + lampiao_gltf
-GLBs and a UE5 FBX, validating the results.
+IK/FK switching moves the deform hand, and exports lampiao_gltf GLBs (plus the
+deprecated dumal_gltf alias) and a UE5 FBX, validating the results.
 """
 
 import json
@@ -226,7 +226,8 @@ def main():
 
     # --- Exports --------------------------------------------------------------
     for profile, filename, magic in (
-        ("dumal_gltf", "character1_dumal.glb", b"glTF"),
+        # Deprecated alias (DuMalEngine is discontinued): still resolves to lampiao_gltf.
+        ("dumal_gltf", "character1_alias.glb", b"glTF"),
         ("lampiao_gltf", "character1_lampiao.glb", b"glTF"),
     ):
         path = os.path.join(OUT_DIR, filename)
@@ -522,7 +523,7 @@ def main():
         path = os.path.join(OUT_DIR, filename)
         try:
             export_ops.export_character(
-                arm, [mesh_obj], "dumal_gltf", "UNIVERSAL", path,
+                arm, [mesh_obj], "lampiao_gltf", "UNIVERSAL", path,
                 bake=True, root_motion=root_motion, frame_start=1, frame_end=10,
             )
             data = open(path, "rb").read()
@@ -552,7 +553,7 @@ def main():
     try:
         softlink_path = os.path.join(OUT_DIR, "character1_softlink.glb")
         export_ops.export_character(
-            arm, [mesh_obj], "dumal_gltf", "UNIVERSAL", softlink_path,
+            arm, [mesh_obj], "lampiao_gltf", "UNIVERSAL", softlink_path,
             bake=True, root_motion=False, frame_start=1, frame_end=10,
             stretch_mode="SOFT_LINK",
         )

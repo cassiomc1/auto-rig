@@ -77,7 +77,7 @@ pub fn clean(w: &VertexWeights, threshold: f32) -> VertexWeights {
 }
 
 /// Keep at most `max_influences` strongest groups, renormalized.
-/// Engines (Unity/UE/Godot/DuMalEngine/lampiao) require max 4.
+/// Engines (Unity/UE/Godot/lampiao) require max 4.
 pub fn limit_total(w: &VertexWeights, max_influences: usize) -> VertexWeights {
     let mut merged = merge_duplicates(w);
     merged.retain(|(_, v)| *v > 0.0);

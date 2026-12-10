@@ -19,6 +19,11 @@ their original English forms.
 
 ---
 
+> **Status (2026-12):** DuMalEngine is discontinued. `lampiao_gltf` is the
+> default profile; `dumal_gltf` survives only as a deprecated alias that
+> resolves to `lampiao_gltf`. Sections below that describe `dumal_gltf` are
+> kept as history.
+
 ## Table of contents
 
 - [0. Conventions, sources, and status](#0-conventions-sources-and-status)

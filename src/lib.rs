@@ -7,13 +7,12 @@
 //! Smart markers (no AI), skinning weight operations (clean/limit/normalize,
 //! twist smoothing, voxel transfer), facial rig derivation, Remap/retarget,
 //! Quick Rig detection, and Universal/Humanoid export profiles including
-//! the ecosystem profiles `dumal_gltf` (DuMalEngine) and `lampiao_gltf`
-//! (lampiao Rust renderer).
+//! the ecosystem profile `lampiao_gltf` (lampiao Rust renderer).
 //!
 //! Everything is in English. The crate is std-only: it builds and tests
 //! fully offline, and is decoupled from any host application — Blender
 //! realizes the derived skeletons/constraints through its Python API,
-//! while headless consumers (lampiao, DuMalEngine tooling, CI) use the
+//! while headless consumers (lampiao, CI) use the
 //! GLB + JSON manifest artifacts directly.
 
 pub mod audit;

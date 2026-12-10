@@ -5,8 +5,8 @@
 //! and **Humanoid** (human template + engine options). "Universal" is an
 //! export type, never a rig preset.
 //!
-//! Ecosystem profiles `dumal_gltf` (DuMalEngine) and `lampiao_gltf`
-//! (lampiao Rust renderer) are first-class: the addon lives in its own
+//! The ecosystem profile `lampiao_gltf` (lampiao Rust renderer) is
+//! first-class: the addon lives in its own
 //! repository and integrates exclusively through glTF 2.0 artifacts
 //! (`.glb`/`.gltf`) plus a small JSON sidecar manifest — no code coupling.
 
@@ -24,7 +24,7 @@ pub struct ExportProfile {
     pub name: String,
     pub format: String,   // "GLB" | "FBX" | "GLTF_SEPARATE" | "PSK"
     pub rig_type: String, // "UNIVERSAL" | "HUMANOID"
-    pub engine: String,   // DUMAL | LAMPIAO | UNITY | UNREAL | GODOT | OTHER
+    pub engine: String,   // LAMPIAO | UNITY | UNREAL | GODOT | OTHER
     pub settings: Json,
 }
 
@@ -89,31 +89,6 @@ impl ExportProfile {
     }
     pub fn is_humanoid(&self) -> bool {
         self.rig_type == "HUMANOID"
-    }
-}
-
-/// `dumal_gltf` — DuMalEngine (C++20 runtime, Web/Three.js SDK, Studio).
-/// Single-file GLB, Y-up, at most 4 influences, deform bones only, baked
-/// animations, PBR materials (host-side), `arpc_profile` extras metadata.
-pub fn dumal_gltf() -> ExportProfile {
-    ExportProfile {
-        name: "dumal_gltf".into(),
-        format: "GLB".into(),
-        rig_type: "HUMANOID".into(),
-        engine: "DUMAL".into(),
-        settings: obj(vec![
-            ("selected_only", Json::Bool(false)),
-            ("export_def_bones", Json::Bool(true)),
-            ("export_all_influences", Json::Bool(false)),
-            ("max_influences", n(4.0)),
-            ("export_yup", Json::Bool(true)),
-            ("bake_animations", Json::Bool(true)),
-            ("export_nla_strips", Json::Bool(true)),
-            ("apply_modifiers", Json::Bool(true)),
-            ("triangulate", Json::Bool(false)),
-            ("root_motion", Json::Bool(false)),
-            ("embed_extras", Json::Bool(true)),
-        ]),
     }
 }
 
@@ -264,9 +239,30 @@ pub fn unreal_psk() -> ExportProfile {
     }
 }
 
+/// Retired profile names that still resolve, so old RigDefs, scripts and MCP
+/// calls keep working. `dumal_gltf` targeted DuMalEngine, which is
+/// discontinued; it now resolves to `lampiao_gltf`.
+pub const DEPRECATED_ALIASES: [(&str, &str); 1] = [("dumal_gltf", "lampiao_gltf")];
+
+/// Default export profile for the CLI, MCP tools and new RigDefs.
+pub const DEFAULT_PROFILE: &str = "lampiao_gltf";
+
+/// The profile a name resolves to: itself, or the replacement of a
+/// deprecated alias.
+pub fn canonical_name(name: &str) -> &str {
+    DEPRECATED_ALIASES
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new)
+}
+
+/// Whether `name` is a deprecated alias.
+pub fn is_deprecated(name: &str) -> bool {
+    DEPRECATED_ALIASES.iter().any(|(old, _)| *old == name)
+}
+
 pub fn builtin(name: &str) -> Result<ExportProfile, String> {
-    match name {
-        "dumal_gltf" => Ok(dumal_gltf()),
+    match canonical_name(name) {
         "lampiao_gltf" => Ok(lampiao_gltf()),
         "unity_humanoid" => Ok(unity_humanoid()),
         "ue5_mannequin" => Ok(ue5_mannequin()),
@@ -276,13 +272,12 @@ pub fn builtin(name: &str) -> Result<ExportProfile, String> {
         "universal" => Ok(universal()),
         "unreal_psk" => Ok(unreal_psk()),
         other => Err(format!(
-            "unknown export profile '{other}' (expected dumal_gltf|lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk)"
+            "unknown export profile '{other}' (expected lampiao_gltf|unity_humanoid|ue5_mannequin|godot_humanoid|vrm_humanoid|mixamo|universal|unreal_psk)"
         )),
     }
 }
 
-pub const PROFILE_NAMES: [&str; 9] = [
-    "dumal_gltf",
+pub const PROFILE_NAMES: [&str; 8] = [
     "lampiao_gltf",
     "unity_humanoid",
     "ue5_mannequin",
@@ -296,7 +291,7 @@ pub const PROFILE_NAMES: [&str; 9] = [
 /// Rename a deform bone for export under a profile.
 ///
 /// Humanoid engine profiles apply their template names; everything else
-/// (Universal, Dumal, Lampiao) keeps clean addon names without the `c_`
+/// (Universal, Lampiao) keeps clean addon names without the `c_`
 /// control prefix. Unmapped bones (twist extras, creature bones, `cc_*`
 /// custom bones) keep their cleaned name in every profile.
 pub fn rename_for_profile(profile: &ExportProfile, deform_name: &str) -> String {
@@ -335,17 +330,26 @@ mod tests {
     }
 
     #[test]
-    fn dumal_and_lampiao_matches_spec() {
-        let d = dumal_gltf();
-        assert_eq!(d.format, "GLB");
-        assert_eq!(d.setting_bool("export_def_bones"), Some(true));
-        assert_eq!(d.setting_bool("export_all_influences"), Some(false));
-        assert_eq!(d.setting_bool("export_yup"), Some(true));
-        assert_eq!(d.setting_bool("bake_animations"), Some(true));
+    fn lampiao_matches_spec() {
         let l = lampiao_gltf();
+        assert_eq!(l.format, "GLB");
+        assert_eq!(l.setting_bool("export_def_bones"), Some(true));
+        assert_eq!(l.setting_bool("export_all_influences"), Some(false));
+        assert_eq!(l.setting_bool("export_yup"), Some(true));
+        assert_eq!(l.setting_bool("bake_animations"), Some(true));
         assert_eq!(l.setting_bool("export_anim_slide_to_zero"), Some(true));
         assert_eq!(l.setting_bool("export_morph"), Some(true));
         assert_eq!(l.setting_bool("lampiao_bridge_hook"), Some(false));
+    }
+
+    #[test]
+    fn deprecated_dumal_alias_resolves_to_lampiao() {
+        assert!(is_deprecated("dumal_gltf"));
+        assert!(!is_deprecated("lampiao_gltf"));
+        assert_eq!(canonical_name("dumal_gltf"), "lampiao_gltf");
+        assert_eq!(builtin("dumal_gltf").unwrap(), lampiao_gltf());
+        assert!(!PROFILE_NAMES.contains(&"dumal_gltf"));
+        assert!(PROFILE_NAMES.contains(&DEFAULT_PROFILE));
     }
 
     #[test]
@@ -361,7 +365,7 @@ mod tests {
         );
         // Universal ecosystem profiles keep clean names.
         assert_eq!(
-            rename_for_profile(&dumal_gltf(), "arm_stretch.l"),
+            rename_for_profile(&universal(), "arm_stretch.l"),
             "arm_stretch.l"
         );
         assert_eq!(

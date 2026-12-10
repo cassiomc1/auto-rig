@@ -565,7 +565,7 @@ def chain_animations(arm, presets: list[str], frames_per_clip: int = 45) -> tupl
     return 1, end
 
 
-def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "dumal_gltf",
+def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_gltf",
                        animations: list[str] | None = None,
                        target_height: float = 1.75) -> dict:
     """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ."""
@@ -603,6 +603,7 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "dumal_glt
         f_start, f_end = chain_animations(arm, animations, frames_per_clip=45)
         bake = True
 
+    profile = export_ops.canonical_profile(profile)
     rig_type = export_ops.PROFILES[profile]["rig_type"]
     export_ops.export_character(
         arm, [mesh], profile, rig_type, out_path,

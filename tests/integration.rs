@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! End-to-end integration tests for the full pipeline:
 //! preset -> Smart solve -> deform/control derivation -> skin weight
-//! processing -> remap -> dumal_gltf / lampiao_gltf export artifacts.
+//! processing -> remap -> lampiao_gltf export artifacts.
 
 use arp_clone::export_profiles;
 use arp_clone::gltf::{sidecar_manifest, skeleton_glb, ActionRange};
@@ -239,7 +239,7 @@ fn parse_glb_json(glb: &[u8]) -> arp_clone::json::Json {
 }
 
 #[test]
-fn full_pipeline_human_to_dumal_and_lampiao() {
+fn full_pipeline_human_to_lampiao() {
     // 1. Preset + Smart solve with a few user-placed markers.
     let template = presets::human("character1");
     let mut elbow = Marker::new("elbow.l", Vec3::new(0.42, 0.04, 1.02));
@@ -320,34 +320,11 @@ fn full_pipeline_human_to_dumal_and_lampiao() {
         assert_eq!(*m, Mat4::IDENTITY);
     }
 
-    // 5a. dumal_gltf export: GLB skeleton + manifest.
-    let dumal = export_profiles::dumal_gltf();
-    let glb = skeleton_glb(&rig, &dumal);
-    let doc = parse_glb_json(&glb);
+    // 5a. The retired `dumal_gltf` name (DuMalEngine is discontinued) still
+    // resolves, to the lampiao profile.
     assert_eq!(
-        doc.get("asset")
-            .and_then(|a| a.get("extras"))
-            .and_then(|e| e.get("arpc_profile"))
-            .and_then(|v| v.as_str()),
-        Some("dumal_gltf")
-    );
-    let manifest = sidecar_manifest(
-        &rig,
-        &dumal,
-        &[ActionRange {
-            name: "Walk".into(),
-            frame_start: 0,
-            frame_end: 24,
-        }],
-        "character1.glb",
-    );
-    assert_eq!(
-        manifest.get("engine").and_then(|v| v.as_str()),
-        Some("DUMAL")
-    );
-    assert_eq!(
-        manifest.get("max_influences").and_then(|v| v.as_f64()),
-        Some(4.0)
+        export_profiles::builtin("dumal_gltf").unwrap(),
+        export_profiles::lampiao_gltf()
     );
 
     // 5b. lampiao_gltf export: same skeleton, lampiao manifest fields.
@@ -361,10 +338,23 @@ fn full_pipeline_human_to_dumal_and_lampiao() {
             .and_then(|v| v.as_str()),
         Some("lampiao_gltf")
     );
-    let manifest2 = sidecar_manifest(&rig, &lampiao, &[], "character1.glb");
+    let manifest2 = sidecar_manifest(
+        &rig,
+        &lampiao,
+        &[ActionRange {
+            name: "Walk".into(),
+            frame_start: 0,
+            frame_end: 24,
+        }],
+        "character1.glb",
+    );
     assert_eq!(
         manifest2.get("engine").and_then(|v| v.as_str()),
         Some("LAMPIAO")
+    );
+    assert_eq!(
+        manifest2.get("max_influences").and_then(|v| v.as_f64()),
+        Some(4.0)
     );
 }
 

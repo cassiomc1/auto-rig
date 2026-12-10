@@ -19,7 +19,7 @@ bl_info = {
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > ARP",
     "description": "Clean-room ARP-compatible host binding: reference bones, "
-                   "Match to Rig, Smart snap, heat skinning, dumal_gltf / "
+                   "Match to Rig, Smart snap, heat skinning, "
                    "lampiao_gltf export. Rig data derived by the Rust core.",
     "category": "Import-Export",
 }

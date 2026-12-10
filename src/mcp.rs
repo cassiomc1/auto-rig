@@ -299,7 +299,7 @@ pub fn tools_list() -> Json {
     let tools = vec![
         tool_def(
             "list_catalog",
-            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, mixamo, universal, unreal_psk), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
+            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, mixamo, universal, unreal_psk), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
             schema_obj(vec![], &[]),
         ),
         tool_def(
@@ -521,7 +521,7 @@ pub fn tools_list() -> Json {
             "Return an export profile JSON (schema arpc.export v1) and optionally preview how a list of bone names will be renamed under that profile.",
             schema_obj(
                 vec![
-                    ("profile", prop_str("Profile name: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
+                    ("profile", prop_str("Profile name: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
                     ("preview_bones", prop_arr("Optional bone names to preview profile renaming", "string")),
                 ],
                 &["profile"],
@@ -529,14 +529,14 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "export_skeleton_glb",
-            "Export a RigDef (or preset) to a glTF 2.0 skeleton .glb plus a .manifest.json sidecar for DuMalEngine, lampiao, Unity, UE5, Godot, or Universal.",
+            "Export a RigDef (or preset) to a glTF 2.0 skeleton .glb plus a .manifest.json sidecar for lampiao, Unity, UE5, Godot, or Universal.",
             schema_obj(
                 vec![
                     ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
                     ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
                     ("preset", prop_str("Or export directly from a built-in preset name")),
                     ("character_name", prop_str("Character name when using preset")),
-                    ("profile", prop_str("Export profile (default: dumal_gltf)")),
+                    ("profile", prop_str("Export profile (default: lampiao_gltf)")),
                     ("out_path", prop_str("Output .glb file path")),
                     (
                         "actions",
@@ -581,12 +581,12 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "blender_auto_rig_one_click",
-            "Zero-marker 1-click auto-rig pipeline via headless Blender: imports any raw .glb/.fbx/.obj, auto-orients to -Y, normalizes scale, geometrically places human reference bones, binds with UV-seam-welded diffusion skinning (100% coverage, <=4 influences), optionally chains multi-stage animations (e.g. ['idle','wave','walk']), and exports for dumal_gltf, lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, or mixamo.",
+            "Zero-marker 1-click auto-rig pipeline via headless Blender: imports any raw .glb/.fbx/.obj, auto-orients to -Y, normalizes scale, geometrically places human reference bones, binds with UV-seam-welded diffusion skinning (100% coverage, <=4 influences), optionally chains multi-stage animations (e.g. ['idle','wave','walk']), and exports for lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, or mixamo.",
             schema_obj(
                 vec![
                     ("input_mesh", prop_str("Path to input .glb, .gltf, .fbx, or .obj mesh")),
                     ("out_path", prop_str("Output .glb or .fbx file path")),
-                    ("profile", prop_str("Export profile: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | vrm_humanoid | mixamo | universal (default: dumal_gltf)")),
+                    ("profile", prop_str("Export profile: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | vrm_humanoid | mixamo | universal (default: lampiao_gltf)")),
                     ("animations", prop_arr("Optional multi-stage animation sequence to chain & bake (idle, walk, wave, jump, crouch, hero_aim)", "string")),
                     ("target_height", prop_num("Normalized character height in meters (default: 1.75)")),
                     ("blender_bin", prop_str("Optional blender executable path (default: 'blender')")),
@@ -770,7 +770,7 @@ pub fn tools_list() -> Json {
             schema_obj(
                 vec![
                     ("preset", prop_str("Rig preset: human | dog | horse | bird | empty (default: human)")),
-                    ("profile", prop_str("Export profile: dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal (default: dumal_gltf)")),
+                    ("profile", prop_str("Export profile: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal (default: lampiao_gltf)")),
                     ("out_path", prop_str("Output .glb or .fbx file path")),
                     ("input_mesh", prop_str("Optional .glb/.gltf/.fbx/.obj mesh path to import and auto-bind (uses procedural character if omitted)")),
                     ("spine_count", prop_int("Optional spine count 1..64 for human preset")),
@@ -871,7 +871,7 @@ pub fn prompts_list() -> Json {
                     ]),
                     obj(vec![
                         ("name", Json::s("profile")),
-                        ("description", Json::s("dumal_gltf | lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
+                        ("description", Json::s("lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal")),
                         ("required", Json::Bool(false)),
                     ]),
                 ]),
@@ -914,7 +914,7 @@ pub fn get_prompt(name: &str, args: &Json) -> Result<Json, String> {
             let profile = args
                 .get("profile")
                 .and_then(|x| x.as_str())
-                .unwrap_or("dumal_gltf");
+                .unwrap_or(export_profiles::DEFAULT_PROFILE);
             format!(
                 "Rig a '{preset}' character for export profile '{profile}' using arp-clone MCP tools:\n\
                  1. Call `generate_preset` with preset='{preset}' (and optional spine_count).\n\
@@ -1403,7 +1403,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let pname = args
                 .get("profile")
                 .and_then(|x| x.as_str())
-                .unwrap_or("dumal_gltf");
+                .unwrap_or(export_profiles::DEFAULT_PROFILE);
             let profile = export_profiles::builtin(pname)?;
             let out_path = args
                 .get("out_path")
@@ -1728,7 +1728,7 @@ fn run_blender_one_click(args: &Json) -> Result<Json, String> {
     let profile = args
         .get("profile")
         .and_then(|x| x.as_str())
-        .unwrap_or("dumal_gltf");
+        .unwrap_or(export_profiles::DEFAULT_PROFILE);
     let target_height = args
         .get("target_height")
         .and_then(|x| x.as_f64())
@@ -1793,7 +1793,7 @@ fn run_blender_pipeline(args: &Json) -> Result<Json, String> {
     let profile = args
         .get("profile")
         .and_then(|x| x.as_str())
-        .unwrap_or("dumal_gltf");
+        .unwrap_or(export_profiles::DEFAULT_PROFILE);
     let out_path = args
         .get("out_path")
         .and_then(|x| x.as_str())
@@ -2253,7 +2253,7 @@ mod tests {
         let rread = handle_request(&rpc(
             2,
             "resources/read",
-            obj(vec![("uri", Json::s("arp://profile/dumal_gltf"))]),
+            obj(vec![("uri", Json::s("arp://profile/lampiao_gltf"))]),
         ))
         .unwrap();
         assert!(rread.get("result").is_some());

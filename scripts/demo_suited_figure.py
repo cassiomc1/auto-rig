@@ -2,7 +2,7 @@
 """Headless Blender showcase demo for `generic suited figure 3d model.glb`:
 Smart Turn (-90 deg), symmetric Smart Markers, Match to Rig, UV-seam-welded
 NumPy Capsule-Diffusion skinning, 9-gate perfection verification, multi-engine
-exports (dumal_gltf, lampiao_gltf, ue5_mannequin), and 360-frame 720p render.
+exports (lampiao_gltf, ue5_mannequin), and 360-frame 720p render.
 """
 
 from __future__ import annotations
@@ -184,7 +184,7 @@ def main():
         if "c_hand_ik.l" in pb:
             pb["c_hand_ik.l"]["arp_soft_ik"] = soft
 
-    # 5. Export baked animation clip for DuMalEngine, lampiao, and UE5
+    # 5. Export baked animation clip for lampiao and UE5
     scene.frame_start = 1
     scene.frame_end = 60
     build.set_mode(arm, "POSE")
@@ -203,13 +203,11 @@ def main():
         pb["c_head.x"].keyframe_insert(data_path="rotation_euler", frame=f)
     build.set_mode(arm, "OBJECT")
 
-    dumal_path = os.path.join(DIST_DIR, "suited_figure_dumal.glb")
     lampiao_path = os.path.join(DIST_DIR, "suited_figure_lampiao.glb")
     ue5_path = os.path.join(DIST_DIR, "suited_figure_ue5.fbx")
-    export_ops.export_character(arm, [mesh], "dumal_gltf", "HUMANOID", dumal_path, bake=True, frame_start=1, frame_end=60)
     export_ops.export_character(arm, [mesh], "lampiao_gltf", "UNIVERSAL", lampiao_path, bake=True, frame_start=1, frame_end=60)
     export_ops.export_character(arm, [mesh], "ue5_mannequin", "HUMANOID", ue5_path, bake=False, add_ik_bones=True)
-    print("[suited] Exported dumal_gltf, lampiao_gltf, and ue5_mannequin!")
+    print("[suited] Exported lampiao_gltf and ue5_mannequin!")
 
     if arm.animation_data:
         arm.animation_data.action = None
