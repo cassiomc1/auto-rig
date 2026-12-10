@@ -46,7 +46,10 @@ jobs:
           curl -fsSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender4.5/blender-4.5.0-linux-x64.tar.xz
           tar -xf /tmp/blender.tar.xz -C /tmp
           echo "/tmp/blender-4.5.0-linux-x64" >> "$GITHUB_PATH"
+      # --python-exit-code 1: an uncaught exception in a test script fails the step (Blender exits 0 otherwise).
       - name: Headless host acceptance test
-        run: blender --background --factory-startup --python tests/test_blender_host.py
+        run: blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_host.py
       - name: Headless spring-bone bake test
-        run: blender --background --factory-startup --python tests/test_spring_bake.py
+        run: blender --background --factory-startup --python-exit-code 1 --python tests/test_spring_bake.py
+      - name: Headless blocky R15 and accessory test
+        run: blender --background --factory-startup --python-exit-code 1 --python tests/test_blocky_accessory.py
