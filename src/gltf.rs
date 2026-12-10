@@ -71,7 +71,12 @@ pub fn skeleton_gltf_json(rig: &RigDef, profile: &ExportProfile, buffer_length: 
             Some(parent) => {
                 let pi = index_of[parent.as_str()];
                 let p = &bones[pi];
-                let t = b.head - p.head;
+                // glTF node translations live in the parent's local frame, so the
+                // world-space head offset is rotated by the inverse parent rotation.
+                let t = world_quats[pi]
+                    .conjugate()
+                    .to_mat4()
+                    .mul_vec3(b.head - p.head);
                 let local_q = world_quats[pi].conjugate().mul(world_quats[i]).normalized();
                 (t, local_q)
             }
@@ -520,6 +525,82 @@ mod tests {
         assert!(node_names.contains(&"arm_stretch.l"));
         assert!(node_names.contains(&"root.x"));
         assert_eq!(&glb[20 + json_len + 4..20 + json_len + 8], b"BIN\x00");
+    }
+
+    #[test]
+    fn node_hierarchy_reproduces_bone_heads_and_bind_pose() {
+        use crate::mathx::{Mat4, Quat, Vec3};
+        let rig = presets::human("c");
+        let glb = skeleton_glb(&rig, &export_profiles::lampiao_gltf());
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let parsed = crate::json::parse(&String::from_utf8_lossy(&glb[20..20 + json_len])).unwrap();
+        let nodes = parsed.get("nodes").and_then(|x| x.as_arr()).unwrap();
+        let nums = |n: &crate::json::Json, key: &str| -> Vec<f32> {
+            n.get(key)
+                .and_then(|x| x.as_arr())
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let mut parent = vec![None; nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(children) = n.get("children").and_then(|x| x.as_arr()) {
+                for c in children {
+                    parent[c.as_f64().unwrap() as usize] = Some(i);
+                }
+            }
+        }
+        let local: Vec<Mat4> = nodes
+            .iter()
+            .map(|n| {
+                let t = nums(n, "translation");
+                let r = nums(n, "rotation");
+                let q = Quat {
+                    x: r[0],
+                    y: r[1],
+                    z: r[2],
+                    w: r[3],
+                };
+                Mat4::translation(Vec3::new(t[0], t[1], t[2])).mul(q.to_mat4())
+            })
+            .collect();
+        fn global(i: usize, parent: &[Option<usize>], local: &[Mat4]) -> Mat4 {
+            match parent[i] {
+                Some(p) => global(p, parent, local).mul(local[i]),
+                None => local[i],
+            }
+        }
+        let bin_start = 20 + json_len + 8;
+        let deform = derive_deform_bones(&rig);
+        for (i, b) in deform.iter().enumerate() {
+            let g = global(i, &parent, &local);
+            let head = g.mul_point(Vec3::new(0.0, 0.0, 0.0));
+            assert!(
+                (head - b.head).length() < 1e-4,
+                "{}: FK head {:?} != bone head {:?}",
+                b.name,
+                head,
+                b.head
+            );
+            let off = bin_start + i * 64;
+            let ibm: Vec<f32> = (0..16)
+                .map(|k| f32::from_le_bytes(glb[off + k * 4..off + k * 4 + 4].try_into().unwrap()))
+                .collect();
+            let mut rows = [[0.0f32; 4]; 4];
+            for (c, col) in ibm.chunks(4).enumerate() {
+                for (r, v) in col.iter().enumerate() {
+                    rows[r][c] = *v;
+                }
+            }
+            let id = g.mul(Mat4::from_rows(rows));
+            let p = id.mul_point(Vec3::new(0.3, -0.2, 0.5));
+            assert!(
+                (p - Vec3::new(0.3, -0.2, 0.5)).length() < 1e-3,
+                "{}: node global x inverse bind matrix is not identity",
+                b.name
+            );
+        }
     }
 
     #[test]
