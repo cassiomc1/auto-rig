@@ -38,6 +38,7 @@ USAGE:
   arp-clone preset <human|dog|horse|bird|empty> [--name N] [--spine-count N] [--out FILE]
   arp-clone validate <rig.json>
   arp-clone validate-glb <file.glb> [--lampiao]
+  arp-clone validate-psk <file.psk|file.psa> [--out FILE]
   arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
   arp-clone fingers <points.json> [--voxel F] [--origin x,y,z]
@@ -234,6 +235,15 @@ fn main() {
             );
             if !report.valid {
                 exit(1);
+            }
+        }
+        "validate-psk" => {
+            let path = args.pos(0, "psk/psa path");
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            match arp_clone::psk::describe(&data) {
+                Ok(info) => emit(&arp_clone::json::stringify(&info), args.flag("out")),
+                Err(e) => fail(&format!("invalid PSK/PSA {path}: {e}")),
             }
         }
         "facial" => {

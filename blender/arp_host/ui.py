@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import json
+
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
-from . import build, export_ops, skin_ops
+from . import accessory_ops, build, export_ops, skin_ops
 
 PRESET_ITEMS = [
     ("human", "Human", "Humanoid preset"),
@@ -25,6 +27,7 @@ PROFILE_ITEMS = [
     ("vrm_humanoid", "VRM 1.0 Humanoid", "VRM 1.0 / VTuber humanoid GLB"),
     ("mixamo", "Mixamo (FBX)", "Mixamo mixamorig:* FBX skeleton"),
     ("universal", "Universal (Other)", "Deform skeleton, cleaned names"),
+    ("unreal_psk", "Unreal PSK/PSA", "ActorX PSK mesh + PSA animation, UE5 mannequin names, x100"),
 ]
 
 PICKER_BONES = [
@@ -546,6 +549,85 @@ class ARPC_OT_select_bone(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ARPC_OT_mark_spring_chain(bpy.types.Operator):
+    bl_idname = "arpc.mark_spring_chain"
+    bl_label = "Mark Spring Chain"
+    bl_description = "Mark the selected pose bones as spring bones (hair, cape, tail) for Bake Spring"
+    bl_options = {"REGISTER", "UNDO"}
+
+    stiffness: FloatProperty(name="Stiffness", default=0.25, min=0.0, max=1.0)
+    damping: FloatProperty(name="Velocity Kept", default=0.75, min=0.0, max=0.99)
+    gravity: FloatProperty(name="Gravity", default=0.0, min=0.0, max=100.0)
+
+    def execute(self, context):
+        arm = _require_armature(context, self)
+        if arm is None:
+            return {"CANCELLED"}
+        cfg = json.dumps({"stiffness": self.stiffness, "damping": self.damping, "gravity": self.gravity})
+        marked = 0
+        for pb in arm.pose.bones:
+            if build.pose_bone_selected(pb):
+                pb["arpc_spring"] = cfg
+                marked += 1
+        if not marked:
+            self.report({"WARNING"}, "Select the chain's pose bones first")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{marked} spring bones marked")
+        return {"FINISHED"}
+
+
+class ARPC_OT_add_spring_collider(bpy.types.Operator):
+    bl_idname = "arpc.add_spring_collider"
+    bl_label = "Add Spring Collider"
+    bl_description = "Add a sphere or capsule collider attached to the active bone (keeps spring bones out of the body)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    shape: EnumProperty(name="Shape", items=[("SPHERE", "Sphere", ""), ("CAPSULE", "Capsule", "")], default="SPHERE")
+    radius: FloatProperty(name="Radius", default=0.1, min=0.001, unit="LENGTH")
+    half_length: FloatProperty(name="Half Length", default=0.1, min=0.0, unit="LENGTH")
+
+    def execute(self, context):
+        arm = _require_armature(context, self)
+        if arm is None:
+            return {"CANCELLED"}
+        bone = arm.data.bones.active
+        if bone is None:
+            self.report({"ERROR"}, "Make a bone active first")
+            return {"CANCELLED"}
+        empty = accessory_ops.add_spring_collider(arm, bone.name, self.shape, self.radius, self.half_length)
+        self.report({"INFO"}, f"Collider '{empty.name}' added on '{bone.name}'")
+        return {"FINISHED"}
+
+
+class ARPC_OT_bake_spring(bpy.types.Operator):
+    bl_idname = "arpc.bake_spring"
+    bl_label = "Bake Spring"
+    bl_description = "Bake the marked spring chains (with colliders) into keyframes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        arm = _require_armature(context, self)
+        if arm is None:
+            return {"CANCELLED"}
+        scene = context.scene
+        try:
+            baked = accessory_ops.bake_spring(
+                arm, scene.arpc_bake_start, scene.arpc_bake_end,
+                node_radius=scene.arpc_spring_node_radius, friction=scene.arpc_spring_friction,
+                preroll=scene.arpc_spring_preroll, loop=scene.arpc_spring_loop,
+                loop_blend=scene.arpc_spring_loop_blend,
+                action_name=scene.arpc_spring_action.strip() or None,
+            )
+        except ValueError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        if not baked:
+            self.report({"WARNING"}, "No spring chains: use Mark Spring Chain first")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{baked} spring bones baked, {arm.get('arpc_spring_contacts', 0)} contacts")
+        return {"FINISHED"}
+
+
 # ---------------------------------------------------------------------------
 # Panels
 # ---------------------------------------------------------------------------
@@ -661,6 +743,33 @@ class ARPC_PT_remap(bpy.types.Panel):
         layout.operator("arpc.apply_wing_fold", icon="EMPTY_ARROWS")
 
 
+class ARPC_PT_spring(bpy.types.Panel):
+    bl_idname = "ARPC_PT_spring"
+    bl_label = "Spring Bones"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "ARP"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        layout.operator("arpc.mark_spring_chain", icon="FORCE_HARMONIC")
+        layout.operator("arpc.add_spring_collider", icon="MESH_UVSPHERE")
+        row = layout.row(align=True)
+        row.prop(scene, "arpc_bake_start", text="From")
+        row.prop(scene, "arpc_bake_end", text="To")
+        layout.prop(scene, "arpc_spring_node_radius", text="Node Radius")
+        layout.prop(scene, "arpc_spring_friction", text="Friction")
+        layout.prop(scene, "arpc_spring_preroll", text="Pre-roll")
+        row = layout.row(align=True)
+        row.prop(scene, "arpc_spring_loop", text="Loop")
+        sub = row.row(align=True)
+        sub.enabled = scene.arpc_spring_loop
+        sub.prop(scene, "arpc_spring_loop_blend", text="Blend")
+        layout.prop(scene, "arpc_spring_action", text="New Action")
+        layout.operator("arpc.bake_spring", icon="REC")
+
+
 class ARPC_PT_picker(bpy.types.Panel):
     bl_idname = "ARPC_PT_picker"
     bl_label = "Control Picker"
@@ -719,10 +828,14 @@ CLASSES = (
     ARPC_OT_toggle_custom_limb,
     ARPC_OT_apply_wing_fold,
     ARPC_OT_select_bone,
+    ARPC_OT_mark_spring_chain,
+    ARPC_OT_add_spring_collider,
+    ARPC_OT_bake_spring,
     ARPC_PT_rig,
     ARPC_PT_skin,
     ARPC_PT_export,
     ARPC_PT_remap,
+    ARPC_PT_spring,
     ARPC_PT_picker,
 )
 
@@ -782,6 +895,25 @@ def register():
     bpy.types.Scene.arpc_bind_split = BoolProperty(name="Split Parts", default=False)
     bpy.types.Scene.arpc_bind_scale_fix = BoolProperty(name="Scale Fix", default=False)
     bpy.types.Scene.arpc_bind_optimize = BoolProperty(name="Optimize High Res", default=False)
+    bpy.types.Scene.arpc_spring_node_radius = FloatProperty(
+        name="Spring Node Radius", default=0.01, min=0.0, unit="LENGTH"
+    )
+    bpy.types.Scene.arpc_spring_friction = FloatProperty(
+        name="Spring Friction", description="Velocity kept on contact (0 = sticky)", default=0.5, min=0.0, max=1.0
+    )
+    bpy.types.Scene.arpc_spring_preroll = IntProperty(
+        name="Spring Pre-roll", description="Frames simulated before the range", default=10, min=0
+    )
+    bpy.types.Scene.arpc_spring_loop = BoolProperty(
+        name="Spring Loop", description="The range is a cycle: pre-roll wraps and the seam is blended", default=False
+    )
+    bpy.types.Scene.arpc_spring_loop_blend = IntProperty(
+        name="Spring Loop Blend", default=3, min=0
+    )
+    bpy.types.Scene.arpc_spring_action = StringProperty(
+        name="Spring Action", description="Bake into a copy of the current action with this name (empty: current)",
+        default=""
+    )
     bpy.types.Scene.arpc_stretch_mode = EnumProperty(
         name="Stretch Export Mode",
         items=[
@@ -812,5 +944,11 @@ def unregister():
     del bpy.types.Scene.arpc_bind_scale_fix
     del bpy.types.Scene.arpc_bind_optimize
     del bpy.types.Scene.arpc_stretch_mode
+    del bpy.types.Scene.arpc_spring_node_radius
+    del bpy.types.Scene.arpc_spring_friction
+    del bpy.types.Scene.arpc_spring_preroll
+    del bpy.types.Scene.arpc_spring_loop
+    del bpy.types.Scene.arpc_spring_loop_blend
+    del bpy.types.Scene.arpc_spring_action
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
