@@ -1,0 +1,995 @@
+//! GLB animation contract checks and in-place animation repairs.
+//!
+//! * [`check_contract`] — required clips and joints, and a minimum number of joints whose rotation actually changes
+//!   in each required clip (an exported clip with no moving rotation is caught before rendering).
+//! * [`repair_loops`] — closes the loop seam of cyclic clips by blending the last fraction of every channel back to
+//!   its first sample (smoothstep weight), so a clip repeated back to back has no pop.
+//! * [`rezero_yaw`] — removes the frame-0 heading (twist about an axis in the parent space of one node) from a whole
+//!   clip, so a clip that starts turned sideways faces forward.
+//!
+//! Clip names match exactly or by the part after the last `|` (Blender exports `Armature|Walk`). The repairs only
+//! rewrite float samples inside the BIN chunk: the JSON chunk and the file layout stay byte-identical, so every other
+//! consumer of the file is unaffected. Only `LINEAR` and `STEP` samplers with float outputs are edited; `CUBICSPLINE`
+//! samplers are reported and left untouched.
+
+use crate::json::Json;
+
+const ROTATION_EPS: f64 = 1e-3;
+
+/// GLB split into its JSON document and the location of the BIN chunk payload.
+struct Glb {
+    doc: Json,
+    bin_start: usize,
+    bin_len: usize,
+}
+
+fn u32_at(data: &[u8], at: usize) -> Result<usize, String> {
+    data.get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or_else(|| "truncated GLB".to_string())
+}
+
+fn parse_glb(data: &[u8]) -> Result<Glb, String> {
+    if data.len() < 20 || &data[0..4] != b"glTF" {
+        return Err("not a GLB file (bad magic or too small)".into());
+    }
+    let json_len = u32_at(data, 12)?;
+    if &data[16..20] != b"JSON" || 20 + json_len > data.len() {
+        return Err("GLB JSON chunk is missing or truncated".into());
+    }
+    let text = std::str::from_utf8(&data[20..20 + json_len])
+        .map_err(|e| format!("JSON chunk is not UTF-8: {e}"))?;
+    let doc = crate::json::parse(text)?;
+    let bin_off = 20 + json_len;
+    let (bin_start, bin_len) =
+        if bin_off + 8 <= data.len() && &data[bin_off + 4..bin_off + 8] == b"BIN\x00" {
+            let len = u32_at(data, bin_off)?;
+            if bin_off + 8 + len > data.len() {
+                return Err("BIN chunk extends past EOF".into());
+            }
+            (bin_off + 8, len)
+        } else {
+            (data.len(), 0)
+        };
+    Ok(Glb {
+        doc,
+        bin_start,
+        bin_len,
+    })
+}
+
+fn index(v: Option<&Json>) -> Option<usize> {
+    v.and_then(Json::as_f64)
+        .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+        .map(|f| f as usize)
+}
+
+fn arr<'a>(doc: &'a Json, key: &str) -> &'a [Json] {
+    doc.get(key)
+        .and_then(Json::as_arr)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Byte offsets (absolute, in the file) of each element of a float accessor, plus its component count.
+struct FloatAccessor {
+    offsets: Vec<usize>,
+    comps: usize,
+}
+
+fn float_accessor(glb: &Glb, idx: usize) -> Result<FloatAccessor, String> {
+    let acc = arr(&glb.doc, "accessors")
+        .get(idx)
+        .ok_or(format!("accessor {idx} does not exist"))?;
+    if acc.get("sparse").is_some() {
+        return Err(format!("accessor {idx} is sparse (not supported)"));
+    }
+    if index(acc.get("componentType")) != Some(5126) {
+        return Err(format!(
+            "accessor {idx} is not FLOAT (quantized animation is not supported)"
+        ));
+    }
+    let comps = match acc.get("type").and_then(Json::as_str) {
+        Some("SCALAR") => 1,
+        Some("VEC3") => 3,
+        Some("VEC4") => 4,
+        other => return Err(format!("accessor {idx} has unsupported type {other:?}")),
+    };
+    let count = index(acc.get("count")).ok_or(format!("accessor {idx} has no count"))?;
+    let view_idx =
+        index(acc.get("bufferView")).ok_or(format!("accessor {idx} has no bufferView"))?;
+    let view = arr(&glb.doc, "bufferViews")
+        .get(view_idx)
+        .ok_or(format!("bufferView {view_idx} does not exist"))?;
+    if index(view.get("buffer")) != Some(0) {
+        return Err(format!("bufferView {view_idx} is not in the GLB BIN chunk"));
+    }
+    let base =
+        index(view.get("byteOffset")).unwrap_or(0) + index(acc.get("byteOffset")).unwrap_or(0);
+    let stride = index(view.get("byteStride")).unwrap_or(comps * 4);
+    let offsets: Vec<usize> = (0..count)
+        .map(|k| glb.bin_start + base + k * stride)
+        .collect();
+    if let Some(&last) = offsets.last() {
+        if last + comps * 4 > glb.bin_start + glb.bin_len {
+            return Err(format!("accessor {idx} extends past the BIN chunk"));
+        }
+    }
+    Ok(FloatAccessor { offsets, comps })
+}
+
+fn read(data: &[u8], acc: &FloatAccessor) -> Vec<Vec<f64>> {
+    acc.offsets
+        .iter()
+        .map(|&o| {
+            (0..acc.comps)
+                .map(|c| {
+                    let b = &data[o + 4 * c..o + 4 * c + 4];
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn write(data: &mut [u8], acc: &FloatAccessor, values: &[Vec<f64>]) {
+    for (&o, v) in acc.offsets.iter().zip(values) {
+        for (c, x) in v.iter().enumerate() {
+            data[o + 4 * c..o + 4 * c + 4].copy_from_slice(&(*x as f32).to_le_bytes());
+        }
+    }
+}
+
+/// True when `name` is `want` or ends with `|want`.
+pub fn clip_matches(name: &str, want: &str) -> bool {
+    name == want || name.rsplit('|').next() == Some(want)
+}
+
+fn node_name(doc: &Json, idx: Option<usize>) -> String {
+    idx.and_then(|i| arr(doc, "nodes").get(i))
+        .and_then(|n| n.get("name"))
+        .and_then(Json::as_str)
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn find_clips<'a>(doc: &'a Json, clips: &[String]) -> Result<Vec<(String, &'a Json)>, String> {
+    let anims = arr(doc, "animations");
+    let mut out = Vec::new();
+    for want in clips {
+        let found = anims
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(Json::as_str)
+                    .is_some_and(|n| clip_matches(n, want))
+            })
+            .ok_or(format!("clip '{want}' not found in the GLB"))?;
+        out.push((want.clone(), found));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- quaternions [x, y, z, w]
+
+fn qdot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn qnorm(q: &[f64]) -> Vec<f64> {
+    let n = qdot(q, q).sqrt();
+    if n == 0.0 {
+        vec![0.0, 0.0, 0.0, 1.0]
+    } else {
+        q.iter().map(|v| v / n).collect()
+    }
+}
+
+fn qmul(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+    vec![
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn qconj(q: &[f64]) -> Vec<f64> {
+    vec![-q[0], -q[1], -q[2], q[3]]
+}
+
+fn qrotate(q: &[f64], v: &[f64]) -> Vec<f64> {
+    let p = qmul(&qmul(q, &[v[0], v[1], v[2], 0.0]), &qconj(q));
+    p[..3].to_vec()
+}
+
+/// Angle in radians between two orientations (sign-independent).
+fn qangle(a: &[f64], b: &[f64]) -> f64 {
+    2.0 * (qdot(&qnorm(a), &qnorm(b)).abs().clamp(0.0, 1.0)).acos()
+}
+
+fn qslerp(a: &[f64], b: &[f64], t: f64) -> Vec<f64> {
+    let a = qnorm(a);
+    let mut b = qnorm(b);
+    let mut d = qdot(&a, &b);
+    if d < 0.0 {
+        b = b.iter().map(|v| -v).collect();
+        d = -d;
+    }
+    if d > 0.9995 {
+        return qnorm(
+            &a.iter()
+                .zip(&b)
+                .map(|(x, y)| x + (y - x) * t)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let th = d.clamp(-1.0, 1.0).acos();
+    let (s, sa, sb) = (th.sin(), ((1.0 - t) * th).sin(), (t * th).sin());
+    a.iter()
+        .zip(&b)
+        .map(|(x, y)| (x * sa + y * sb) / s)
+        .collect()
+}
+
+/// Twist of `q` about the unit `axis` (swing-twist decomposition), or identity when undefined.
+fn twist(q: &[f64], axis: &[f64; 3]) -> Vec<f64> {
+    let proj = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2];
+    let t = [axis[0] * proj, axis[1] * proj, axis[2] * proj, q[3]];
+    if qdot(&t, &t) < 1e-12 {
+        vec![0.0, 0.0, 0.0, 1.0]
+    } else {
+        qnorm(&t)
+    }
+}
+
+// ---------------------------------------------------------------- contract
+
+/// Requirements checked by [`check_contract`].
+#[derive(Debug, Clone, Default)]
+pub struct ClipContract {
+    pub clips: Vec<String>,
+    pub bones: Vec<String>,
+    /// Minimum joints whose rotation changes within each required clip (0 disables the check).
+    pub min_rot_bones: usize,
+}
+
+/// Check required clips/joints in a GLB; returns `(errors, report)`.
+pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<String>, Json), String> {
+    let glb = parse_glb(data)?;
+    let doc = &glb.doc;
+    let mut errors = Vec::new();
+    let joints: Vec<String> = arr(doc, "skins")
+        .iter()
+        .flat_map(|s| {
+            arr(s, "joints")
+                .iter()
+                .map(|j| node_name(doc, index(Some(j))))
+        })
+        .collect();
+    for b in &contract.bones {
+        if !joints.iter().any(|j| j == b) {
+            errors.push(format!("required joint '{b}' is not a skin joint"));
+        }
+    }
+    let mut clips = Vec::new();
+    for want in &contract.clips {
+        let Some(anim) = arr(doc, "animations").iter().find(|a| {
+            a.get("name")
+                .and_then(Json::as_str)
+                .is_some_and(|n| clip_matches(n, want))
+        }) else {
+            errors.push(format!("required clip '{want}' is missing"));
+            clips.push(Json::obj(vec![
+                ("clip".into(), Json::s(want)),
+                ("found".into(), Json::Bool(false)),
+            ]));
+            continue;
+        };
+        let samplers = arr(anim, "samplers");
+        let mut moving = Vec::new();
+        let mut duration = 0.0_f64;
+        for ch in arr(anim, "channels") {
+            let target = ch.get("target");
+            let sampler = index(ch.get("sampler")).and_then(|i| samplers.get(i));
+            let Some(sampler) = sampler else { continue };
+            if let Some(input) = index(sampler.get("input")) {
+                if let Ok(acc) = float_accessor(&glb, input) {
+                    if let Some(last) = read(data, &acc).last() {
+                        duration = duration.max(last[0]);
+                    }
+                }
+            }
+            if target.and_then(|t| t.get("path")).and_then(Json::as_str) != Some("rotation") {
+                continue;
+            }
+            let Some(out) = index(sampler.get("output")) else {
+                continue;
+            };
+            let acc = float_accessor(&glb, out)?;
+            let q = read(data, &acc);
+            if q.first()
+                .is_some_and(|q0| q.iter().any(|qi| qangle(q0, qi) > ROTATION_EPS))
+            {
+                moving.push(node_name(doc, index(target.and_then(|t| t.get("node")))));
+            }
+        }
+        moving.sort();
+        moving.dedup();
+        if moving.len() < contract.min_rot_bones {
+            errors.push(format!(
+                "clip '{want}' rotates {} joint(s), fewer than the required {}",
+                moving.len(),
+                contract.min_rot_bones
+            ));
+        }
+        clips.push(Json::obj(vec![
+            ("clip".into(), Json::s(want)),
+            ("found".into(), Json::Bool(true)),
+            (
+                "name".into(),
+                anim.get("name").cloned().unwrap_or(Json::Null),
+            ),
+            ("duration".into(), Json::num(duration)),
+            (
+                "rotating_joints".into(),
+                Json::Arr(moving.iter().map(|s| Json::s(s)).collect()),
+            ),
+        ]));
+    }
+    let report = Json::obj(vec![
+        ("valid".into(), Json::Bool(errors.is_empty())),
+        (
+            "errors".into(),
+            Json::Arr(errors.iter().map(|s| Json::s(s)).collect()),
+        ),
+        ("clips".into(), Json::Arr(clips)),
+    ]);
+    Ok((errors, report))
+}
+
+// ---------------------------------------------------------------- loop repair
+
+/// What [`repair_loops`] does with translation channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationMode {
+    /// Blend translations back to their first sample too (in-place clips).
+    Blend,
+    /// Leave translations alone (clips that travel: root motion is intended).
+    Keep,
+}
+
+/// Options for [`repair_loops`].
+#[derive(Debug, Clone)]
+pub struct LoopRepair {
+    pub clips: Vec<String>,
+    /// Fraction of the clip duration, at the end, over which the seam error is spread (0 < f <= 0.5).
+    pub fraction: f64,
+    pub translation: TranslationMode,
+}
+
+/// Fewer keys than this inside the window would only move the pop to the previous key, not smooth it.
+pub const MIN_WINDOW_KEYS: usize = 3;
+const SEAM_EPS_DEG: f64 = 1e-3;
+const SEAM_EPS: f64 = 1e-6;
+
+fn seam(path: &str, first: &[f64], last: &[f64]) -> f64 {
+    if path == "rotation" {
+        qangle(first, last).to_degrees()
+    } else {
+        first
+            .iter()
+            .zip(last)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt()
+    }
+}
+
+/// Largest change between consecutive keys (degrees for rotation, distance otherwise).
+fn max_step(path: &str, v: &[Vec<f64>]) -> f64 {
+    v.windows(2)
+        .map(|w| seam(path, &w[0], &w[1]))
+        .fold(0.0, f64::max)
+}
+
+/// Output accessors used by animations other than `selected`; editing one of them would change those clips too.
+fn foreign_outputs(doc: &Json, selected: &[&Json]) -> std::collections::BTreeSet<usize> {
+    arr(doc, "animations")
+        .iter()
+        .filter(|a| !selected.iter().any(|s| std::ptr::eq(*s, *a)))
+        .flat_map(|a| {
+            arr(a, "samplers")
+                .iter()
+                .filter_map(|s| index(s.get("output")))
+        })
+        .collect()
+}
+
+fn check_exclusive(
+    glb: &Glb,
+    foreign: &std::collections::BTreeSet<usize>,
+    output: usize,
+    what: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    if foreign.contains(&output) {
+        return Err(format!(
+            "{what}: its samples (accessor {output}) are shared with a clip not being edited; refusing to change both"
+        ));
+    }
+    if arr(&glb.doc, "accessors")
+        .get(output)
+        .is_some_and(|a| a.get("min").is_some() || a.get("max").is_some())
+    {
+        warnings.push(format!(
+            "{what}: accessor {output} declares min/max, which are not rewritten"
+        ));
+    }
+    Ok(())
+}
+
+/// Close the loop seam of the named clips by spreading the end-to-start difference over the last `fraction` of each
+/// channel (smoothstep weight): key `k` loses `w_k` of the seam, so the last key equals the first, keys before the
+/// window are untouched, and an already closed loop is left exactly as it was. Returns the GLB bytes and a report.
+pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), String> {
+    if !(opts.fraction > 0.0 && opts.fraction <= 0.5) {
+        return Err("fraction must be in (0, 0.5]".into());
+    }
+    if opts.clips.is_empty() {
+        return Err("name at least one clip to repair".into());
+    }
+    let glb = parse_glb(data)?;
+    let found = find_clips(&glb.doc, &opts.clips)?;
+    let foreign = foreign_outputs(&glb.doc, &found.iter().map(|(_, a)| *a).collect::<Vec<_>>());
+    let mut out = data.to_vec();
+    let mut edited = std::collections::BTreeSet::new();
+    let mut clips = Vec::new();
+    let mut warnings = Vec::new();
+    for (want, anim) in found {
+        let samplers = arr(anim, "samplers");
+        let (mut rot_before, mut tr_before, mut step_before, mut step_after) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut repaired, mut closed, mut skipped) = (0usize, 0usize, 0usize);
+        for ch in arr(anim, "channels") {
+            let path = ch
+                .get("target")
+                .and_then(|t| t.get("path"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            if !matches!(path, "rotation" | "translation" | "scale")
+                || (path == "translation" && opts.translation == TranslationMode::Keep)
+            {
+                continue;
+            }
+            let Some(sampler) = index(ch.get("sampler")).and_then(|i| samplers.get(i)) else {
+                continue;
+            };
+            let interp = sampler
+                .get("interpolation")
+                .and_then(Json::as_str)
+                .unwrap_or("LINEAR");
+            let node = node_name(
+                &glb.doc,
+                index(ch.get("target").and_then(|t| t.get("node"))),
+            );
+            let what = format!("{want}: {node}.{path}");
+            if interp == "CUBICSPLINE" {
+                warnings.push(format!("{what} is CUBICSPLINE, left untouched"));
+                skipped += 1;
+                continue;
+            }
+            let (Some(input), Some(output)) =
+                (index(sampler.get("input")), index(sampler.get("output")))
+            else {
+                continue;
+            };
+            let times: Vec<f64> = read(data, &float_accessor(&glb, input)?)
+                .into_iter()
+                .map(|v| v[0])
+                .collect();
+            let acc = float_accessor(&glb, output)?;
+            let mut v = read(&out, &acc);
+            if v.len() != times.len() || v.len() < 2 {
+                continue;
+            }
+            let n = v.len();
+            let (first, last) = (v[0].clone(), v[n - 1].clone());
+            let before = seam(path, &first, &last);
+            if path == "rotation" {
+                rot_before = rot_before.max(before);
+            } else if path == "translation" {
+                tr_before = tr_before.max(before);
+            }
+            if before
+                <= if path == "rotation" {
+                    SEAM_EPS_DEG
+                } else {
+                    SEAM_EPS
+                }
+            {
+                closed += 1;
+                continue;
+            }
+            let (t0, t1) = (times[0], times[n - 1]);
+            let ws = t1 - opts.fraction * (t1 - t0);
+            let in_window = times.iter().filter(|t| **t > ws).count();
+            if in_window < MIN_WINDOW_KEYS {
+                warnings.push(format!(
+                    "{what}: only {in_window} key(s) in the last {:.0}% (needs {MIN_WINDOW_KEYS}); seam of {before:.3} left untouched — raise --fraction, or the clip is a one-shot, not a loop",
+                    opts.fraction * 100.0
+                ));
+                skipped += 1;
+                continue;
+            }
+            if !edited.insert(output) {
+                continue; // same samples already repaired through another channel of these clips
+            }
+            check_exclusive(&glb, &foreign, output, &what, &mut warnings)?;
+            if path == "rotation" {
+                step_before = step_before.max(max_step(path, &v));
+            }
+            // rotation: last = d * first, so removing slerp(identity, d, w) on the left closes the loop
+            let d = if path == "rotation" {
+                let l = if qdot(&last, &first) < 0.0 {
+                    last.iter().map(|x| -x).collect::<Vec<_>>()
+                } else {
+                    last.clone()
+                };
+                qnorm(&qmul(&l, &qconj(&qnorm(&first))))
+            } else {
+                last.iter().zip(&first).map(|(a, b)| a - b).collect()
+            };
+            for (k, t) in times.iter().enumerate() {
+                if *t <= ws {
+                    continue;
+                }
+                let u = ((t - ws) / (t1 - ws)).clamp(0.0, 1.0);
+                let w = u * u * (3.0 - 2.0 * u);
+                v[k] = if path == "rotation" {
+                    let part = qslerp(&[0.0, 0.0, 0.0, 1.0], &d, w);
+                    qnorm(&qmul(&qconj(&part), &v[k]))
+                } else {
+                    v[k].iter().zip(&d).map(|(a, b)| a - b * w).collect()
+                };
+            }
+            if path == "rotation" {
+                step_after = step_after.max(max_step(path, &v));
+            }
+            write(&mut out, &acc, &v);
+            repaired += 1;
+        }
+        clips.push(Json::obj(vec![
+            ("clip".into(), Json::s(&want)),
+            (
+                "name".into(),
+                anim.get("name").cloned().unwrap_or(Json::Null),
+            ),
+            ("channels_repaired".into(), Json::num(repaired as f64)),
+            ("channels_already_closed".into(), Json::num(closed as f64)),
+            ("channels_skipped".into(), Json::num(skipped as f64)),
+            ("max_rotation_seam_deg_before".into(), Json::num(rot_before)),
+            ("max_translation_seam_before".into(), Json::num(tr_before)),
+            (
+                "max_rotation_step_deg_before".into(),
+                Json::num(step_before),
+            ),
+            ("max_rotation_step_deg_after".into(), Json::num(step_after)),
+        ]));
+    }
+    let report = Json::obj(vec![
+        ("fraction".into(), Json::num(opts.fraction)),
+        (
+            "translation".into(),
+            Json::s(if opts.translation == TranslationMode::Blend {
+                "blend"
+            } else {
+                "keep"
+            }),
+        ),
+        ("clips".into(), Json::Arr(clips)),
+        (
+            "warnings".into(),
+            Json::Arr(warnings.iter().map(|s| Json::s(s)).collect()),
+        ),
+    ]);
+    Ok((out, report))
+}
+
+// ---------------------------------------------------------------- yaw zeroing
+
+/// Options for [`rezero_yaw`].
+#[derive(Debug, Clone)]
+pub struct YawZero {
+    pub clips: Vec<String>,
+    /// Node whose frame-0 heading is removed (usually the root/hips joint).
+    pub node: String,
+    /// Up axis in the parent space of `node` (glTF: `[0, 1, 0]`).
+    pub axis: [f64; 3],
+}
+
+/// Remove the frame-0 twist about `axis` of `node` from the named clips (rotation, and translation about the
+/// frame-0 position); returns the edited GLB bytes and a report with the heading removed per clip.
+pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String> {
+    let n = opts.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !(n > 0.0 && n.is_finite()) {
+        return Err("axis must be a non-zero vector".into());
+    }
+    let axis = [opts.axis[0] / n, opts.axis[1] / n, opts.axis[2] / n];
+    if opts.clips.is_empty() {
+        return Err("name at least one clip".into());
+    }
+    let glb = parse_glb(data)?;
+    let node = arr(&glb.doc, "nodes")
+        .iter()
+        .position(|nd| nd.get("name").and_then(Json::as_str) == Some(opts.node.as_str()))
+        .ok_or(format!("node '{}' not found", opts.node))?;
+    let mut out = data.to_vec();
+    let mut edited = std::collections::BTreeSet::new();
+    let mut clips = Vec::new();
+    let mut warnings = Vec::new();
+    let found = find_clips(&glb.doc, &opts.clips)?;
+    let foreign = foreign_outputs(&glb.doc, &found.iter().map(|(_, a)| *a).collect::<Vec<_>>());
+    for (want, anim) in found {
+        let samplers = arr(anim, "samplers");
+        let channel = |path: &str| {
+            arr(anim, "channels").iter().find(|c| {
+                let t = c.get("target");
+                index(t.and_then(|t| t.get("node"))) == Some(node)
+                    && t.and_then(|t| t.get("path")).and_then(Json::as_str) == Some(path)
+            })
+        };
+        let output_of = |c: &Json| -> Result<usize, String> {
+            let s = index(c.get("sampler"))
+                .and_then(|i| samplers.get(i))
+                .ok_or("channel without sampler")?;
+            if s.get("interpolation").and_then(Json::as_str) == Some("CUBICSPLINE") {
+                return Err(format!("{want}: CUBICSPLINE samplers are not supported"));
+            }
+            index(s.get("output")).ok_or_else(|| "sampler without output".to_string())
+        };
+        let Some(rot) = channel("rotation") else {
+            warnings.push(format!(
+                "{want}: no rotation channel on '{}', clip left untouched",
+                opts.node
+            ));
+            continue;
+        };
+        let rot_out = output_of(rot)?;
+        check_exclusive(
+            &glb,
+            &foreign,
+            rot_out,
+            &format!("{want}: {}.rotation", opts.node),
+            &mut warnings,
+        )?;
+        let acc = float_accessor(&glb, rot_out)?;
+        let mut q = read(&out, &acc);
+        let Some(q0) = q.first().cloned() else {
+            continue;
+        };
+        let tw = twist(&q0, &axis);
+        let inv = qconj(&tw);
+        let removed = qangle(&tw, &[0.0, 0.0, 0.0, 1.0]).to_degrees();
+        if edited.insert(rot_out) {
+            for qi in &mut q {
+                *qi = qnorm(&qmul(&inv, qi));
+            }
+            write(&mut out, &acc, &q);
+        }
+        if let Some(tr) = channel("translation") {
+            let tr_out = output_of(tr)?;
+            check_exclusive(
+                &glb,
+                &foreign,
+                tr_out,
+                &format!("{want}: {}.translation", opts.node),
+                &mut warnings,
+            )?;
+            if edited.insert(tr_out) {
+                let acc = float_accessor(&glb, tr_out)?;
+                let mut p = read(&out, &acc);
+                if let Some(p0) = p.first().cloned() {
+                    for pi in &mut p {
+                        let d: Vec<f64> = pi.iter().zip(&p0).map(|(a, b)| a - b).collect();
+                        let r = qrotate(&inv, &d);
+                        *pi = p0.iter().zip(&r).map(|(a, b)| a + b).collect();
+                    }
+                    write(&mut out, &acc, &p);
+                }
+            }
+        }
+        clips.push(Json::obj(vec![
+            ("clip".into(), Json::s(&want)),
+            (
+                "name".into(),
+                anim.get("name").cloned().unwrap_or(Json::Null),
+            ),
+            ("yaw_removed_deg".into(), Json::num(removed)),
+        ]));
+    }
+    let report = Json::obj(vec![
+        ("node".into(), Json::s(&opts.node)),
+        (
+            "axis".into(),
+            Json::Arr(axis.iter().map(|v| Json::num(*v)).collect()),
+        ),
+        ("clips".into(), Json::Arr(clips)),
+        (
+            "warnings".into(),
+            Json::Arr(warnings.iter().map(|s| Json::s(s)).collect()),
+        ),
+    ]);
+    Ok((out, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal GLB: one node "root", one clip "Rig|Walk" with rotation + translation channels (0.25 s apart).
+    fn glb(rot: &[[f32; 4]], tr: &[[f32; 3]]) -> Vec<u8> {
+        glb_with(rot, tr, "")
+    }
+
+    /// Same, plus extra animation objects appended to the `animations` array (each starting with a comma).
+    fn glb_with(rot: &[[f32; 4]], tr: &[[f32; 3]], extra: &str) -> Vec<u8> {
+        let times: Vec<f32> = (0..rot.len()).map(|i| i as f32 * 0.25).collect();
+        let mut bin = Vec::new();
+        for t in &times {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        let rot_off = bin.len();
+        for q in rot {
+            for v in q {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let tr_off = bin.len();
+        for p in tr {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let n = rot.len();
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"name":"root"}}],"skins":[{{"joints":[0]}}],
+"buffers":[{{"byteLength":{bl}}}],
+"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{t}}},{{"buffer":0,"byteOffset":{ro},"byteLength":{rl}}},{{"buffer":0,"byteOffset":{to},"byteLength":{tl}}}],
+"accessors":[{{"bufferView":0,"componentType":5126,"count":{n},"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":{n},"type":"VEC4"}},{{"bufferView":2,"componentType":5126,"count":{n},"type":"VEC3"}}],
+"animations":[{{"name":"Rig|Walk","samplers":[{{"input":0,"output":1}},{{"input":0,"output":2}}],
+"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}},{{"sampler":1,"target":{{"node":0,"path":"translation"}}}}]}}{extra}]}}"#,
+            bl = bin.len(),
+            t = n * 4,
+            ro = rot_off,
+            rl = n * 16,
+            to = tr_off,
+            tl = n * 12,
+        );
+        let mut j = json.into_bytes();
+        while j.len() % 4 != 0 {
+            j.push(b' ');
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let total = 12 + 8 + j.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\x00");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    fn yaw(deg: f32) -> [f32; 4] {
+        let h = deg.to_radians() / 2.0;
+        [0.0, h.sin(), 0.0, h.cos()]
+    }
+
+    fn samples(data: &[u8], acc: usize) -> Vec<Vec<f64>> {
+        let g = parse_glb(data).unwrap_or_else(|e| unreachable!("{e}"));
+        let a = float_accessor(&g, acc).unwrap_or_else(|e| unreachable!("{e}"));
+        read(data, &a)
+    }
+
+    #[test]
+    fn contract_reports_missing_clips_joints_and_static_rotation() {
+        let moving = glb(&[yaw(0.0), yaw(10.0), yaw(20.0)], &[[0.0; 3]; 3]);
+        let ok = ClipContract {
+            clips: vec!["Walk".into()],
+            bones: vec!["root".into()],
+            min_rot_bones: 1,
+        };
+        let (errors, report) = check_contract(&moving, &ok).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(report.get("valid").and_then(Json::as_bool), Some(true));
+        let bad = ClipContract {
+            clips: vec!["Walk".into(), "Run".into()],
+            bones: vec!["hand_r".into()],
+            min_rot_bones: 2,
+        };
+        let (errors, _) = check_contract(&moving, &bad).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        let still = glb(&[yaw(0.0); 3], &[[0.0; 3]; 3]);
+        let (errors, _) = check_contract(&still, &ok).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    fn ramp(n: usize) -> (Vec<[f32; 4]>, Vec<[f32; 3]>) {
+        let rot = (0..n).map(|i| yaw(i as f32 * 10.0)).collect();
+        let tr = (0..n).map(|i| [i as f32 * 0.1, 0.0, 0.0]).collect();
+        (rot, tr)
+    }
+
+    fn clip0(report: &Json, key: &str) -> f64 {
+        report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get(key).and_then(Json::as_f64))
+            .unwrap_or(f64::NAN)
+    }
+
+    #[test]
+    fn repair_spreads_the_seam_and_keeps_the_layout() {
+        // 9 keys, 0..2 s; fraction 0.5 puts 4 keys (1.25..2.0 s) in the window
+        let (rot, tr) = ramp(9);
+        let data = glb(&rot, &tr);
+        let opts = LoopRepair {
+            clips: vec!["Walk".into()],
+            fraction: 0.5,
+            translation: TranslationMode::Keep,
+        };
+        let (out, report) = repair_loops(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out.len(), data.len());
+        let g = parse_glb(&data).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            out[..g.bin_start],
+            data[..g.bin_start],
+            "JSON chunk must not change"
+        );
+        let (q, q_in) = (samples(&out, 1), samples(&data, 1));
+        assert!(qangle(&q[0], &q[8]) < 1e-5, "last key equals first");
+        for k in 0..=4 {
+            assert!(
+                qangle(&q[k], &q_in[k]) < 1e-6,
+                "key {k} before the window is untouched"
+            );
+        }
+        assert_eq!(samples(&out, 2), samples(&data, 2), "translation kept");
+        assert!((clip0(&report, "max_rotation_seam_deg_before") - 80.0).abs() < 1e-3);
+        assert!(clip0(&report, "max_rotation_step_deg_after") < 80.0);
+        let blend = LoopRepair {
+            translation: TranslationMode::Blend,
+            ..opts
+        };
+        let (out, _) = repair_loops(&data, &blend).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = samples(&out, 2);
+        assert!(
+            p[8][0].abs() < 1e-6,
+            "translation brought back to the start"
+        );
+        assert!(
+            (p[4][0] - 0.4).abs() < 1e-6,
+            "translation before the window untouched"
+        );
+    }
+
+    #[test]
+    fn closed_loop_is_left_byte_identical() {
+        let rot: Vec<[f32; 4]> = [0.0, 10.0, 20.0, 10.0, 0.0, -10.0, -20.0, -10.0, 0.0]
+            .iter()
+            .map(|d| yaw(*d))
+            .collect();
+        let data = glb(&rot, &[[0.0; 3]; 9]);
+        let opts = LoopRepair {
+            clips: vec!["Walk".into()],
+            fraction: 0.5,
+            translation: TranslationMode::Blend,
+        };
+        let (out, report) = repair_loops(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, data);
+        assert_eq!(clip0(&report, "channels_repaired"), 0.0);
+        assert_eq!(clip0(&report, "channels_already_closed"), 2.0);
+    }
+
+    #[test]
+    fn too_few_window_keys_are_reported_not_moved() {
+        let (rot, tr) = ramp(9);
+        let data = glb(&rot, &tr);
+        let opts = LoopRepair {
+            clips: vec!["Walk".into()],
+            fraction: 0.12, // 0.24 s: only the last key is in the window
+            translation: TranslationMode::Keep,
+        };
+        let (out, report) = repair_loops(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, data);
+        assert_eq!(clip0(&report, "channels_skipped"), 1.0);
+        let warnings = report
+            .get("warnings")
+            .and_then(Json::as_arr)
+            .map_or(0, Vec::len);
+        assert_eq!(warnings, 1);
+    }
+
+    #[test]
+    fn samples_shared_with_another_clip_are_refused() {
+        let (rot, tr) = ramp(9);
+        let other = r#",{"name":"Rig|Run","samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}"#;
+        let data = glb_with(&rot, &tr, other);
+        let opts = LoopRepair {
+            clips: vec!["Walk".into()],
+            fraction: 0.5,
+            translation: TranslationMode::Keep,
+        };
+        assert!(repair_loops(&data, &opts).is_err());
+        let both = LoopRepair {
+            clips: vec!["Walk".into(), "Run".into()],
+            ..opts
+        };
+        assert!(
+            repair_loops(&data, &both).is_ok(),
+            "editing both clips together is allowed"
+        );
+        let yaw0 = YawZero {
+            clips: vec!["Walk".into()],
+            node: "root".into(),
+            axis: [0.0, 1.0, 0.0],
+        };
+        assert!(rezero_yaw(&data, &yaw0).is_err());
+    }
+
+    #[test]
+    fn repair_rejects_unknown_clip_and_bad_fraction() {
+        let data = glb(&[yaw(0.0), yaw(5.0), yaw(9.0)], &[[0.0; 3]; 3]);
+        let mut o = LoopRepair {
+            clips: vec!["Run".into()],
+            fraction: 0.12,
+            translation: TranslationMode::Keep,
+        };
+        assert!(repair_loops(&data, &o).is_err());
+        o.clips = vec!["Walk".into()];
+        o.fraction = 0.9;
+        assert!(repair_loops(&data, &o).is_err());
+    }
+
+    #[test]
+    fn rezero_yaw_faces_forward_and_rotates_translation() {
+        let data = glb(
+            &[yaw(90.0), yaw(100.0), yaw(110.0)],
+            &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]],
+        );
+        let opts = YawZero {
+            clips: vec!["Walk".into()],
+            node: "root".into(),
+            axis: [0.0, 1.0, 0.0],
+        };
+        let (out, report) = rezero_yaw(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let q = samples(&out, 1);
+        assert!(qangle(&q[0], &[0.0, 0.0, 0.0, 1.0]) < 1e-5);
+        assert!((qangle(&q[2], &[0.0, 0.0, 0.0, 1.0]).to_degrees() - 20.0).abs() < 1e-3);
+        let p = samples(&out, 2);
+        // +Z travel turned by -90 degrees about +Y becomes -X travel
+        assert!(
+            (p[2][0] + 2.0).abs() < 1e-5 && p[2][2].abs() < 1e-5,
+            "{:?}",
+            p[2]
+        );
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64));
+        assert!((deg.unwrap_or(0.0) - 90.0).abs() < 1e-3);
+        let missing = YawZero {
+            node: "hips".into(),
+            ..opts
+        };
+        assert!(rezero_yaw(&data, &missing).is_err());
+    }
+}
