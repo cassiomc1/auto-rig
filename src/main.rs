@@ -39,7 +39,8 @@ USAGE:
   arp-clone validate <rig.json>
   arp-clone validate-glb <file.glb> [--lampiao] [--clips A,B] [--bones X,Y] [--min-rot-bones N]
                          [--quadruped] [--moving-groups name=j1+j2,...]
-  arp-clone repair-loop <in.glb> --clips A,B --out <out.glb> [--fraction 0.12] [--translation keep|blend]
+  arp-clone repair-loop <in.glb> --clips A,B --out <out.glb> [--fraction 0.12]
+                        [--translation keep|blend|keep-travel] [--up 0,1,0]
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone validate-psk <file.psk|file.psa> [--out FILE]
   arp-clone profile <profile-name> [--out FILE]
@@ -84,7 +85,10 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
     group to rotate in every required clip; --quadruped adds the four legs (front.l/front.r/hind.l/hind.r) found
     from the skin joint names, so a walk with a frozen leg fails. Exits 1 on any failure.
   repair-loop: spreads the end-to-start difference over the last --fraction of each channel (smoothstep), so a
-    repeated clip has no pop; translations are kept unless --translation blend (in-place clips).
+    repeated clip has no pop; translations are kept unless --translation blend (in-place clips) or keep-travel
+    (keeps the travel along the clip's horizontal velocity, closes the vertical bob and sideways drift: gallops).
+    A rotation seam above the largest key step is reported (a foot in contact in the window may slide), and one
+    above 3x that step as likely not a whole cycle (e.g. 1.5 strides).
   rezero-yaw: removes the frame-0 twist about --axis (parent space of --node) from rotation and
     translation of that node. Both rewrite only BIN floats (LINEAR/STEP); the JSON chunk is unchanged.
 ";
@@ -128,8 +132,9 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 21] = [
+const FLAG_LIKE: [&str; 22] = [
     "clips",
+    "up",
     "moving-groups",
     "bones",
     "min-rot-bones",
@@ -367,11 +372,12 @@ fn main() {
                     .flag("fraction")
                     .map_or(Ok(0.12), str::parse::<f64>)
                     .unwrap_or_else(|_| fail("--fraction must be a number"));
-                let translation = match args.flag("translation").unwrap_or("keep") {
-                    "keep" => arp_clone::glb_anim::TranslationMode::Keep,
-                    "blend" => arp_clone::glb_anim::TranslationMode::Blend,
-                    other => fail(&format!("--translation must be keep or blend, got {other}")),
-                };
+                let up = args.flag("up").map(parse_axis);
+                let translation = arp_clone::glb_anim::TranslationMode::parse(
+                    args.flag("translation").unwrap_or("keep"),
+                    up,
+                )
+                .unwrap_or_else(|e| fail(&e));
                 let opts = arp_clone::glb_anim::LoopRepair {
                     clips,
                     fraction,
