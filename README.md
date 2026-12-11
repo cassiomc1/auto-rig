@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
   <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-176%20Rust%20%2B%20254%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-180%20Rust%20%2B%20254%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -142,7 +142,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 176 tests: 163 unit + 13 end-to-end integration
+cargo test            # 180 tests: 165 unit + 15 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -225,12 +225,18 @@ Quadrupeds get the same pipeline as humanoids, headless and in Blender:
 - **Clips** — `validate-glb --quadruped` requires every leg to rotate in each required clip (a walk with a frozen
   leg fails even when the tail moves); `rezero-yaw --node root.x` measures heading against the root's rest
   rotation, so a root lying along the spine is not turned around.
+- **Gaits** — `repair-loop --translation keep-travel` closes a gallop's vertical bob and sideways drift while
+  keeping its forward travel (`keep` leaves the bob, `blend` pulls the travel back). Each leg's seam is spread
+  only over the end window, so the four-beat footfall order is kept (tested on a transverse gallop). The report
+  warns when a seam exceeds the largest key step (a hoof in contact in the window may slide) and when it exceeds
+  3x that step (the clip is likely not one whole cycle, e.g. 1.5 strides).
 
 ```bash
 arp-clone classify dog_points.json
 arp-clone fit-quadruped dog_points.json --out dog_fit.json
 arp-clone validate-glb dog.glb --clips Walk,Trot --quadruped
 arp-clone rezero-yaw dog.glb --clips Trot --node root.x --out dog_forward.glb
+arp-clone repair-loop horse.glb --clips Gallop --translation keep-travel --out horse_loop.glb
 blender --background --factory-startup --python-exit-code 1 --python tests/test_quadruped_host.py
 ```
 
@@ -290,7 +296,7 @@ binding pipeline automatically.
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
 | `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N] [--quadruped] [--moving-groups name=j1+j2,...]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`, `moving_groups`, `quadruped`) | Clip contract: required clips and skin joints, at least N joints whose rotation changes in each required clip, and at least one rotating joint per group (`--quadruped`: one group per leg) |
-| `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); closed loops stay byte-identical; rewrites only BIN floats |
+| `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend\|keep-travel] [--up 0,1,0]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); `keep-travel` closes only the non-travel part of translation seams; warns on seams above the largest key step or 3x it (not a whole cycle); closed loops stay byte-identical; rewrites only BIN floats |
 | `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |
 
 ```bash
@@ -309,7 +315,8 @@ samplers with float outputs, leave the JSON chunk byte-identical, and report
 instead of changing them (`rezero-yaw` then leaves the whole clip untouched, so
 rotation and translation stay consistent). `repair-loop` keeps translations by
 default, because blending a travelling root back to its start would pull the
-character back. Accessors are bounds-checked and must have the component count
+character back; `keep-travel` keeps the travel along the clip's horizontal
+velocity and closes the rest. Accessors are bounds-checked and must have the component count
 of their channel (`VEC4` rotation, `VEC3` translation/scale), so a corrupt file
 is an error, never a crash.
 
