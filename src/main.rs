@@ -46,7 +46,7 @@ USAGE:
   arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
   arp-clone fingers <points.json> [--voxel F] [--origin x,y,z]
-  arp-clone facial <rig.json> [--mode BONES|SHAPE_KEYS|MIXED] [--out FILE]
+  arp-clone facial <rig.json> [--mode BONES|SHAPE_KEYS|MIXED] [--face face-shapes.json] [--out FILE]
   arp-clone remap --preset <mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4> [--out FILE]
   arp-clone remap <source_bones.json> [--target <target_bones.json>] [--strip-prefix P] [--out FILE]
   arp-clone export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
@@ -56,6 +56,7 @@ USAGE:
   arp-clone audit-animation <clip.json> [--out FILE]
   arp-clone fabrik <chain.json> [--out FILE]
   arp-clone bind-geodesic <mesh.json> [--out FILE]
+  arp-clone face-shapes <face.json> [--out FILE]
   arp-clone classify <points.json> [--out FILE]
   arp-clone fit-quadruped <points.json> [--preset dog|horse] [--out FILE]
   arp-clone skeletonize <points.json> [--voxel F] [--out FILE]
@@ -77,6 +78,11 @@ JSON INPUTS (new headless tools):
   fit-quadruped: [[x,y,z],...] mesh surface points (+Z up, any heading, dense); finds the four paws and fits the
     dog or horse template. Prints {rig (facing -Y), measure, origin, heading_deg, paw_error}: place the rig on
     the mesh with world = origin + Rz(heading_deg) * rig.
+  face-shapes: {vertices:[[x,y,z],...], triangles:[[a,b,c],...], head?:{head:[x,y,z],tail:[x,y,z]},
+    parts?:{upper_teeth,lower_teeth,interior:[i,...]}, keys?:[name,...], jaw_degrees?:11}; -Y front, +Z up.
+    Finds the mouth, chin, jaw hinge and brow from depth rays; prints {found, landmarks (with the lip seam),
+    mouth_closed, keys:{name:[[vertex,dx,dy,dz],...]}, bones:{name:{head,tail}}, report}. Exits 1 with no face.
+    `facial <rig.json> --face <that output>` places the facial bones on the found landmarks.
   audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
 
 GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Walk):
@@ -132,8 +138,9 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 22] = [
+const FLAG_LIKE: [&str; 23] = [
     "clips",
+    "face",
     "up",
     "moving-groups",
     "bones",
@@ -423,20 +430,71 @@ fn main() {
                 mode: mode.clone(),
                 features: rig.facial.features.clone(),
             };
-            let bones = facial::derive_facial_bones(&rig, &settings);
+            let mut bones = facial::derive_facial_bones(&rig, &settings);
             let shape_keys = facial::facial_shape_keys(&settings);
-            let out = Json::obj(vec![
-                ("mode".into(), Json::s(&mode)),
-                ("bone_count".into(), Json::num(bones.len() as f64)),
+            let mut out = vec![
+                ("mode".to_string(), Json::s(&mode)),
+                ("bone_count".to_string(), Json::num(bones.len() as f64)),
                 (
-                    "bones".into(),
+                    "bones".to_string(),
                     Json::Arr(bones.iter().map(|b| Json::s(&b.name)).collect()),
                 ),
                 (
-                    "shape_keys".into(),
+                    "shape_keys".to_string(),
                     Json::Arr(shape_keys.iter().map(|s| Json::s(s)).collect()),
                 ),
-            ]);
+            ];
+            if let Some(face_path) = args.flag("face") {
+                // place the bones the face landmarks locate; the rest keep the head-bone layout
+                let face = arp_clone::json::parse(&read_file(face_path))
+                    .unwrap_or_else(|e| fail(&format!("{face_path}: {e}")));
+                let places = face.get("bones").and_then(Json::as_obj).unwrap_or_else(|| {
+                    fail(&format!(
+                        "{face_path}: no \"bones\" (is it face-shapes output with found=true?)"
+                    ))
+                });
+                let mut fitted = Vec::new();
+                for b in bones.iter_mut() {
+                    let Some((_, p)) = places.iter().find(|(n, _)| *n == b.name) else {
+                        continue;
+                    };
+                    let read = |k: &str| -> Option<Vec3> {
+                        let a = p.get(k)?.as_arr()?;
+                        Some(Vec3::new(
+                            a.first()?.as_f64()? as f32,
+                            a.get(1)?.as_f64()? as f32,
+                            a.get(2)?.as_f64()? as f32,
+                        ))
+                    };
+                    if let (Some(h), Some(t)) = (read("head"), read("tail")) {
+                        b.head = h;
+                        b.tail = t;
+                        fitted.push(Json::s(&b.name));
+                    }
+                }
+                let place = |p: Vec3| {
+                    Json::Arr(p.to_array().iter().map(|x| Json::num(*x as f64)).collect())
+                };
+                out.push(("fitted".to_string(), Json::Arr(fitted)));
+                out.push((
+                    "placements".to_string(),
+                    Json::obj(
+                        bones
+                            .iter()
+                            .map(|b| {
+                                (
+                                    b.name.clone(),
+                                    Json::obj(vec![
+                                        ("head".into(), place(b.head)),
+                                        ("tail".into(), place(b.tail)),
+                                    ]),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            let out = Json::obj(out);
             emit(&arp_clone::json::stringify(&out), args.flag("out"));
         }
         "remap" => {
@@ -706,6 +764,21 @@ fn main() {
                 args.flag("out"),
             );
             if report.score < 100 {
+                exit(1);
+            }
+        }
+        "face-shapes" => {
+            let path = args.pos(
+                0,
+                "face JSON path ({vertices, triangles, head?, parts?, keys?, jaw_degrees?})",
+            );
+            let input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let result = arp_clone::face::face_shapes_json(&input).unwrap_or_else(|e| fail(&e));
+            emit(
+                &arp_clone::json::stringify_compact(&result),
+                args.flag("out"),
+            );
+            if result.get("found").and_then(Json::as_bool) != Some(true) {
                 exit(1);
             }
         }

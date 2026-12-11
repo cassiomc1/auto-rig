@@ -93,6 +93,7 @@ args = ["mcp"]
 | `audit_animation` | Audit sampled positions/quaternions, loop endpoints, and velocity seams without modifying the clip. |
 | `solve_fabrik` | Solve a single fixed-root IK chain with constant segment lengths and explicit convergence reporting. |
 | `bind_geodesic` | Bind weights using Dijkstra distances on supplied surface edges, reporting unseeded components rather than bridging them. |
+| `face_shapes` | Find a head's mouth, chin, jaw hinge and brow with depth rays and return sparse offsets for `jaw_open`, `viseme_aa/ih/ou/ee/oh`, `mouth_smile`, `mouth_pout`, `chin_raise`, `brow_raise/lower`, plus facial bone placements; `found: false` with a reason when there is no face, `mouth_closed` when the lips are one surface. |
 | `evaluate_skinning` | SkinTokens-style metrics on raw data: active support (R_z / R_m at weight ≥ 0.1), voxel bone containment, LBS edge stretch under per-joint test poses, skeleton Chamfer J2J/J2B/B2B. |
 | `simulate_spring_chain` | Spring-bone chain with sphere/capsule colliders (static or per-frame), pre-roll, and loop seam blending; returns per-frame positions, contacts, and residual penetration. |
 | `export_skeleton_psk` | Write an Unreal ActorX `.psk` (UE5 mannequin names, ×100) from a rig, with an optional bound mesh and a rest-pose `.psa`. |
