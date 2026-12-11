@@ -104,6 +104,7 @@ fn float_accessor(glb: &Glb, idx: usize, want: usize) -> Result<FloatAccessor, S
         Some("SCALAR") => 1,
         Some("VEC3") => 3,
         Some("VEC4") => 4,
+        Some("MAT4") => 16,
         other => return Err(format!("accessor {idx} has unsupported type {other:?}")),
     };
     if comps != want {
@@ -1113,6 +1114,392 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
         ),
     ]);
     Ok((out, report))
+}
+
+// ---------------------------------------------------------------- sampled skinning (clip poses)
+
+/// Row-major 4x4 matrix in f64.
+type M4 = [f64; 16];
+
+const IDENTITY4: M4 = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn m4_mul(a: &M4, b: &M4) -> M4 {
+    let mut o = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            o[r * 4 + c] = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+        }
+    }
+    o
+}
+
+/// Inverse of an affine matrix (last row 0 0 0 1); `None` when singular.
+fn m4_affine_inverse(m: &M4) -> Option<M4> {
+    let a = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+    let det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6])
+        + a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if det.abs() < 1e-18 || !det.is_finite() {
+        return None;
+    }
+    let inv = [
+        (a[4] * a[8] - a[5] * a[7]) / det,
+        (a[2] * a[7] - a[1] * a[8]) / det,
+        (a[1] * a[5] - a[2] * a[4]) / det,
+        (a[5] * a[6] - a[3] * a[8]) / det,
+        (a[0] * a[8] - a[2] * a[6]) / det,
+        (a[2] * a[3] - a[0] * a[5]) / det,
+        (a[3] * a[7] - a[4] * a[6]) / det,
+        (a[1] * a[6] - a[0] * a[7]) / det,
+        (a[0] * a[4] - a[1] * a[3]) / det,
+    ];
+    let t = [m[3], m[7], m[11]];
+    let mut o = IDENTITY4;
+    for r in 0..3 {
+        for c in 0..3 {
+            o[r * 4 + c] = inv[r * 3 + c];
+        }
+        o[r * 4 + 3] = -(inv[r * 3] * t[0] + inv[r * 3 + 1] * t[1] + inv[r * 3 + 2] * t[2]);
+    }
+    Some(o)
+}
+
+fn trs(t: &[f64], r: &[f64], s: &[f64]) -> M4 {
+    let q = qnorm(r);
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let rot = [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ];
+    [
+        rot[0] * s[0],
+        rot[1] * s[1],
+        rot[2] * s[2],
+        t[0],
+        rot[3] * s[0],
+        rot[4] * s[1],
+        rot[5] * s[2],
+        t[1],
+        rot[6] * s[0],
+        rot[7] * s[1],
+        rot[8] * s[2],
+        t[2],
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+/// Column-major glTF matrix to row-major.
+fn from_column_major(m: &[f64]) -> M4 {
+    let mut o = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[r * 4 + c] = m[c * 4 + r];
+        }
+    }
+    o
+}
+
+struct Channel {
+    node: usize,
+    path: String,
+    times: Vec<f64>,
+    values: Vec<Vec<f64>>,
+    interpolation: String,
+}
+
+impl Channel {
+    fn sample(&self, t: f64) -> Vec<f64> {
+        let k = self.times.len();
+        let cubic = self.interpolation == "CUBICSPLINE";
+        let value = |i: usize| -> Vec<f64> {
+            if cubic {
+                self.values[3 * i + 1].clone()
+            } else {
+                self.values[i].clone()
+            }
+        };
+        let rotation = self.path == "rotation";
+        let finish = |v: Vec<f64>| if rotation { qnorm(&v) } else { v };
+        if t <= self.times[0] {
+            return finish(value(0));
+        }
+        if t >= self.times[k - 1] {
+            return finish(value(k - 1));
+        }
+        let i = self.times.partition_point(|&x| x <= t).saturating_sub(1);
+        let (t0, t1) = (self.times[i], self.times[i + 1]);
+        let dt = t1 - t0;
+        let u = if dt > 0.0 { (t - t0) / dt } else { 0.0 };
+        match self.interpolation.as_str() {
+            "STEP" => finish(value(i)),
+            "CUBICSPLINE" => {
+                let (p0, m0) = (&self.values[3 * i + 1], &self.values[3 * i + 2]);
+                let (p1, m1) = (&self.values[3 * (i + 1) + 1], &self.values[3 * (i + 1)]);
+                let (u2, u3) = (u * u, u * u * u);
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = u3 - u2;
+                finish(
+                    (0..p0.len())
+                        .map(|c| h00 * p0[c] + h10 * dt * m0[c] + h01 * p1[c] + h11 * dt * m1[c])
+                        .collect(),
+                )
+            }
+            _ if rotation => qslerp(&value(i), &value(i + 1), u),
+            _ => {
+                let (a, b) = (value(i), value(i + 1));
+                a.iter().zip(&b).map(|(x, y)| x + (y - x) * u).collect()
+            }
+        }
+    }
+}
+
+/// Skinning transforms of one clip, sampled at its key times.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipFrames {
+    pub clip: String,
+    /// Distinct key times in the clip.
+    pub key_times: usize,
+    /// Sampled times (all key times, or an even pick of `max_frames`).
+    pub times: Vec<f64>,
+    pub joints: Vec<String>,
+    /// Per sampled time and joint: the row-major matrix that takes a bind-pose point (glTF world) to its posed place.
+    pub deltas: Vec<Vec<[f64; 16]>>,
+    /// True when the skin's inverse bind matrices were used; otherwise the nodes' rest pose is the bind pose.
+    pub inverse_bind: bool,
+    /// Bind-pose position of each joint (glTF world).
+    pub heads: Vec<[f64; 3]>,
+}
+
+/// Sample the skinning transforms of `clip` (first skin of the GLB) at its key times, at most `max_frames` of them
+/// (evenly picked, first and last kept). A joint's transform is its global matrix at that time times its inverse
+/// bind matrix, or times the inverse of its rest global matrix when the skin has none. Bind space is glTF world.
+pub fn sample_clip(data: &[u8], clip: &str, max_frames: usize) -> Result<ClipFrames, String> {
+    let glb = parse_glb(data)?;
+    let doc = &glb.doc;
+    let nodes = arr(doc, "nodes");
+    let skin = arr(doc, "skins")
+        .first()
+        .ok_or("the GLB has no skin (export the skeleton with a skin)")?;
+    let joints: Vec<usize> = arr(skin, "joints")
+        .iter()
+        .map(|j| index(Some(j)).filter(|&i| i < nodes.len()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("skin joint index out of range")?;
+    if joints.is_empty() {
+        return Err("the skin has no joints".into());
+    }
+    let mut parent = vec![None; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for c in arr(n, "children") {
+            if let Some(c) = index(Some(c)).filter(|&c| c < nodes.len()) {
+                parent[c] = Some(i);
+            }
+        }
+    }
+    let nums = |n: &Json, key: &str, len: usize| -> Option<Vec<f64>> {
+        n.get(key)
+            .and_then(Json::as_arr)
+            .map(|a| a.iter().filter_map(Json::as_f64).collect::<Vec<_>>())
+            .filter(|v| v.len() == len)
+    };
+    let (_, anim) = find_clips(doc, &[clip.to_string()])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("clip '{clip}' not found in the GLB"))?;
+    let samplers = arr(anim, "samplers");
+    let mut channels = Vec::new();
+    for ch in arr(anim, "channels") {
+        let Some(target) = ch.get("target") else {
+            continue;
+        };
+        let path = target.get("path").and_then(Json::as_str).unwrap_or("");
+        if !matches!(path, "translation" | "rotation" | "scale") {
+            continue;
+        }
+        let Some(node) = index(target.get("node")).filter(|&n| n < nodes.len()) else {
+            continue;
+        };
+        if nodes[node].get("matrix").is_some() {
+            return Err(format!(
+                "node '{}' is animated but stored as a matrix (not supported)",
+                node_name(doc, Some(node))
+            ));
+        }
+        let sampler = index(ch.get("sampler"))
+            .and_then(|i| samplers.get(i))
+            .ok_or("animation channel without a sampler")?;
+        let input = index(sampler.get("input")).ok_or("sampler without input")?;
+        let output = index(sampler.get("output")).ok_or("sampler without output")?;
+        let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?)
+            .into_iter()
+            .map(|v| v[0])
+            .collect();
+        let values = read(data, &float_accessor(&glb, output, comps_for(path))?);
+        let interpolation = sampler
+            .get("interpolation")
+            .and_then(Json::as_str)
+            .unwrap_or("LINEAR")
+            .to_string();
+        let per = if interpolation == "CUBICSPLINE" { 3 } else { 1 };
+        if times.is_empty() || values.len() != per * times.len() {
+            return Err(format!("clip '{clip}': sampler keys and values disagree"));
+        }
+        channels.push(Channel {
+            node,
+            path: path.to_string(),
+            times,
+            values,
+            interpolation,
+        });
+    }
+    if channels.is_empty() {
+        return Err(format!("clip '{clip}' moves no node"));
+    }
+    let mut all: Vec<f64> = channels
+        .iter()
+        .flat_map(|c| c.times.iter().copied())
+        .collect();
+    all.sort_by(f64::total_cmp);
+    all.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let key_times = all.len();
+    let times: Vec<f64> = if max_frames == 0 || key_times <= max_frames {
+        all
+    } else if max_frames == 1 {
+        vec![all[0]]
+    } else {
+        (0..max_frames)
+            .map(|i| all[(i * (key_times - 1) + (max_frames - 1) / 2) / (max_frames - 1)])
+            .collect()
+    };
+    let rest_local: Vec<M4> = nodes
+        .iter()
+        .map(|n| match nums(n, "matrix", 16) {
+            Some(m) => from_column_major(&m),
+            None => trs(
+                &nums(n, "translation", 3).unwrap_or(vec![0.0; 3]),
+                &nums(n, "rotation", 4).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]),
+                &nums(n, "scale", 3).unwrap_or(vec![1.0; 3]),
+            ),
+        })
+        .collect();
+    let globals = |local: &[M4]| -> Result<Vec<M4>, String> {
+        let mut g: Vec<Option<M4>> = vec![None; local.len()];
+        for start in 0..local.len() {
+            let mut chain = vec![start];
+            while let Some(p) = parent[*chain.last().unwrap_or(&start)] {
+                if g[p].is_some() {
+                    break;
+                }
+                if chain.len() > local.len() {
+                    return Err("node hierarchy has a cycle".into());
+                }
+                chain.push(p);
+            }
+            for &n in chain.iter().rev() {
+                if g[n].is_some() {
+                    continue;
+                }
+                g[n] = Some(match parent[n].and_then(|p| g[p]) {
+                    Some(pm) => m4_mul(&pm, &local[n]),
+                    None => local[n],
+                });
+            }
+        }
+        Ok(g.into_iter().map(|m| m.unwrap_or(IDENTITY4)).collect())
+    };
+    let rest_global = globals(&rest_local)?;
+    let bind: Vec<M4> = match index(skin.get("inverseBindMatrices")) {
+        Some(acc) => {
+            let mats = read(data, &float_accessor(&glb, acc, 16)?);
+            if mats.len() != joints.len() {
+                return Err("inverse bind matrices do not match the joints".into());
+            }
+            mats.iter().map(|m| from_column_major(m)).collect()
+        }
+        None => joints
+            .iter()
+            .map(|&j| {
+                m4_affine_inverse(&rest_global[j]).ok_or_else(|| {
+                    format!(
+                        "joint '{}' has a singular rest matrix",
+                        node_name(doc, Some(j))
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let mut deltas = Vec::with_capacity(times.len());
+    for &t in &times {
+        let mut trs_now: Vec<Option<[Vec<f64>; 3]>> = nodes
+            .iter()
+            .map(|n| {
+                if n.get("matrix").is_some() {
+                    None
+                } else {
+                    Some([
+                        nums(n, "translation", 3).unwrap_or(vec![0.0; 3]),
+                        nums(n, "rotation", 4).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]),
+                        nums(n, "scale", 3).unwrap_or(vec![1.0; 3]),
+                    ])
+                }
+            })
+            .collect();
+        for ch in &channels {
+            if let Some(Some(parts)) = trs_now.get_mut(ch.node) {
+                let k = match ch.path.as_str() {
+                    "translation" => 0,
+                    "rotation" => 1,
+                    _ => 2,
+                };
+                parts[k] = ch.sample(t);
+            }
+        }
+        let local: Vec<M4> = trs_now
+            .iter()
+            .zip(&rest_local)
+            .map(|(p, rest)| match p {
+                Some([t, r, s]) => trs(t, r, s),
+                None => *rest,
+            })
+            .collect();
+        let g = globals(&local)?;
+        deltas.push(
+            joints
+                .iter()
+                .zip(&bind)
+                .map(|(&j, b)| m4_mul(&g[j], b))
+                .collect(),
+        );
+    }
+    let heads = bind
+        .iter()
+        .map(|b| {
+            let w = m4_affine_inverse(b).unwrap_or(IDENTITY4);
+            [w[3], w[7], w[11]]
+        })
+        .collect();
+    Ok(ClipFrames {
+        heads,
+        clip: clip.to_string(),
+        key_times,
+        times,
+        joints: joints.iter().map(|&j| node_name(doc, Some(j))).collect(),
+        deltas,
+        inverse_bind: index(skin.get("inverseBindMatrices")).is_some(),
+    })
 }
 
 #[cfg(test)]

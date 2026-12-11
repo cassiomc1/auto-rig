@@ -57,6 +57,12 @@ USAGE:
   arp-clone fabrik <chain.json> [--out FILE]
   arp-clone bind-geodesic <mesh.json> [--out FILE]
   arp-clone face-shapes <face.json> [--out FILE]
+  arp-clone transfer-weights <garment.json> [--out FILE]
+  arp-clone clothing-stress <garment.json> [--glb anim.glb --clip NAME] [--out FILE]
+  arp-clone fit-clothing <garment.json> [--out FILE]
+  arp-clone cull-hidden <covers.json> [--out FILE]
+  arp-clone inside-mesh <query.json> [--out FILE]
+  arp-clone pose-from-points <points.json> [--glb rig.glb --glb-out out.glb] [--clip NAME] [--out FILE]
   arp-clone classify <points.json> [--out FILE]
   arp-clone fit-quadruped <points.json> [--preset dog|horse] [--out FILE]
   arp-clone skeletonize <points.json> [--voxel F] [--out FILE]
@@ -83,6 +89,24 @@ JSON INPUTS (new headless tools):
     Finds the mouth, chin, jaw hinge and brow from depth rays; prints {found, landmarks (with the lip seam),
     mouth_closed, keys:{name:[[vertex,dx,dy,dz],...]}, bones:{name:{head,tail}}, report}. Exits 1 with no face.
     `facial <rig.json> --face <that output>` places the facial bones on the found landmarks.
+  transfer-weights: {body:{positions,triangles}, body_weights:[[[bone,w],...],...], cloth:{positions,triangles},
+    max_normal_angle?:30, max_distance?:(5% of body size), max_influences?:4}. Each garment vertex blends the
+    weights of the body triangle under it when the normals agree; the rest are filled over the garment surface
+    (biharmonic). {cloth, mode:strap, bone_chain:[names], bones} blends the chain's first and last bone instead.
+  clothing-stress: {body, body_weights, cloth, cloth_weights, bones:[{name,parent?,head,tail}], angle?:45,
+    max_fraction?:0.002, depth_tolerance?, poses?:[{bone,axis,angle_deg}]}, or garments:[{name,positions,
+    triangles,weights,over?:[names]}] for layers; glb_path + clip (max_frames?:24, convert?:auto|y_to_z|none) add frames.
+    Bends each joint that moves the garments by +/-angle and counts vertices that newly enter the body or the
+    garment under them (max and p99 depth) and triangles that newly cross. Exits 1 on fail.
+  fit-clothing: {body, cloth | garments:[{name,positions,triangles,mode?:cloth|rigid,over?}], gap_ratio?:0.0015,
+    radius_ratio?:0.02, sweeps?:8}. Pushes garments out of the body (and the garments under them) with a smooth
+    fade; prints new positions. Exits 1 when a vertex is left inside.
+  cull-hidden: {body, body_weights?, covers:[{positions,triangles,weights?,double_sided?}], bones?, angle?:45,
+    max_distance?:(4% of body size), cone?:35}. Body faces hidden by the garments at rest and in every test pose.
+  inside-mesh: {mesh:{positions,triangles}, points:[[x,y,z],...]}: generalized winding number (open meshes too).
+  pose-from-points: {bones:[{name,parent?,head,tail,roll?}], frames:[{point:[x,y,z],...}], map?:{point:bone or
+    bone:tail}, fps?:30, up?:z|y, smooth?:0.3, max_step?:0, scale?}. Prints pose-bone rotations (x,y,z,w),
+    the root translation and the residual; --glb/--glb-out add the motion to a rig GLB as clip --clip (points).
   audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
 
 GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Walk):
@@ -138,8 +162,11 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 23] = [
+const FLAG_LIKE: [&str; 26] = [
     "clips",
+    "glb",
+    "glb-out",
+    "clip",
     "face",
     "up",
     "moving-groups",
@@ -781,6 +808,57 @@ fn main() {
             if result.get("found").and_then(Json::as_bool) != Some(true) {
                 exit(1);
             }
+        }
+        "transfer-weights" | "clothing-stress" | "cull-hidden" | "inside-mesh" | "fit-clothing" => {
+            let path = args.pos(0, "input JSON path");
+            let mut input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            if command == "clothing-stress" {
+                if let Json::Obj(pairs) = &mut input {
+                    for (flag, key) in [("glb", "glb_path"), ("clip", "clip")] {
+                        if let Some(v) = args.flag(flag) {
+                            pairs.retain(|(k, _)| k != key);
+                            pairs.push((key.to_string(), Json::s(v)));
+                        }
+                    }
+                }
+            }
+            let result = match command.as_str() {
+                "transfer-weights" => arp_clone::clothing::transfer_weights_surface_json(&input),
+                "clothing-stress" => arp_clone::clothing::clothing_stress_json(&input),
+                "cull-hidden" => arp_clone::clothing::cull_hidden_faces_json(&input),
+                "fit-clothing" => arp_clone::garment_fit::fit_clothing_json(&input),
+                _ => arp_clone::surface::inside_mesh_json(&input),
+            }
+            .unwrap_or_else(|e| fail(&e));
+            emit(
+                &arp_clone::json::stringify_compact(&result),
+                args.flag("out"),
+            );
+            if result.get("pass").and_then(Json::as_bool) == Some(false) {
+                exit(1);
+            }
+        }
+        "pose-from-points" => {
+            let path = args.pos(0, "points JSON path");
+            let mut input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            if let Json::Obj(pairs) = &mut input {
+                for (flag, key) in [
+                    ("glb", "glb_path"),
+                    ("glb-out", "out_path"),
+                    ("clip", "clip"),
+                ] {
+                    if let Some(v) = args.flag(flag) {
+                        pairs.retain(|(k, _)| k != key);
+                        pairs.push((key.to_string(), Json::s(v)));
+                    }
+                }
+            }
+            let result =
+                arp_clone::pose_points::pose_from_points_json(&input).unwrap_or_else(|e| fail(&e));
+            emit(
+                &arp_clone::json::stringify_compact(&result),
+                args.flag("out"),
+            );
         }
         "audit-animation" | "fabrik" | "bind-geodesic" => {
             let path = args.pos(0, "input JSON path");

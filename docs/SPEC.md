@@ -495,6 +495,53 @@ Limbs** (serialized in the `RigDef` JSON `limbs` list).
 - **Finalization (core):** `clean` → `limit_total(4)` (mandatory for
   Unity/UE/Godot/lampiao) → `normalize`, preserving locked
   vertex groups (`lock_weight`) [D1, D3].
+- **Clothing (core + host, no AI):** re-implemented from the published
+  description of rigfit's CPU stages (weilueluo/rigfit `docs/reference.md`).
+  `clothing::transfer_weights_surface` gives each garment vertex the
+  barycentric blend of the body triangle under its closest point, accepted
+  only within 30° of the garment normal (a BVH search filtered per
+  triangle). An inner surface (its normal ray meets the body and then the
+  garment again, like the inside of a thick sleeve) is gated with the
+  flipped normal, so it takes the skin it covers; this is our addition. The
+  rest is filled with a cotangent biharmonic solve over the garment
+  (minimum of `xᵀ L M⁻¹ L x`, lumped area mass; a banded Cholesky in reverse
+  Cuthill-McKee order factored once for all bones, or Jacobi-preconditioned
+  conjugate gradient when the band would exceed 25 M entries), clamped to
+  0..1, then the C0-continuous 4-influence limit. `mode: "strap"` instead
+  blends the first and last bone of `bone_chain` by projection on the
+  segment between their heads (rigfit `docs/reference.md`, "Contact, weights
+  and visibility"). `clothing_stress` bends each joint that moves the
+  garments (their own bones and the body bones under them) by ±45°, or plays
+  up to 24 frames of a GLB clip (`glb_anim::sample_clip`: STEP, LINEAR with
+  slerp, CUBICSPLINE; inverse bind matrices when present; `convert` picks
+  Y-up to Z-up or none by how many joints land inside the body bounds), and
+  counts garment vertices that newly enter the body, by the generalized
+  winding number (`surface.rs`: signed solid angles, Van Oosterom and
+  Strackee 1983, with the dipole far field of Barill et al. 2018), so open
+  bodies work where `voxelize_solid` leaks, with max and p99 depth, and
+  garment triangles that newly cross a body triangle (exact segment-triangle
+  test in f64 with a scale-relative margin, BVH pair search), so a coarse
+  edge cutting a finger fails with no vertex inside. Garments may declare
+  `over` (lower layers; unknown names and cycles are errors); each is then
+  also checked against every garment under it: a vertex is under when the
+  closest point of the lower garment lies across its surface and is farther
+  from the body, a test that does not depend on normal orientation.
+  `garment_fit::fit_garments` pushes garments out of the body and lower
+  layers (fitted first): vertices inside or closer than half the gap
+  (0.15% of the body size, rigfit's `gap_ratio`) are pinned to the closest
+  body point plus the gap, the rest take a screened-Laplacian smooth
+  displacement that fades over 2% of the body size, coincident vertices are
+  welded, and detection repeats up to 8 times. Rigid parts move by one
+  translation of at most 6% of their size. A result with more crossing
+  triangles than the input is discarded. This is a much simpler scheme than
+  rigfit's ARAP with one-sided constraints; there is no self-collision. `hidden_faces` keeps a body face
+  only when rays from four samples in a 35° cone all hit a garment within
+  4% of the body size at rest and in every test pose; single-sided
+  garments hide only from the side they face. The host's **Fit Clothing
+  Weights** and **Hide Body Under Clothes** (`clothing_ops.py`, a Python
+  mirror with `BVHTree`; the mask is a vertex group + Mask modifier, see-
+  through materials are skipped) are compared with the binary by the host
+  test.
 
 ---
 
@@ -537,6 +584,21 @@ Limbs** (serialized in the `RigDef` JSON `limbs` list).
   `Interactive Tweaks` (Euler mode) [D4].
 - **Multiple actions & root motion:** action batches, curve simplification
   (`Simplify Factor`), and root-motion transfer [D3, D4].
+- **Motion from joint points (no AI):** `pose_points::solve` (CLI
+  `pose-from-points`, MCP `pose_from_points`) reads 3D joint positions per
+  frame (a pose tracker, optical mocap as CSV) and recovers bone rotations
+  in closed form, parents first: the bone turns by the shortest arc that
+  aims its main child at the target, then twists about that direction by
+  `atan2(Σ a·(p⊥×q⊥), Σ p⊥·q⊥)` over the other targets (other children, or
+  the grandchild that shows a knee or elbow bend); a straight rest limb
+  uses its rest Z axis and the twist fades in with the bend, so it never
+  flips. Then hemisphere continuity, an optional per-frame rate limit and a
+  zero-phase exponential filter. The root gets a translation scaled by the
+  ratio of rest to target segment lengths. `add_glb_animation` writes the
+  result into a rig GLB as a clip (Z-up to Y-up, local rotations from the
+  GLB's own rest nodes). The read-out follows the closed-form step of
+  Ani4D (He, Vedaldi and Jiang, arXiv 2612.06393); its network is not part
+  of this.
 
 ---
 
