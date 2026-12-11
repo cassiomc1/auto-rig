@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
   <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-225%20Rust%20%2B%20286%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-227%20Rust%20%2B%20286%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -154,7 +154,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 225 tests: 206 unit + 19 end-to-end integration
+cargo test            # 227 tests: 208 unit + 19 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -310,7 +310,7 @@ binding pipeline automatically.
 | `face-shapes face.json` | `face_shapes` | Find the mouth, chin, jaw hinge and brow of a head mesh with depth rays and fill `jaw_open`, the visemes, smile, pout, chin and brow keys (sparse offsets) plus facial bone placements; reports a closed mouth and keys it cannot make. The Blender **Prepare Face** button does the same on the selected mesh and opens a closed mouth |
 | `transfer-weights garment.json` | `transfer_weights_surface` | Skin a garment from the body surface under it (normals within 30 degrees, so a sleeve takes no torso weight; the inside of a thick garment takes the skin it covers); loose hems are filled over the garment. The Blender **Fit Clothing Weights** button does the same on the selected garments |
 | `clothing-stress garment.json [--glb anim.glb --clip NAME]` | `clothing_stress` | Bend each joint that moves the garments +/-45 degrees (or play a GLB clip) and count vertices that go into the body or under a lower layer, and triangles that cross; exits 1 on a fail |
-| `fit-clothing garment.json` | `fit_clothing` | Push garments out of the body (and lower layers) with a 0.15% gap and a smooth fade; exits 1 when a vertex is left inside |
+| `fit-clothing garment.json` | `fit_clothing` | Push garments out of the body (and lower layers) with a 0.15% gap and a smooth fade; exits 1 when a vertex is left inside or under a lower layer |
 | `cull-hidden covers.json` | `cull_hidden_faces` | List the body faces the garments cover at rest and in the test poses (ray samples). The Blender **Hide Body Under Clothes** button masks them with a vertex group and a Mask modifier |
 | `inside-mesh query.json` | `inside_mesh` | Inside/outside by generalized winding number, open meshes included |
 | `pose-from-points points.json [--glb rig.glb --glb-out out.glb] [--clip NAME]` | `pose_from_points` | Joint positions per frame (trackers, mocap) to bone rotations, root translation and residual, smoothed; optionally written into a rig GLB as a clip |

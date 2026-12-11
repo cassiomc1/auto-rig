@@ -100,7 +100,7 @@ JSON INPUTS (new headless tools):
     garment under them (max and p99 depth) and triangles that newly cross. Exits 1 on fail.
   fit-clothing: {body, cloth | garments:[{name,positions,triangles,mode?:cloth|rigid,over?}], gap_ratio?:0.0015,
     radius_ratio?:0.02, sweeps?:8}. Pushes garments out of the body (and the garments under them) with a smooth
-    fade; prints new positions. Exits 1 when a vertex is left inside.
+    fade; prints new positions. Exits 1 when a vertex is left inside the body or under a lower layer.
   cull-hidden: {body, body_weights?, covers:[{positions,triangles,weights?,double_sided?}], bones?, angle?:45,
     max_distance?:(4% of body size), cone?:35}. Body faces hidden by the garments at rest and in every test pose.
   inside-mesh: {mesh:{positions,triangles}, points:[[x,y,z],...]}: generalized winding number (open meshes too).

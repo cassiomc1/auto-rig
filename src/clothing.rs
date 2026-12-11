@@ -542,6 +542,12 @@ fn is_inner_surface(
     let Some((_, t_body)) = body.ray_filtered(origin, n, max_distance, |_, _| true) else {
         return false;
     };
+    // The body hit must be the skin this vertex sits on, not another part
+    // across a gap (the torso seen from the inside of an arm sleeve).
+    let near = body.nearest(p).map_or(f32::INFINITY, |h| h.distance);
+    if t_body > 2.0 * near + 2.0 * eps {
+        return false;
+    }
     cloth
         .ray_filtered(origin, n, reach, |_, _| true)
         .is_some_and(|(_, t_cloth)| t_cloth > t_body)
@@ -2081,6 +2087,9 @@ pub fn clothing_stress_json(args: &Json) -> Result<Json, String> {
                 .iter()
                 .filter(|n| !joints.contains(n.as_str()))
                 .collect();
+            if weighted.is_empty() {
+                return Err("no vertex carries a weight: nothing follows the clip".into());
+            }
             if missing.len() == weighted.len() {
                 return Err(format!(
                     "no weighted bone is a joint of the GLB skin (weights name e.g. '{}')",
@@ -2406,6 +2415,50 @@ mod tests {
     }
 
     #[test]
+    fn a_shrug_sleeve_facing_the_torso_is_not_an_inner_surface() {
+        // Torso along X at y = 0 (r 0.1), arms at y = +/-0.2 (r 0.04); one
+        // garment mesh with a sleeve on each arm (r 0.05), no torso part.
+        let parts = [
+            (capped(-1.0, 1.0, 0.0, 0.0, 0.1, 40, 24), "torso"),
+            (capped(-1.0, 1.0, 0.2, 0.0, 0.04, 40, 16), "arm.l"),
+            (capped(-1.0, 1.0, -0.2, 0.0, 0.04, 40, 16), "arm.r"),
+        ];
+        let mut body = TriMesh {
+            positions: Vec::new(),
+            triangles: Vec::new(),
+        };
+        let mut bw = Vec::new();
+        for (m, bone) in &parts {
+            let base = body.positions.len();
+            body.positions.extend(&m.positions);
+            body.triangles.extend(
+                m.triangles
+                    .iter()
+                    .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+            );
+            bw.extend(m.positions.iter().map(|_| vec![(bone.to_string(), 1.0f32)]));
+        }
+        let mut shrug = tube(-0.6, 0.6, 0.2, 0.0, 0.05, 20, 16);
+        let right = tube(-0.6, 0.6, -0.2, 0.0, 0.05, 20, 16);
+        let base = shrug.positions.len();
+        shrug.positions.extend(&right.positions);
+        shrug.triangles.extend(
+            right
+                .triangles
+                .iter()
+                .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+        );
+        let r = transfer_weights_surface(&body, &bw, &shrug, &TransferOptions::default()).unwrap();
+        let torso = r
+            .weights
+            .iter()
+            .filter(|w| w.iter().any(|(n, v)| n == "torso" && *v > 0.01))
+            .count();
+        assert_eq!(torso, 0, "{} sleeve vertices took torso weight", torso);
+        assert_eq!(r.inner, 0);
+    }
+
+    #[test]
     fn a_strap_blends_its_first_and_last_bone() {
         let bones = arm_bones();
         let strap = tube(0.0, 1.0, 0.0, 0.0, 0.06, 10, 8);
@@ -2589,6 +2642,37 @@ mod tests {
         out.extend_from_slice(b"BIN\x00");
         out.extend_from_slice(&bin);
         out
+    }
+
+    #[test]
+    fn auto_convert_picks_the_axes_that_put_joints_in_the_body() {
+        // Move "lower" off the X axis: glTF (0, 0.5, 0) is rig (0, 0, 0.5).
+        let mut glb = one_bend_glb(Ibm::Missing);
+        let (from, to) = (br#""translation":[0.5,0,0]"#, br#""translation":[0,0.5,0]"#);
+        let at = glb.windows(from.len()).position(|w| w == from).unwrap();
+        glb[at..at + to.len()].copy_from_slice(to);
+        let boxed = |lo: Vec3, hi: Vec3| TriMesh {
+            positions: (0..8)
+                .map(|k| {
+                    Vec3::new(
+                        if k & 1 == 0 { lo.x } else { hi.x },
+                        if k & 2 == 0 { lo.y } else { hi.y },
+                        if k & 4 == 0 { lo.z } else { hi.z },
+                    )
+                })
+                .collect(),
+            triangles: vec![[0, 1, 2]],
+        };
+        let z_up_body = boxed(Vec3::new(-0.1, -0.1, 0.0), Vec3::new(0.1, 0.1, 0.6));
+        let y_up_body = boxed(Vec3::new(-0.1, 0.0, -0.1), Vec3::new(0.1, 0.6, 0.1));
+        let pick = |b: &TriMesh| {
+            clip_poses(&glb, "Bend", 0, ClipConvert::Auto, Some(b))
+                .unwrap()
+                .1
+                .convert
+        };
+        assert_eq!(pick(&z_up_body), ClipConvert::YToZ);
+        assert_eq!(pick(&y_up_body), ClipConvert::None);
     }
 
     #[test]

@@ -450,8 +450,8 @@ pub fn fit_garments(
     if body.triangles.is_empty() {
         return Err("body has no triangles".into());
     }
-    if !(opts.gap_ratio >= 0.0 && opts.gap_ratio < 0.1) {
-        return Err("gap_ratio must be in 0..0.1".into());
+    if !(opts.gap_ratio > 0.0 && opts.gap_ratio < 0.1) {
+        return Err("gap_ratio must be above 0 and below 0.1".into());
     }
     if !(opts.radius_ratio > 0.0 && opts.radius_ratio <= 1.0) {
         return Err("radius_ratio must be in (0, 1]".into());

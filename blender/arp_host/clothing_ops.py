@@ -293,6 +293,10 @@ def _is_inner_surface(body_bvh, cloth_bvh, p, n, max_distance, reach, eps):
     _loc, _n, tri, t_body = body_bvh.ray_cast(origin, n, max_distance)
     if tri is None:
         return False
+    # the body hit must be the skin this vertex sits on, not another part across a gap
+    near = body_bvh.find_nearest(p)[3]
+    if near is not None and t_body > 2.0 * near + 2.0 * eps:
+        return False
     _loc, _n, tri, t_cloth = cloth_bvh.ray_cast(origin, n, reach)
     return tri is not None and t_cloth > t_body
 
@@ -855,6 +859,6 @@ def hide_body_under_clothes(body, garments, pose_angle=POSE_ANGLE_DEG, test_pose
     mod = body.modifiers.get(MASK_NAME) or body.modifiers.new(MASK_NAME, "MASK")
     mod.vertex_group = HIDDEN_GROUP
     mod.invert_vertex_group = True
-    lines.append(f"{body.name}: {len(hidden)} of {len(tris)} faces hidden in {len(poses)} poses; "
+    lines.append(f"{body.name}: {len(hidden)} of {len(tris)} triangles hidden in {len(poses)} poses; "
                  f"{len(masked)} vertices masked ('{HIDDEN_GROUP}', modifier '{MASK_NAME}')")
     return lines

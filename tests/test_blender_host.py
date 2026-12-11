@@ -290,14 +290,19 @@ def check_clothing():
     sleeve.data.materials.append(bpy.data.materials.new("cloth_plain"))  # a default material is opaque
     # strap mode: the weights blend the chain's ends by position along it
     strap = _mesh_object("cloth_strap", *_tube(0.0, 1.0, 0.06, 10, 8))
-    clothing_ops.fit_clothing_weights(body, [strap], strap_chain=["upper", "lower"])
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    strap.select_set(True)
+    body.select_set(True)
+    bpy.context.view_layer.objects.active = body
+    op_result = bpy.ops.arpc.fit_clothing_weights(strap_bones="upper, lower")
     gu, gl = strap.vertex_groups.get("upper"), strap.vertex_groups.get("lower")
-    strap_ok = gu is not None and gl is not None
+    strap_ok = op_result == {"FINISHED"} and gu is not None and gl is not None
     for v in strap.data.vertices if strap_ok else []:
         want = min(max(v.co.x / 0.5, 0.0), 1.0)
         got = {strap.vertex_groups[g.group].name: g.weight for g in v.groups}
         strap_ok &= abs(got.get("lower", 0.0) - want) < 1e-4 and abs(got.get("upper", 0.0) - (1 - want)) < 1e-4
-    check(strap_ok, "clothing: strap mode blends the first and last bone")
+    check(strap_ok, "clothing: Strap Bones blends the first and last bone")
     bpy.data.objects.remove(strap)
     lines = clothing_ops.fit_clothing_weights(body, [sleeve])
     lower = sleeve.vertex_groups.get("lower")
