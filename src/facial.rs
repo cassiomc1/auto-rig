@@ -259,7 +259,13 @@ pub fn derive_facial_bones(rig: &RigDef, settings: &FacialSettings) -> Vec<Skele
 /// open "ah", spread "ee", rounded "oo", half-open "eh", rounded-open "oh". They match VRM 1.0's aa/ih/ou/ee/oh
 /// visemes and the keys lampiao's `lipsync` writes by default (with `jaw_open`), so a sculpted head can be
 /// driven from a voice recording and its English or Portuguese transcript without renaming.
-pub const VISEME_SHAPE_KEYS: [&str; 5] = ["viseme_aa", "viseme_ih", "viseme_ou", "viseme_ee", "viseme_oh"];
+pub const VISEME_SHAPE_KEYS: [&str; 5] = [
+    "viseme_aa",
+    "viseme_ih",
+    "viseme_ou",
+    "viseme_ee",
+    "viseme_oh",
+];
 
 /// Shape-key names for Shape-Keys / Mixed modes (hosts create the keys and
 /// TRANSFORMS drivers; corrective keys are keyed by relative bone angle).
@@ -352,7 +358,9 @@ mod tests {
             features: vec!["Eyes".into()],
             ..lips_only
         };
-        assert!(!facial_shape_keys(&eyes_only).iter().any(|k| k.starts_with("viseme_")));
+        assert!(!facial_shape_keys(&eyes_only)
+            .iter()
+            .any(|k| k.starts_with("viseme_")));
     }
 
     #[test]
