@@ -159,6 +159,64 @@ fn headless_features_cli_reports_audit_and_coverage_failures() {
 }
 
 #[test]
+fn face_shapes_cli_and_facial_fit() {
+    // a cube has no face: reported, not guessed, and the command fails
+    let cube = r#"{"vertices":[[0,0,0],[1,0,0],[1,0,1],[0,0,1],[0,1,0],[1,1,0],[1,1,1],[0,1,1]],
+        "triangles":[[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,4,5],[0,5,1],[3,2,6],[3,6,7],[1,5,6],[1,6,2],[0,3,7],[0,7,4]]}"#;
+    let (ok, text, _) = run_json_cli("face-shapes", cube, None).unwrap();
+    assert!(!ok);
+    let out = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(
+        out.get("found").and_then(|v| v.as_bool()),
+        Some(false),
+        "{text}"
+    );
+    // `facial --face` moves the bones the face output places and lists them
+    let dir = std::env::temp_dir().join(format!("arpc-face-fit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rig = dir.join("rig.json");
+    let face = dir.join("face.json");
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let made = std::process::Command::new(bin)
+        .args(["preset", "human", "--out"])
+        .arg(&rig)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    std::fs::write(
+        &face,
+        r#"{"found":true,"bones":{"jawbone.x":{"head":[0,0.01,1.6],"tail":[0,-0.08,1.5]}}}"#,
+    )
+    .unwrap();
+    let fit = std::process::Command::new(bin)
+        .arg("facial")
+        .arg(&rig)
+        .arg("--face")
+        .arg(&face)
+        .output()
+        .unwrap();
+    assert!(fit.status.success());
+    let out = arp_clone::json::parse(&String::from_utf8(fit.stdout).unwrap()).unwrap();
+    let fitted = out.get("fitted").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(fitted.len(), 1);
+    let jaw = out
+        .get("placements")
+        .and_then(|p| p.get("jawbone.x"))
+        .unwrap();
+    let head = jaw.get("head").and_then(|v| v.as_arr()).unwrap();
+    assert!((head[2].as_f64().unwrap() - 1.6).abs() < 1e-6);
+    // without --face the output is the plain bone list
+    let plain = std::process::Command::new(bin)
+        .arg("facial")
+        .arg(&rig)
+        .output()
+        .unwrap();
+    let out = arp_clone::json::parse(&String::from_utf8(plain.stdout).unwrap()).unwrap();
+    assert!(out.get("fitted").is_none() && out.get("bones").is_some());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn headless_features_mcp_stdio() {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -203,7 +261,12 @@ fn headless_features_mcp_stdio() {
         .unwrap()
         .as_arr()
         .unwrap();
-    for name in ["audit_animation", "solve_fabrik", "bind_geodesic"] {
+    for name in [
+        "audit_animation",
+        "solve_fabrik",
+        "bind_geodesic",
+        "face_shapes",
+    ] {
         assert!(tools
             .iter()
             .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name)));

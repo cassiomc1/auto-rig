@@ -556,6 +556,33 @@ Limbs** (serialized in the `RigDef` JSON `limbs` list).
   `chin_raise` (Chin), `tongue_out` (Tongue). The host creates them empty, to
   sculpt; lampiao's `lipsync` drives `jaw_open` + the visemes + blinks from a
   voice WAV and its English or Portuguese transcript, by these names.
+- **Generated face keys (no AI, no sculpting):** `face::face_shapes_json` (CLI
+  `face-shapes`, MCP `face_shapes`) casts depth rays at the head (`-Y` front)
+  and reads the centre-line profile: nose tip, the crease under it, upper lip,
+  lip line, lower lip, chin; above the nose, nose root and brow ridge. It
+  follows the lip crease sideways to the mouth corners and measures everything
+  in the face unit `F` (nose tip to chin height), so one set of numbers fits
+  any head. From those landmarks it fills `jaw_open` (a turn about a hinge in
+  front of the ears, lower lip and chin following, upper lip still), the five
+  visemes, `mouth_smile`, `mouth_pout`, `chin_raise` and, with a brow ridge,
+  `brow_raise/lower`, and places the jaw, lip, teeth, tongue and nose bones
+  (`facial rig.json --face out.json`). It reports instead of guessing: no
+  face → `found: false` and nothing generated; a fused lip line (common in
+  AI-generated heads) → `mouth_closed`; blinks and eye looks are never
+  generated (eyelids are not detected).
+- **Prepare Face (host):** `blender/arp_host/face_ops.py` is a Python mirror
+  of `src/face.rs` (the host never calls the binary; `face.rs` is the
+  reference and the host test checks both agree). It cuts a closed mouth
+  along the lip line, adds a mouth interior and teeth tagged in the
+  `arpc_face_part` attribute (weighted to `head.x` / `jawbone.x` when those
+  groups exist), fills only keys still equal to Basis unless told to
+  overwrite, optionally places the facial bones, and stores its report on
+  the object (`arpc_face_report`). It changes nothing below confidence 0.5
+  (a weak or lopsided lip crease), refuses to cut a mesh that already has
+  sculpted keys, and reports when the rig's jaw bone does not move the mesh.
+  Fitted bones are remembered on the armature (`arpc_face_bones`) and
+  re-applied by Match to Rig, which otherwise rebuilds the facial bones from
+  the preset layout.
 - **Shape Keys Tools (host):** guided `TRANSFORMS` driver creation and
   `Corrective Shape Keys` by relative bone angle [D1].
 
