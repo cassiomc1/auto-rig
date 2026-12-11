@@ -255,6 +255,18 @@ pub fn derive_facial_bones(rig: &RigDef, settings: &FacialSettings) -> Vec<Skele
     out
 }
 
+/// Vowel mouth shapes for lip sync (Lips feature, Shape-Keys / Mixed modes), in the order a, i, u, e, o:
+/// open "ah", spread "ee", rounded "oo", half-open "eh", rounded-open "oh". They match VRM 1.0's aa/ih/ou/ee/oh
+/// visemes and the keys lampiao's `lipsync` writes by default (with `jaw_open`), so a sculpted head can be
+/// driven from a voice recording and its English or Portuguese transcript without renaming.
+pub const VISEME_SHAPE_KEYS: [&str; 5] = [
+    "viseme_aa",
+    "viseme_ih",
+    "viseme_ou",
+    "viseme_ee",
+    "viseme_oh",
+];
+
 /// Shape-key names for Shape-Keys / Mixed modes (hosts create the keys and
 /// TRANSFORMS drivers; corrective keys are keyed by relative bone angle).
 pub fn facial_shape_keys(settings: &FacialSettings) -> Vec<String> {
@@ -280,6 +292,7 @@ pub fn facial_shape_keys(settings: &FacialSettings) -> Vec<String> {
         keys.push("jaw_open".into());
         keys.push("mouth_smile".into());
         keys.push("mouth_pout".into());
+        keys.extend(VISEME_SHAPE_KEYS.iter().map(|k| k.to_string()));
     }
     if has(settings, "Chin") {
         keys.push("chin_raise".into());
@@ -327,6 +340,27 @@ mod tests {
         let keys = facial_shape_keys(&settings);
         assert!(keys.contains(&"blink_l".to_string()));
         assert!(keys.contains(&"jaw_open".to_string()));
+        for v in VISEME_SHAPE_KEYS {
+            assert!(keys.contains(&v.to_string()), "missing {v}");
+        }
+    }
+
+    #[test]
+    fn visemes_follow_the_lips_feature() {
+        let lips_only = FacialSettings {
+            enabled: true,
+            mode: "SHAPE_KEYS".into(),
+            features: vec!["Lips".into()],
+        };
+        let keys = facial_shape_keys(&lips_only);
+        assert_eq!(&keys[3..], VISEME_SHAPE_KEYS.map(String::from).as_slice());
+        let eyes_only = FacialSettings {
+            features: vec!["Eyes".into()],
+            ..lips_only
+        };
+        assert!(!facial_shape_keys(&eyes_only)
+            .iter()
+            .any(|k| k.starts_with("viseme_")));
     }
 
     #[test]
