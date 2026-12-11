@@ -472,6 +472,43 @@ fn descendants(bones: &[MetricBone], root: &str) -> HashSet<String> {
     out
 }
 
+/// Linear-blend-skin `positions` under one test pose: `bone` and its
+/// descendants rotate about its head, and each vertex follows the fraction of
+/// its (normalized) weight held by those bones.
+pub fn pose_positions(
+    positions: &[Vec3],
+    weights: &[VertexWeights],
+    bones: &[MetricBone],
+    bone: &MetricBone,
+    pose: &TestPose,
+) -> Vec<Vec3> {
+    let moved = descendants(bones, &bone.name);
+    let rot = Quat::from_axis_angle(pose.axis, pose.angle).to_mat4();
+    let pivot = bone.head;
+    positions
+        .iter()
+        .zip(weights)
+        .map(|(&p, w)| {
+            let total: f32 = w
+                .iter()
+                .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                .map(|(_, v)| *v)
+                .sum();
+            if total <= 0.0 {
+                return p;
+            }
+            let moved_weight: f32 = w
+                .iter()
+                .filter(|(n, v)| v.is_finite() && *v > 0.0 && moved.contains(n))
+                .map(|(_, v)| *v)
+                .sum::<f32>()
+                / total;
+            let rotated = pivot + rot.mul_vec3(p - pivot);
+            p.lerp(rotated, moved_weight)
+        })
+        .collect()
+}
+
 /// Linear-blend-skin every test pose and report the worst edge stretch.
 pub fn deformation_stretch(
     positions: &[Vec3],
@@ -519,31 +556,7 @@ pub fn deformation_stretch(
                 pose.bone
             ));
         }
-        let moved = descendants(bones, &bone.name);
-        let rot = Quat::from_axis_angle(pose.axis, pose.angle).to_mat4();
-        let pivot = bone.head;
-        let posed: Vec<Vec3> = positions
-            .iter()
-            .zip(weights)
-            .map(|(&p, w)| {
-                let total: f32 = w
-                    .iter()
-                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
-                    .map(|(_, v)| *v)
-                    .sum();
-                if total <= 0.0 {
-                    return p;
-                }
-                let moved_weight: f32 = w
-                    .iter()
-                    .filter(|(n, v)| v.is_finite() && *v > 0.0 && moved.contains(n))
-                    .map(|(_, v)| *v)
-                    .sum::<f32>()
-                    / total;
-                let rotated = pivot + rot.mul_vec3(p - pivot);
-                p.lerp(rotated, moved_weight)
-            })
-            .collect();
+        let posed = pose_positions(positions, weights, bones, bone, pose);
         let mut worst = PoseStretch {
             bone: pose.bone.clone(),
             max_stretch: 1.0,

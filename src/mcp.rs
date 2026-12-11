@@ -683,6 +683,157 @@ pub fn tools_list() -> Json {
             ),
         ),
         tool_def(
+            "transfer_weights_surface",
+            "Skin a garment (jacket, armor, hair) from the body it sits on: each garment vertex takes the barycentric blend of the body triangle under its closest point, accepted only when the body normal is within max_normal_angle of the garment normal (so a sleeve does not pull torso weight); the inside of a thick garment (its normal ray meets the body, then the garment again) is tested with the flipped normal so it takes the skin it covers; vertices with no accepted donor (loose hems) are filled by a cotangent biharmonic solve over the garment surface. Parts with no donor at all fall back to the closest body point and are reported. mode=strap (belts, straps) instead blends the first and last bone of bone_chain by position along the segment between their heads.",
+            schema_obj(
+                vec![
+                    ("body", metric_mesh_schema()),
+                    ("body_weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-body-vertex [[bone, weight], ...] arrays")),
+                    ])),
+                    ("cloth", metric_mesh_schema()),
+                    ("max_normal_angle", prop_num("Largest normal difference in degrees (default 30)")),
+                    ("max_distance", prop_num("Search radius (default 5% of the body size)")),
+                    ("max_influences", prop_int("Influences per vertex, 1..32 (default 4)")),
+                    ("mode", prop_str("surface (default) or strap")),
+                    ("bone_chain", prop_list("Strap mode: bone names from one end of the strap to the other", prop_str("Bone name"))),
+                    ("bones", metric_bones_schema("Strap mode: bones with heads in mesh space")),
+                ],
+                &["cloth"],
+            ),
+        ),
+        tool_def(
+            "clothing_stress",
+            "Stress-pose skinned garments: bend each joint that moves them by +/-angle (about the bone's local X), or play the frames of a GLB clip (glb_path + clip), skin body and garments, and count garment vertices that newly enter the posed body (generalized winding number, so open bodies work) deeper than depth_tolerance, with max and p99 depth, plus garment triangles that newly cross the body (exact triangle-triangle test: an edge cutting through with no vertex inside). With garments[].over, each garment is also checked against the garments under it. pass=false when any pose exceeds max_fraction of a garment's vertices or triangles.",
+            schema_obj(
+                vec![
+                    ("body", metric_mesh_schema()),
+                    ("body_weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-body-vertex [[bone, weight], ...] arrays")),
+                    ])),
+                    ("cloth", metric_mesh_schema()),
+                    ("cloth_weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-garment-vertex [[bone, weight], ...] arrays")),
+                    ])),
+                    ("bones", metric_bones_schema("Deform bones in mesh space")),
+                    ("angle", prop_num("Bend in degrees (default 45)")),
+                    ("max_fraction", prop_num("Allowed fraction of crossing garment vertices per pose (default 0.002)")),
+                    ("depth_tolerance", prop_num("Depth counted as touching, not crossing (default 0.2% of the body size)")),
+                    ("poses", prop_list("Explicit poses instead of the generated ones", schema_obj(vec![
+                        ("bone", prop_str("Bone to rotate (with its descendants)")),
+                        ("axis", prop_vec3("Rotation axis")),
+                        ("angle_deg", prop_num("Angle in degrees")),
+                    ], &["bone", "axis", "angle_deg"]))),
+                    ("garments", prop_list("Layered garments instead of cloth/cloth_weights", schema_obj(vec![
+                        ("name", prop_str("Unique garment name")),
+                        ("positions", obj(vec![("type", Json::s("array")), ("description", Json::s("[[x,y,z],...]"))])),
+                        ("triangles", obj(vec![("type", Json::s("array")), ("description", Json::s("[[a,b,c],...]"))])),
+                        ("weights", obj(vec![("type", Json::s("array")), ("description", Json::s("Per-vertex [[bone, weight], ...] arrays"))])),
+                        ("over", prop_list("Garments directly under this one", prop_str("Garment name"))),
+                    ], &["name", "positions", "triangles", "weights"]))),
+                    ("glb_path", prop_str("GLB whose clip frames are added as test poses")),
+                    ("clip", prop_str("Clip name in that GLB")),
+                    ("max_frames", prop_int("Frames sampled from the clip, keeping first and last (default 24, 0 = every key time)")),
+                    ("convert", prop_str("GLB to mesh coordinates: auto (default: whichever puts more joints inside the body bounds), y_to_z (standard Y-up glTF into auto-rig's Z-up space) or none (meshes already in the GLB's coordinates, as with a lampiao_gltf skeleton export)")),
+                ],
+                &["body", "body_weights"],
+            ),
+        ),
+        tool_def(
+            "fit_clothing",
+            "Push garments out of the body and out of the garments under them (no simulation). Vertices inside the body or closer than half the gap (gap: 0.15% of the body size by default) are pinned to the closest body point plus the gap; the rest follow a smooth displacement that fades over radius_ratio of the body size, so far vertices stay. Coincident vertices (UV seams) move together. mode=rigid moves each connected part by one translation (at most 6% of its size). Garments are fitted under layers first. Reports vertices inside before and after, crossing triangles before and after, p95 edge strain and the largest move; if the fit crosses more triangles than the input, the input is returned with a warning.",
+            schema_obj(
+                vec![
+                    ("body", metric_mesh_schema()),
+                    ("cloth", metric_mesh_schema()),
+                    ("garments", prop_list("Garments instead of cloth", schema_obj(vec![
+                        ("name", prop_str("Unique garment name")),
+                        ("positions", obj(vec![("type", Json::s("array")), ("description", Json::s("[[x,y,z],...]"))])),
+                        ("triangles", obj(vec![("type", Json::s("array")), ("description", Json::s("[[a,b,c],...]"))])),
+                        ("mode", prop_str("cloth (default) or rigid")),
+                        ("over", prop_list("Garments directly under this one", prop_str("Garment name"))),
+                    ], &["name", "positions", "triangles"]))),
+                    ("gap_ratio", prop_num("Clearance as a fraction of the body size (default 0.0015)")),
+                    ("radius_ratio", prop_num("Fade distance of a push as a fraction of the body size (default 0.02)")),
+                    ("sweeps", prop_int("Detection rounds, 1..64 (default 8)")),
+                ],
+                &["body"],
+            ),
+        ),
+        tool_def(
+            "cull_hidden_faces",
+            "Body faces hidden under garments: a face is listed only when rays from its centre and three near-corner samples, in a cone around its normal, all hit a garment within max_distance, at rest and (when everything is weighted and bones are given) in every +/-angle test pose of the joints that move the garments. Single-sided garments cover only with faces turned toward the viewer. Rays are samples, not a proof of visibility.",
+            schema_obj(
+                vec![
+                    ("body", metric_mesh_schema()),
+                    ("body_weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Optional per-body-vertex weights (enables test poses)")),
+                    ])),
+                    ("covers", prop_list("Garments", schema_obj(vec![
+                        ("positions", prop_list("Vertices", prop_vec3("Vertex"))),
+                        ("triangles", prop_list("Triangles", prop_arr("Vertex index triple", "integer"))),
+                        ("weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Optional per-vertex weights")),
+                    ])),
+                        ("double_sided", prop_bool("Rendered from both sides (default false)")),
+                    ], &["positions", "triangles"]))),
+                    ("bones", metric_bones_schema("Deform bones, for test poses")),
+                    ("angle", prop_num("Bend in degrees (default 45)")),
+                    ("max_distance", prop_num("Ray range (default 4% of the body size)")),
+                    ("cone", prop_num("Cone half-angle in degrees (default 35)")),
+                ],
+                &["body", "covers"],
+            ),
+        ),
+        tool_def(
+            "inside_mesh",
+            "Inside/outside test of points against a triangle mesh by generalized winding number (works for open, non-manifold and multi-shell meshes; BVH with dipole far field). Returns inside flags, winding numbers and the mesh's open-edge count.",
+            schema_obj(
+                vec![
+                    ("mesh", metric_mesh_schema()),
+                    ("points", prop_list("Query points", prop_vec3("Point"))),
+                ],
+                &["mesh", "points"],
+            ),
+        ),
+        tool_def(
+            "pose_from_points",
+            "Drive a skeleton from 3D joint positions per frame (pose trackers, optical mocap CSV): per bone, the swing aims its main child at the target and the twist comes in closed form from the other children or the grandchild that shows the knee/elbow bend; rotations are made continuous, optionally rate-limited and zero-phase smoothed. Returns pose-bone rotations (x,y,z,w, Blender rotation_quaternion convention), the root translation, the measured scale and the angular residual. With glb_path and out_path, writes the rig GLB with the motion added as a clip (nodes matched by bone name).",
+            schema_obj(
+                vec![
+                    ("bones", prop_list("Rest skeleton, +Z up", schema_obj(vec![
+                        ("name", prop_str("Bone name")),
+                        ("parent", prop_str("Parent bone name")),
+                        ("head", prop_vec3("Rest head")),
+                        ("tail", prop_vec3("Rest tail")),
+                        ("roll", prop_num("Roll in radians (default 0)")),
+                    ], &["name", "head", "tail"]))),
+                    ("frames", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("One object per frame: {point_name: [x, y, z]}")),
+                    ])),
+                    ("map", obj(vec![
+                        ("type", Json::s("object")),
+                        ("description", Json::s("point_name -> bone (its head) or bone:tail; points named like bones need no entry")),
+                    ])),
+                    ("fps", prop_num("Frames per second (default 30)")),
+                    ("up", prop_str("Up axis of the points: z (default) or y")),
+                    ("smooth", prop_num("0..0.95 smoothing (default 0.3)")),
+                    ("max_step", prop_num("Largest rotation per frame in degrees (default 0, off)")),
+                    ("scale", prop_num("Point units to rig units for the root translation (default: measured)")),
+                    ("glb_path", prop_str("Optional rig .glb to add the clip to")),
+                    ("out_path", prop_str("Output .glb (with glb_path)")),
+                    ("clip", prop_str("Clip name (default points)")),
+                ],
+                &["bones", "frames"],
+            ),
+        ),
+        tool_def(
             "evaluate_skinning",
             "Deterministic SkinTokens-style rig metrics on raw data: active support (R_z: vertices without a weight >= 0.1; R_m: vertices over the influence limit), bone containment in the voxelized solid mesh, LBS deformation stretch under per-joint test poses, and skeleton Chamfer J2J/J2B/B2B against reference_bones. Each metric runs when its inputs are present; the rest are listed in 'skipped'.",
             schema_obj(
@@ -1329,6 +1480,12 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         "solve_fabrik" => kinematics::solve_fabrik_json(args),
         "bind_geodesic" => skin::bind_geodesic_json(args),
         "face_shapes" => crate::face::face_shapes_json(args),
+        "transfer_weights_surface" => crate::clothing::transfer_weights_surface_json(args),
+        "clothing_stress" => crate::clothing::clothing_stress_json(args),
+        "cull_hidden_faces" => crate::clothing::cull_hidden_faces_json(args),
+        "inside_mesh" => crate::surface::inside_mesh_json(args),
+        "fit_clothing" => crate::garment_fit::fit_clothing_json(args),
+        "pose_from_points" => crate::pose_points::pose_from_points_json(args),
 
         "solve_two_bone_ik" => {
             let root = parse_vec3(args.get("root").ok_or("missing 'root'")?, "root")?;
