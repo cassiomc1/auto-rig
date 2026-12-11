@@ -272,6 +272,41 @@ class ARPC_OT_create_shape_keys(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ARPC_OT_prepare_face(bpy.types.Operator):
+    """Find the mouth, open a fused one, and fill the jaw, viseme, smile, pout, chin and brow keys"""
+
+    bl_idname = "arpc.prepare_face"
+    bl_label = "Prepare Face"
+    bl_options = {"REGISTER", "UNDO"}
+
+    open_mouth: BoolProperty(
+        name="Open Closed Mouth", default=True,
+        description="Cut a fused lip line and add a mouth interior and teeth")
+    overwrite: BoolProperty(
+        name="Overwrite Sculpted Keys", default=False,
+        description="Replace keys that already differ from Basis")
+    place_bones: BoolProperty(
+        name="Place Facial Bones", default=False,
+        description="Move jaw, lip, teeth, tongue and nose bones onto the found landmarks")
+    jaw_degrees: FloatProperty(name="Jaw Angle", default=11.0, min=1.0, max=40.0)
+
+    def execute(self, context):
+        from . import face_ops
+
+        meshes = skin_ops.active_meshes()
+        if not meshes:
+            self.report({"ERROR"}, "Select the head mesh first")
+            return {"CANCELLED"}
+        any_found = False
+        for mesh_obj in meshes:
+            found, lines = face_ops.prepare_face(
+                mesh_obj, self.open_mouth, self.overwrite, self.place_bones, self.jaw_degrees)
+            any_found = any_found or found
+            for line in lines:
+                self.report({"INFO"} if found else {"WARNING"}, f"{mesh_obj.name}: {line}")
+        return {"FINISHED"} if any_found else {"CANCELLED"}
+
+
 class ARPC_OT_smart_get_selected(bpy.types.Operator):
     bl_idname = "arpc.smart_get_selected"
     bl_label = "Smart: Get Selected Objects"
@@ -681,6 +716,7 @@ class ARPC_PT_skin(bpy.types.Panel):
         layout.prop(context.scene, "arpc_limit_influences", text="Max Influences")
         layout.operator("arpc.post_weights", icon="WEIGHT_PAINT_HLT")
         layout.operator("arpc.create_facial_shape_keys", icon="SHAPEKEY_DATA")
+        layout.operator("arpc.prepare_face", icon="MONKEY")
         layout.prop(context.scene, "arpc_bind_split", text="Bind Split Parts")
         layout.prop(context.scene, "arpc_bind_scale_fix", text="Bind Scale Fix")
         layout.prop(context.scene, "arpc_bind_optimize", text="Bind Optimize High Res")
@@ -809,6 +845,7 @@ CLASSES = (
     ARPC_OT_apply_soft_ik,
     ARPC_OT_apply_bendy,
     ARPC_OT_create_shape_keys,
+    ARPC_OT_prepare_face,
     ARPC_OT_refine_weights,
     ARPC_OT_smart_get_selected,
     ARPC_OT_smart_turn,

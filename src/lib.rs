@@ -17,6 +17,7 @@
 
 pub mod audit;
 pub mod export_profiles;
+pub mod face;
 pub mod facial;
 pub mod glb_anim;
 pub mod gltf;

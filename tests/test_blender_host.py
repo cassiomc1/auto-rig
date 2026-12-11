@@ -87,6 +87,145 @@ def check_psk_files(psk_path, psa_path, arm):
             check(res.returncode == 0, f"arp-clone validate-psk accepts {os.path.basename(path)}")
 
 
+def synthetic_head(name, lip=None):
+    """The Rust face test head: a 0.1 m sphere with nose, lips, lip crease, chin and brow (or plain)."""
+    import math
+    nt, np_ = 140, 200
+
+    def bump(x, z, cz, sx, sz):
+        return math.exp(-(x / sx) ** 2 - ((z - cz) / sz) ** 2)
+
+    verts = []
+    for i in range(nt + 1):
+        th = math.pi * i / nt
+        for j in range(np_):
+            ph = 2 * math.pi * j / np_
+            d = Vector((math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)))
+            r = 0.1
+            if lip is not None and d.y < 0.0:
+                x, z = d.x * 0.1, d.z * 0.1
+                r += (-d.y) ** 2 * (0.025 * bump(x, z, 0.012, 0.010, 0.016)
+                                    + 0.010 * bump(x, z, lip + 0.008, 0.022, 0.006)
+                                    + 0.009 * bump(x, z, lip - 0.008, 0.020, 0.006)
+                                    - 0.006 * bump(x, z, lip, 0.020, 0.0025)
+                                    + 0.012 * bump(x, z, lip - 0.040, 0.020, 0.010)
+                                    + 0.016 * bump(x, z, 0.046, 0.045, 0.007))
+            verts.append(d * r)
+    faces = []
+    for i in range(nt):
+        for j in range(np_):
+            a, b = i * np_ + j, i * np_ + (j + 1) % np_
+            c, e = (i + 1) * np_ + j, (i + 1) * np_ + (j + 1) % np_
+            faces += [(a, c, b), (b, c, e)]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], faces)
+    obj = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def check_prepare_face(character, arm):
+    """Prepare Face (face_ops mirrors src/face.rs): finds, opens and fills; faceless meshes are left alone."""
+    from arp_host import face_ops
+
+    # the skinned test character is a metaball blob: no face, with or without its head bone, nothing changes
+    n_char = len(character.data.vertices)
+    found, report = face_ops.prepare_face(character, place_bones=True)
+    check(not found and len(character.data.vertices) == n_char and face_ops.PART_ATTR not in character.data.attributes,
+          f"face: faceless character left alone ({report[0]})")
+    check(face_ops._head_bone(character)[1] is not None, "face: the character's head bone is used to limit the search")
+    # a weak lip line (here: an impossible confidence bar) changes nothing
+    shy = synthetic_head("shy_test", lip=-0.030)
+    found, report = face_ops.prepare_face(shy, min_confidence=2.0)
+    check(not found and shy.data.shape_keys is None and face_ops.PART_ATTR not in shy.data.attributes,
+          f"face: low confidence cuts nothing ({report[-1]})")
+    bpy.data.objects.remove(shy, do_unlink=True)
+
+    head = synthetic_head("face_test", lip=-0.030)
+    verts, tris = face_ops._world_mesh(head)
+    lm = face_ops.detect(verts, tris)
+    check(abs(lm.lip_line.z + 0.030) < 0.003, f"face: lip line found at z {lm.lip_line.z:.4f}")
+    builds = [p for p in (os.path.join(REPO_ROOT, "target", d, "arp-clone") for d in ("release", "debug"))
+              if os.path.exists(p)]
+    if builds:
+        mesh_path = os.path.join(OUT_DIR, "face_mesh.json")
+        with open(mesh_path, "w", encoding="utf-8") as fh:
+            json.dump({"vertices": [list(v) for v in verts], "triangles": [list(t) for t in tris],
+                       "keys": ["jaw_open", "viseme_ou", "brow_raise"]}, fh)
+        res = subprocess.run([max(builds, key=os.path.getmtime), "face-shapes", mesh_path],
+                             capture_output=True, text=True)
+        rust = json.loads(res.stdout)["landmarks"] if res.returncode == 0 else {}
+        same = (abs(rust.get("lip_line", [0, 0, 9])[2] - lm.lip_line.z) < 1e-3
+                and abs(rust.get("half_width", 9) - lm.half_width()) < 2e-3
+                and abs(rust.get("jaw_hinge", [0, 9, 0])[1] - lm.jaw_hinge.y) < 1e-3)
+        check(same, f"face: the Python mirror matches arp-clone face-shapes ({rust.get('half_width')} vs {lm.half_width():.4f})")
+        # and the generated offsets agree too (the constants are duplicated in face_ops.py)
+        rust_keys = json.loads(res.stdout).get("keys", {}) if res.returncode == 0 else {}
+        part = [0] * len(verts)
+        lower = face_ops.lower_side(verts, tris, lm)
+        worst = 0.0
+        for name in ("jaw_open", "viseme_ou", "brow_raise"):
+            py = face_ops.shape_key(name, verts, lower, part, lm)
+            rs = {int(e[0]): Vector(e[1:]) for e in rust_keys.get(name, [])}
+            for i in set(py) | set(rs):
+                worst = max(worst, (py.get(i, Vector()) - rs.get(i, Vector())).length)
+        check(rust_keys and worst < 1e-4, f"face: Python and Rust key offsets agree (max {worst:.2e} m)")
+    found, report = face_ops.prepare_face(head)
+    check(found and any("mouth opened" in line for line in report), f"face: closed mouth opened ({report[:2]})")
+    check(face_ops.PART_ATTR in head.data.attributes, "face: interior and teeth are tagged")
+    keys = head.data.shape_keys.key_blocks
+    filled = [k for k in face_ops.GENERATED_KEYS if k in keys
+              and any((a.co - b.co).length > 1e-6 for a, b in zip(keys[k].data, keys["Basis"].data))]
+    check(len(filled) == len(face_ops.GENERATED_KEYS), f"face: all generated keys filled ({filled})")
+    chin = min(range(len(keys["Basis"].data)), key=lambda i: (keys["Basis"].data[i].co - lm.chin).length)
+    check(keys["jaw_open"].data[chin].co.z < keys["Basis"].data[chin].co.z - 0.002, "face: jaw_open lowers the chin")
+    check(any("blink_l" in line and "eyelids" in line for line in report), "face: blinks reported as not generated")
+    # a sculpted key is kept on a second run, and the mouth is not cut twice
+    keys["viseme_aa"].data[0].co.x += 0.01
+    n_verts = len(head.data.vertices)
+    _, report2 = face_ops.prepare_face(head)
+    check(any("kept" in line and "viseme_aa" in line for line in report2), "face: sculpted key kept")
+    check(len(head.data.vertices) == n_verts, "face: second run does not cut again")
+    plain = synthetic_head("plain_test")
+    found, report = face_ops.prepare_face(plain)
+    check(not found and plain.data.shape_keys is None, f"face: plain sphere has no face ({report[0]})")
+    for obj in (head, plain):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+    # a skinned head on a rig: the head bone limits the search, new parts get weights, bones are fitted
+    # and the fit survives Match to Rig
+    from arp_host import build
+    rig = build.create_reference_armature("human", "facefit")
+    build.match_to_rig(rig)
+    hb = rig.data.bones["head.x"]
+    head_base, head_top = rig.matrix_world @ hb.head_local, rig.matrix_world @ hb.tail_local
+    skinned = synthetic_head("skinned_test", lip=-0.030)
+    skinned.location = (head_base + head_top) * 0.5
+    bpy.context.view_layer.update()
+    for name in ("head.x", "jawbone.x"):
+        skinned.vertex_groups.new(name=name)
+    skinned.vertex_groups["head.x"].add(list(range(len(skinned.data.vertices))), 1.0, "REPLACE")
+    skinned.modifiers.new("Armature", "ARMATURE").object = rig
+    check(face_ops._head_bone(skinned)[1] is not None, "face: head bone read from the Armature modifier")
+    found, report = face_ops.prepare_face(skinned, place_bones=True)
+    check(found and any("placed" in line for line in report), f"face: bones placed on a rig ({report[-1]})")
+    check(any("no jawbone.x weights" in line for line in report), "face: unweighted jaw reported")
+    verts, tris = face_ops._world_mesh(skinned)
+    parts = face_ops._parts(skinned)
+    jaw_group = skinned.vertex_groups["jawbone.x"].index
+    lower_teeth = [i for i, t in enumerate(parts) if t == 2]
+    check(lower_teeth and all(any(g.group == jaw_group and g.weight > 0.99 for g in skinned.data.vertices[i].groups)
+                              for i in lower_teeth), "face: lower teeth weighted to jawbone.x")
+    lm = face_ops.detect(*face_ops._world_mesh(skinned), (head_base, head_top))
+    jaw_head = rig.matrix_world @ rig.data.bones["jawbone.x"].head_local
+    check((jaw_head - lm.jaw_hinge).length < 0.01, f"face: jawbone.x on the found hinge ({(jaw_head - lm.jaw_hinge).length:.4f} m)")
+    build.match_to_rig(rig)
+    again = rig.matrix_world @ rig.data.bones["jawbone.x"].head_local
+    check((again - jaw_head).length < 1e-5, "face: the fitted jaw survives Match to Rig")
+    for obj in (skinned, rig):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.join(repo_root, "blender"))
@@ -354,6 +493,8 @@ def main():
     override_groups = build.load_picker_layout(arm, override_path)
     check(override_groups and override_groups[0]["name"] == "Custom",
           "picker user-layout override loads")
+
+    check_prepare_face(mesh_obj, arm)
 
     # Spline IK on the bird neck.
     bird_arm = build.create_reference_armature("bird", "bird1")

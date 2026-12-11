@@ -481,6 +481,30 @@ pub fn tools_list() -> Json {
             ),
         ),
         tool_def(
+            "face_shapes",
+            "Fill facial shape keys from a head's geometry (-Y front, +Z up): finds nose, lips, lip line, mouth corners, chin, jaw hinge and brow ridge with depth rays, then returns sparse per-vertex offsets for jaw_open, viseme_aa/ih/ou/ee/oh, mouth_smile, mouth_pout, chin_raise, brow_raise and brow_lower (the keys lampiao lipsync drives), plus fitted facial bone placements. Reports a closed (fused) mouth, which a host must cut along the returned seam, and keys it cannot make (blinks need eyelids). found=false with a reason when no face is found; nothing is guessed.",
+            schema_obj(
+                vec![
+                    ("vertices", prop_list("Mesh vertices (world space: -Y is the face front, +Z up)", prop_vec3("Vertex position"))),
+                    ("triangles", prop_list("Triangles as vertex index triples", obj(vec![
+                        ("type", Json::s("array")),
+                        ("items", obj(vec![("type", Json::s("integer")), ("minimum", Json::num(0.0))])),
+                        ("minItems", Json::num(3.0)),
+                        ("maxItems", Json::num(3.0)),
+                    ]))),
+                    ("head", schema_obj(vec![("head", prop_vec3("Head bone base")), ("tail", prop_vec3("Head bone top"))], &["head", "tail"])),
+                    ("parts", schema_obj(vec![
+                        ("upper_teeth", prop_list("Vertex indices of the upper teeth (stay still)", prop_int("Vertex index"))),
+                        ("lower_teeth", prop_list("Vertex indices of the lower teeth (move with the jaw)", prop_int("Vertex index"))),
+                        ("interior", prop_list("Vertex indices of the mouth interior", prop_int("Vertex index"))),
+                    ], &[])),
+                    ("keys", prop_list("Keys to make (default: all it can)", prop_str("Shape key name"))),
+                    ("jaw_degrees", prop_num("jaw_open hinge angle in degrees, 1..40 (default 11)")),
+                ],
+                &["vertices", "triangles"],
+            ),
+        ),
+        tool_def(
             "solve_two_bone_ik",
             "Analytically solve 2-bone IK joint position with optional Soft IK target compression.",
             schema_obj(
@@ -1304,6 +1328,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         "audit_animation" => audit::audit_animation_json(args),
         "solve_fabrik" => kinematics::solve_fabrik_json(args),
         "bind_geodesic" => skin::bind_geodesic_json(args),
+        "face_shapes" => crate::face::face_shapes_json(args),
 
         "solve_two_bone_ik" => {
             let root = parse_vec3(args.get("root").ok_or("missing 'root'")?, "root")?;
