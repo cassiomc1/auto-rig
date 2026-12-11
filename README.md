@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
   <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-227%20Rust%20%2B%20286%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-232%20Rust%20%2B%20291%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -135,7 +135,7 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **40 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **42 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
@@ -145,7 +145,7 @@ It exposes **40 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`, `face_shapes`,
 `transfer_weights_surface`, `clothing_stress`, `fit_clothing`, `cull_hidden_faces`, `inside_mesh`, `pose_from_points`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
-`validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **20 resources**
+`validate_psk`, `repair_loop`, `rezero_yaw`, `step_clips`, `state_machine`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -154,7 +154,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 227 tests: 208 unit + 19 end-to-end integration
+cargo test            # 232 tests: 213 unit + 19 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -304,7 +304,7 @@ binding pipeline automatically.
 | CLI command | MCP tool | Purpose |
 |---|---|---|
 | `fit-quadruped points.json [--preset dog\|horse]` | `fit_quadruped` | Detect a quadruped's paws and body axis and fit the Dog or Horse template; returns the rig, measurement, origin and heading |
-| `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair |
+| `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair. With `"style": true`, also motion-craft notes (`DEAD_HOLD`, `ABRUPT_START`, `ABRUPT_STOP`, `POP`, `LINEAR_MOTION`, each with a hint) that never fail the audit |
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
 | `face-shapes face.json` | `face_shapes` | Find the mouth, chin, jaw hinge and brow of a head mesh with depth rays and fill `jaw_open`, the visemes, smile, pout, chin and brow keys (sparse offsets) plus facial bone placements; reports a closed mouth and keys it cannot make. The Blender **Prepare Face** button does the same on the selected mesh and opens a closed mouth |
@@ -317,6 +317,8 @@ binding pipeline automatically.
 | `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N] [--quadruped] [--moving-groups name=j1+j2,...]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`, `moving_groups`, `quadruped`) | Clip contract: required clips and skin joints, at least N joints whose rotation changes in each required clip, and at least one rotating joint per group (`--quadruped`: one group per leg) |
 | `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend\|keep-travel] [--up 0,1,0]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); `keep-travel` closes only the non-travel part of translation seams; warns on seams above the largest key step or 3x it (not a whole cycle); closed loops stay byte-identical; rewrites only BIN floats |
 | `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |
+| `step-clips x.glb --clips A,B --out y.glb [--every 2] [--fps F] [--keep-smooth root]` | `step_clips` | Re-time clips on twos (or threes): each key takes the pose of the last hold boundary and the samplers become `STEP`, the held look of drawn animation; key times are kept, a closed loop stays closed, constant channels, morph weights and `--keep-smooth` nodes untouched, keys sparser than one frame reported. Rewrites the JSON chunk (sampler interpolation) and keeps the BIN layout |
+| `state-machine x.glb [--out sm.json] [--default Idle] [--blend 0.2]` | `state_machine` | Neutral animation state machine JSON for a game engine: idle-like clips are the default, walk/run/sprint follow a `speed` parameter, fly/hover/glide/flap a `flying` flag, one-shots (jump, wave, attack, or a clip whose end does not match its start) fire on their own trigger and return to the default. Describes only; the GLB is unchanged, and no engine-native file is written |
 
 ```bash
 arp-clone audit-animation clip.json --out audit.json
@@ -325,6 +327,8 @@ arp-clone bind-geodesic mesh.json --out weights.json
 arp-clone validate-glb hero.glb --clips Idle,Walk,Run --bones hips,hand_r --min-rot-bones 3
 arp-clone repair-loop hero.glb --clips Idle,Walk --out hero_loops.glb
 arp-clone rezero-yaw hero.glb --clips Attack --node hips --out hero_forward.glb
+arp-clone step-clips hero.glb --clips Attack --every 2 --keep-smooth root --out hero_twos.glb
+arp-clone state-machine hero.glb --out hero.state-machine.json
 ```
 
 Clip names match exactly or by the part after the last `|` (Blender exports

@@ -426,7 +426,7 @@ pub enum GlbValidationMode {
 }
 
 /// Structurally validate a GLB 2.0 binary in pure Rust (header, chunks, JSON,
-/// skins, leaked control/ref bones, and optional strict lampiao LINEAR check).
+/// skins, leaked control/ref bones, and optional strict lampiao LINEAR/STEP check).
 pub fn validate_glb_bytes(data: &[u8], mode: GlbValidationMode) -> GlbValidationReport {
     let mut report = GlbValidationReport {
         valid: false,
@@ -578,9 +578,10 @@ pub fn validate_glb_bytes(data: &[u8], mode: GlbValidationMode) -> GlbValidation
                             .get("interpolation")
                             .and_then(|x| x.as_str())
                             .unwrap_or("LINEAR");
-                        if interp != "LINEAR" {
+                        // STEP is the held ("on twos") look of `step-clips`; lampiao reads it as such
+                        if interp != "LINEAR" && interp != "STEP" {
                             report.errors.push(format!(
-                                "lampiao requires LINEAR animation interpolation (animation[{ai}].sampler[{si}] is '{interp}')"
+                                "lampiao requires LINEAR or STEP animation interpolation (animation[{ai}].sampler[{si}] is '{interp}')"
                             ));
                         }
                     }

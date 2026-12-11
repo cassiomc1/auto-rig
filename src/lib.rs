@@ -41,6 +41,7 @@ pub mod skin;
 pub mod skin_metrics;
 pub mod smart;
 pub mod spring;
+pub mod state_machine;
 pub mod surface;
 
 pub use export_profiles::ExportProfile;
