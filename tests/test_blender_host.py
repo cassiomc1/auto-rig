@@ -124,6 +124,238 @@ def synthetic_head(name, lip=None):
     return obj
 
 
+def _tube(x0, x1, r, rings, segs, cz=0.0, caps=False, flip=False):
+    """Tube along +X (outward faces), optionally capped."""
+    import math
+    verts, tris = [], []
+    for i in range(rings + 1):
+        x = x0 + (x1 - x0) * i / rings
+        for j in range(segs):
+            a = 2.0 * math.pi * j / segs
+            verts.append((x, r * math.cos(a), cz + r * math.sin(a)))
+    for i in range(rings):
+        for j in range(segs):
+            a, b = i * segs + j, i * segs + (j + 1) % segs
+            c, d = (i + 1) * segs + j, (i + 1) * segs + (j + 1) % segs
+            tris += [(a, b, c), (b, d, c)]
+    if caps:
+        c0 = len(verts)
+        verts += [(x0, 0.0, cz), (x1, 0.0, cz)]
+        last = rings * segs
+        for j in range(segs):
+            a, b = j, (j + 1) % segs
+            tris += [(c0, b, a), (c0 + 1, last + a, last + b)]
+    if flip:
+        tris = [(a, c, b) for a, b, c in tris]
+    return verts, tris
+
+
+def _mesh_object(name, verts, tris):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([Vector(v) for v in verts], [], [list(t) for t in tris])
+    me.update()
+    obj = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def _arm_weight(x):
+    t = min(max((x - 0.4) / 0.2, 0.0), 1.0)
+    out = []
+    if t < 1.0:
+        out.append(("upper", 1.0 - t))
+    if t > 0.0:
+        out.append(("lower", t))
+    return out
+
+
+def check_clothing():
+    """Fit Clothing Weights and Hide Body Under Clothes (clothing_ops mirrors src/clothing.rs)."""
+    from arp_host import clothing_ops
+
+    # body: an arm along X with a torso block right under it
+    av, at = _tube(-1.0, 1.0, 0.05, 40, 16, caps=True)
+    tv, tt = _tube(-1.0, 1.0, 0.1, 10, 16, cz=-0.17, caps=True)
+    base = len(av)
+    bverts = av + tv
+    btris = at + [(a + base, b + base, c + base) for a, b, c in tt]
+    bweights = [_arm_weight(v[0]) for v in av] + [[("torso", 1.0)] for _ in tv]
+    arm_only = [_arm_weight(v[0]) for v in av]
+    sv, st = _tube(0.1, 0.9, 0.065, 16, 16)
+    py_w, rep = clothing_ops.transfer_weights([Vector(v) for v in bverts], btris, bweights,
+                                              [Vector(v) for v in sv], st)
+    torso = sum(1 for ws in py_w if any(n == "torso" and w > 0.01 for n, w in ws))
+    check(torso == 0 and all(py_w), f"clothing: sleeve takes no torso weight ({rep['matched']} matched)")
+    builds = [p for p in (os.path.join(REPO_ROOT, "target", d, "arp-clone") for d in ("release", "debug"))
+              if os.path.exists(p)]
+    binary = max(builds, key=os.path.getmtime) if builds else None
+    if binary:
+        path = os.path.join(OUT_DIR, "transfer.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"body": {"positions": bverts, "triangles": btris},
+                       "body_weights": [[[n, w] for n, w in ws] for ws in bweights],
+                       "cloth": {"positions": sv, "triangles": st}}, fh)
+        res = subprocess.run([binary, "transfer-weights", path], capture_output=True, text=True)
+        rust = json.loads(res.stdout)["weights"] if res.returncode == 0 else []
+        worst = 1.0 if len(rust) != len(py_w) else 0.0
+        for a, b in zip(py_w, rust):
+            da, db = dict(a), {n: w for n, w in b}
+            for n in set(da) | set(db):
+                worst = max(worst, abs(da.get(n, 0.0) - db.get(n, 0.0)))
+        check(worst < 1e-3, f"clothing: Python and Rust transfer agree (max {worst:.2e})")
+        # a thick sleeve: the inner wall faces the arm and is filled from the outer wall
+        ov, ot = _tube(0.1, 0.9, 0.07, 16, 16)
+        iv, it = _tube(0.1, 0.9, 0.06, 16, 16, flip=True)
+        nb = len(ov)
+        cv = ov + iv
+        ct = ot + [(a + nb, b + nb, c + nb) for a, b, c in it]
+        for ring in (0, 16):
+            for j in range(16):
+                a, b = ring * 16 + j, ring * 16 + (j + 1) % 16
+                ct += [(a, b + nb, b), (a, a + nb, b + nb)]
+        py_thick, rep_thick = clothing_ops.transfer_weights([Vector(v) for v in av], at, arm_only,
+                                                            [Vector(v) for v in cv], ct)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"body": {"positions": av, "triangles": at},
+                       "body_weights": [[[n, w] for n, w in ws] for ws in arm_only],
+                       "cloth": {"positions": cv, "triangles": ct}}, fh)
+        res = subprocess.run([binary, "transfer-weights", path], capture_output=True, text=True)
+        out = json.loads(res.stdout) if res.returncode == 0 else {}
+        worst = 0.0
+        for a, b in zip(py_thick, out.get("weights", [])):
+            da, db = dict(a), {n: w for n, w in b}
+            for n in set(da) | set(db):
+                worst = max(worst, abs(da.get(n, 0.0) - db.get(n, 0.0)))
+        check(rep_thick["inner"] > 0 and out.get("inner") == rep_thick["inner"] and worst < 2e-3,
+              f"clothing: inner wall weighted the same in Python and Rust ({rep_thick['inner']} inner, max {worst:.2e})")
+        inner_ok = all(abs(dict(py_thick[v]).get("lower", 0.0) - dict(py_thick[v + nb]).get("lower", 0.0)) < 0.05
+                       for v in range(16, nb - 16))
+        check(inner_ok, "clothing: the inside of a thick sleeve follows the outside")
+        # a strip hanging far off the arm is filled (biharmonic) the same way in Python and Rust
+        fv, ft = [], []
+        for j in range(16):
+            for i in range(21):
+                fv.append((-0.8 + 1.6 * i / 20, -0.02 + 0.5 * j / 15, 0.055))
+        for j in range(15):
+            for i in range(20):
+                a = j * 21 + i
+                ft += [(a, a + 1, a + 22), (a, a + 22, a + 21)]
+        py_strip, rep_strip = clothing_ops.transfer_weights([Vector(v) for v in av], at, arm_only,
+                                                            [Vector(v) for v in fv], ft)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"body": {"positions": av, "triangles": at},
+                       "body_weights": [[[n, w] for n, w in ws] for ws in arm_only],
+                       "cloth": {"positions": fv, "triangles": ft}}, fh)
+        res = subprocess.run([binary, "transfer-weights", path], capture_output=True, text=True)
+        out = json.loads(res.stdout) if res.returncode == 0 else {}
+        worst = 1.0 if len(out.get("weights", [])) != len(py_strip) else 0.0
+        for a, b in zip(py_strip, out.get("weights", [])):
+            da, db = dict(a), {n: w for n, w in b}
+            for n in set(da) | set(db):
+                worst = max(worst, abs(da.get(n, 0.0) - db.get(n, 0.0)))
+        sums_ok = all(abs(sum(w for _, w in ws) - 1.0) < 1e-4 for ws in py_strip)
+        check(rep_strip["filled"] > 100 and sums_ok and worst < 2e-3 and not rep_strip["warnings"],
+              f"clothing: biharmonic fill of a hanging strip agrees ({rep_strip['filled']} filled, max {worst:.2e})")
+        # hidden faces at rest: same set as arp-clone cull-hidden
+        cov, cot = _tube(0.1, 0.9, 0.06, 32, 16, caps=True)
+        py_hidden = clothing_ops.hidden_faces([Vector(v) for v in av], at, [([Vector(v) for v in cov], cot, False)])
+        py_set = {t for t, h in enumerate(py_hidden) if h}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"body": {"positions": av, "triangles": at},
+                       "covers": [{"positions": cov, "triangles": cot}]}, fh)
+        res = subprocess.run([binary, "cull-hidden", path], capture_output=True, text=True)
+        rs_set = set(json.loads(res.stdout)["hidden"]) if res.returncode == 0 else set()
+        check(py_set and py_set == rs_set,
+              f"clothing: Python and Rust hide the same faces ({len(py_set)} vs {len(rs_set)})")
+
+    # in Blender: an armature, a skinned arm, a sleeve weighted only to the upper arm
+    arm_data = bpy.data.armatures.new("cloth_rig")
+    arm = bpy.data.objects.new("cloth_rig", arm_data)
+    bpy.context.scene.collection.objects.link(arm)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    prev = None
+    for name, h, t in (("root", -1.0, 0.0), ("upper", 0.0, 0.5), ("lower", 0.5, 1.0)):
+        eb = arm_data.edit_bones.new(name)
+        eb.head, eb.tail = (h, 0.0, 0.0), (t, 0.0, 0.0)
+        eb.parent = prev
+        prev = eb
+    bpy.ops.object.mode_set(mode="OBJECT")
+    body = _mesh_object("cloth_body", av, at)
+    for v, ws in enumerate(arm_only):
+        for n, w in ws:
+            (body.vertex_groups.get(n) or body.vertex_groups.new(name=n)).add([v], w, "REPLACE")
+    body.modifiers.new("Armature", "ARMATURE").object = arm
+    sleeve = _mesh_object("cloth_sleeve", *_tube(0.1, 0.9, 0.06, 32, 16, caps=True))
+    sleeve.data.materials.append(bpy.data.materials.new("cloth_plain"))  # a default material is opaque
+    # strap mode: the weights blend the chain's ends by position along it
+    strap = _mesh_object("cloth_strap", *_tube(0.0, 1.0, 0.06, 10, 8))
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    strap.select_set(True)
+    body.select_set(True)
+    bpy.context.view_layer.objects.active = body
+    op_result = bpy.ops.arpc.fit_clothing_weights(strap_bones="upper, lower")
+    gu, gl = strap.vertex_groups.get("upper"), strap.vertex_groups.get("lower")
+    strap_ok = op_result == {"FINISHED"} and gu is not None and gl is not None
+    for v in strap.data.vertices if strap_ok else []:
+        want = min(max(v.co.x / 0.5, 0.0), 1.0)
+        got = {strap.vertex_groups[g.group].name: g.weight for g in v.groups}
+        strap_ok &= abs(got.get("lower", 0.0) - want) < 1e-4 and abs(got.get("upper", 0.0) - (1 - want)) < 1e-4
+    check(strap_ok, "clothing: Strap Bones blends the first and last bone")
+    bpy.data.objects.remove(strap)
+    lines = clothing_ops.fit_clothing_weights(body, [sleeve])
+    lower = sleeve.vertex_groups.get("lower")
+    check(lower is not None and any(m.type == "ARMATURE" and m.object is arm for m in sleeve.modifiers),
+          f"clothing: Fit Clothing Weights skins the sleeve ({lines[0]})")
+    lines = clothing_ops.hide_body_under_clothes(body, [sleeve], test_poses=False)
+    vg = body.vertex_groups.get(clothing_ops.HIDDEN_GROUP)
+    masked_rest = sum(1 for v in body.data.vertices if any(g.group == vg.index for g in v.groups)) if vg else 0
+    mod = body.modifiers.get(clothing_ops.MASK_NAME)
+    check(masked_rest > 0 and mod is not None and mod.invert_vertex_group,
+          f"clothing: body under the sleeve masked ({lines[-1]})")
+    glass = bpy.data.materials.new("cloth_glass")
+    if hasattr(glass, "surface_render_method"):
+        glass.surface_render_method = "BLENDED"
+    else:
+        glass.blend_method = "BLEND"
+    sleeve.data.materials[0] = glass
+    try:
+        clothing_ops.hide_body_under_clothes(body, [sleeve], test_poses=False)
+        see_through_refused = False
+    except ValueError:
+        see_through_refused = True
+    check(see_through_refused, "clothing: a see-through garment hides nothing")
+    sleeve.data.materials[0] = bpy.data.materials["cloth_plain"]
+    # a rigid cuff on the forearm: bending the elbow exposes skin near it, so fewer faces stay hidden
+    for g in list(sleeve.vertex_groups):
+        sleeve.vertex_groups.remove(g)
+    sleeve.vertex_groups.new(name="lower").add(list(range(len(sleeve.data.vertices))), 1.0, "REPLACE")
+    lines = clothing_ops.hide_body_under_clothes(body, [sleeve], test_poses=True)
+    masked_posed = sum(1 for v in body.data.vertices if any(g.group == vg.index for g in v.groups))
+    check(0 < masked_posed < masked_rest and "in 5 poses" in lines[-1],
+          f"clothing: faces exposed by a bend stay visible ({masked_posed} < {masked_rest}; {lines[-1]})")
+    if binary:
+        # the posed cull agrees with arp-clone cull-hidden (same linear blend, same poses)
+        path = os.path.join(OUT_DIR, "cull_posed.json")
+        sv, st = _tube(0.1, 0.9, 0.06, 32, 16, caps=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"body": {"positions": av, "triangles": at},
+                       "body_weights": [[[n, w] for n, w in ws] for ws in arm_only],
+                       "covers": [{"positions": sv, "triangles": st, "double_sided": True,
+                                   "weights": [[["lower", 1.0]] for _ in sv]}],
+                       "bones": [{"name": "root", "head": [-1, 0, 0], "tail": [0, 0, 0]},
+                                 {"name": "upper", "parent": "root", "head": [0, 0, 0], "tail": [0.5, 0, 0]},
+                                 {"name": "lower", "parent": "upper", "head": [0.5, 0, 0], "tail": [1, 0, 0]}]}, fh)
+        res = subprocess.run([binary, "cull-hidden", path], capture_output=True, text=True)
+        rust = json.loads(res.stdout) if res.returncode == 0 else {}
+        py_count = int(lines[-1].split(": ", 1)[1].split(" of ")[0])
+        check(rust.get("hidden_count") == py_count,
+              f"clothing: posed cull agrees with arp-clone ({py_count} vs {rust.get('hidden_count')})")
+    for obj in (sleeve, body, arm):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def check_prepare_face(character, arm):
     """Prepare Face (face_ops mirrors src/face.rs): finds, opens and fills; faceless meshes are left alone."""
     from arp_host import face_ops
@@ -495,6 +727,7 @@ def main():
           "picker user-layout override loads")
 
     check_prepare_face(mesh_obj, arm)
+    check_clothing()
 
     # Spline IK on the bird neck.
     bird_arm = build.create_reference_armature("bird", "bird1")

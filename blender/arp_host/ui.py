@@ -307,6 +307,69 @@ class ARPC_OT_prepare_face(bpy.types.Operator):
         return {"FINISHED"} if any_found else {"CANCELLED"}
 
 
+class ARPC_OT_fit_clothing_weights(bpy.types.Operator):
+    """Skin the selected garments from the active body: each garment vertex takes the weights of the body surface
+    under it when the normals agree; the rest are filled over the garment"""
+
+    bl_idname = "arpc.fit_clothing_weights"
+    bl_label = "Fit Clothing Weights"
+    bl_options = {"REGISTER", "UNDO"}
+
+    strap_bones: StringProperty(
+        name="Strap Bones", default="",
+        description="Two bone names, comma separated (e.g. spine, spine.003): blend them along the garment "
+                    "instead of copying the body (belts, straps). Empty: copy the body surface")
+
+    def execute(self, context):
+        from . import clothing_ops
+
+        body = context.active_object
+        garments = [o for o in context.selected_objects if o.type == "MESH" and o is not body]
+        if body is None or body.type != "MESH" or not garments:
+            self.report({"ERROR"}, "Select the garments, then the skinned body last (active)")
+            return {"CANCELLED"}
+        try:
+            chain = [b.strip() for b in self.strap_bones.split(",") if b.strip()]
+            lines = clothing_ops.fit_clothing_weights(body, garments, strap_chain=chain or None)
+        except ValueError as err:
+            self.report({"ERROR"}, str(err))
+            return {"CANCELLED"}
+        for line in lines:
+            self.report({"INFO"}, line)
+        return {"FINISHED"}
+
+
+class ARPC_OT_hide_body_under_clothes(bpy.types.Operator):
+    """Mask the body faces the selected garments hide at rest and with each joint under them bent +/-45 degrees
+    (vertex group + Mask modifier; nothing is deleted)"""
+
+    bl_idname = "arpc.hide_body_under_clothes"
+    bl_label = "Hide Body Under Clothes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    test_poses: BoolProperty(
+        name="Test Poses", default=True,
+        description="Keep faces that show when a joint under the garments bends")
+    pose_angle: FloatProperty(name="Bend Angle", default=45.0, min=5.0, max=120.0)
+
+    def execute(self, context):
+        from . import clothing_ops
+
+        body = context.active_object
+        garments = [o for o in context.selected_objects if o.type == "MESH" and o is not body]
+        if body is None or body.type != "MESH" or not garments:
+            self.report({"ERROR"}, "Select the garments, then the body last (active)")
+            return {"CANCELLED"}
+        try:
+            lines = clothing_ops.hide_body_under_clothes(body, garments, self.pose_angle, self.test_poses)
+        except ValueError as err:
+            self.report({"ERROR"}, str(err))
+            return {"CANCELLED"}
+        for line in lines:
+            self.report({"INFO"}, line)
+        return {"FINISHED"}
+
+
 class ARPC_OT_smart_get_selected(bpy.types.Operator):
     bl_idname = "arpc.smart_get_selected"
     bl_label = "Smart: Get Selected Objects"
@@ -717,6 +780,8 @@ class ARPC_PT_skin(bpy.types.Panel):
         layout.operator("arpc.post_weights", icon="WEIGHT_PAINT_HLT")
         layout.operator("arpc.create_facial_shape_keys", icon="SHAPEKEY_DATA")
         layout.operator("arpc.prepare_face", icon="MONKEY")
+        layout.operator("arpc.fit_clothing_weights", icon="MOD_CLOTH")
+        layout.operator("arpc.hide_body_under_clothes", icon="HIDE_ON")
         layout.prop(context.scene, "arpc_bind_split", text="Bind Split Parts")
         layout.prop(context.scene, "arpc_bind_scale_fix", text="Bind Scale Fix")
         layout.prop(context.scene, "arpc_bind_optimize", text="Bind Optimize High Res")
@@ -846,6 +911,8 @@ CLASSES = (
     ARPC_OT_apply_bendy,
     ARPC_OT_create_shape_keys,
     ARPC_OT_prepare_face,
+    ARPC_OT_fit_clothing_weights,
+    ARPC_OT_hide_body_under_clothes,
     ARPC_OT_refine_weights,
     ARPC_OT_smart_get_selected,
     ARPC_OT_smart_turn,

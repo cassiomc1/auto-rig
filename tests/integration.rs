@@ -158,6 +158,324 @@ fn headless_features_cli_reports_audit_and_coverage_failures() {
     assert!((report.get("error").unwrap().as_f64().unwrap() - 7.0).abs() < 1e-5);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    Open,
+    Capped,
+}
+
+/// Tube along +X with outward faces, optionally capped (JSON arrays).
+fn tube_json(
+    x0: f64,
+    x1: f64,
+    r: f64,
+    rings: usize,
+    segs: usize,
+    ends: Ends,
+) -> (String, String, Vec<f64>) {
+    let mut p = Vec::new();
+    let mut xs = Vec::new();
+    for i in 0..=rings {
+        let x = x0 + (x1 - x0) * i as f64 / rings as f64;
+        for j in 0..segs {
+            let a = 2.0 * std::f64::consts::PI * j as f64 / segs as f64;
+            p.push(format!("[{x},{},{}]", r * a.cos(), r * a.sin()));
+            xs.push(x);
+        }
+    }
+    let mut t = Vec::new();
+    for i in 0..rings {
+        for j in 0..segs {
+            let (a, b) = (i * segs + j, i * segs + (j + 1) % segs);
+            let (c, d) = ((i + 1) * segs + j, (i + 1) * segs + (j + 1) % segs);
+            t.push(format!("[{a},{b},{c}]"));
+            t.push(format!("[{b},{d},{c}]"));
+        }
+    }
+    if ends == Ends::Capped {
+        let c0 = p.len();
+        p.push(format!("[{x0},0,0]"));
+        p.push(format!("[{x1},0,0]"));
+        xs.push(x0);
+        xs.push(x1);
+        let last = rings * segs;
+        for j in 0..segs {
+            let (a, b) = (j, (j + 1) % segs);
+            t.push(format!("[{c0},{b},{a}]"));
+            t.push(format!("[{},{},{}]", c0 + 1, last + a, last + b));
+        }
+    }
+    (p.join(","), t.join(","), xs)
+}
+
+fn arm_weights_json(xs: &[f64], rigid: Option<&str>) -> String {
+    xs.iter()
+        .map(|&x| match rigid {
+            Some(b) => format!("[[\"{b}\",1]]"),
+            None => {
+                let t = ((x - 0.4) / 0.2).clamp(0.0, 1.0);
+                format!("[[\"upper\",{}],[\"lower\",{t}]]", 1.0 - t)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+const ARM_BONES: &str = r#"[{"name":"root","head":[-1,0,0],"tail":[0,0,0]},
+    {"name":"upper","parent":"root","head":[0,0,0],"tail":[0.5,0,0]},
+    {"name":"lower","parent":"upper","head":[0.5,0,0],"tail":[1,0,0]}]"#;
+
+#[test]
+fn clothing_cli_tools() {
+    let (bp, bt, bx) = tube_json(-1.0, 1.0, 0.05, 40, 16, Ends::Capped);
+    let (sp, st, sx) = tube_json(0.15, 0.95, 0.056, 32, 16, Ends::Open);
+    let body = format!(r#"{{"positions":[{bp}],"triangles":[{bt}]}}"#);
+    let cloth = format!(r#"{{"positions":[{sp}],"triangles":[{st}]}}"#);
+    let bw = arm_weights_json(&bx, None);
+    // transfer: every sleeve vertex gets weights, the forearm end follows "lower"
+    let input = format!(r#"{{"body":{body},"body_weights":[{bw}],"cloth":{cloth}}}"#);
+    let (ok, text, err) = run_json_cli("transfer-weights", &input, None).unwrap();
+    assert!(ok, "{err}");
+    let out = arp_clone::json::parse(&text).unwrap();
+    let weights = out.get("weights").and_then(|w| w.as_arr()).unwrap();
+    assert_eq!(weights.len(), sx.len());
+    assert!(weights.iter().all(|w| !w.as_arr().unwrap().is_empty()));
+    // stress: a sleeve weighted only to the upper arm goes into the bent forearm (exit 1)
+    let rigid = arm_weights_json(&sx, Some("upper"));
+    let input = format!(
+        r#"{{"body":{body},"body_weights":[{bw}],"cloth":{cloth},"cloth_weights":[{rigid}],"bones":{ARM_BONES}}}"#
+    );
+    let (ok, text, _) = run_json_cli("clothing-stress", &input, None).unwrap();
+    assert!(!ok);
+    let out = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(out.get("pass").and_then(|v| v.as_bool()), Some(false));
+    let worst = out.get("worst").unwrap();
+    assert_eq!(worst.get("bone").and_then(|v| v.as_str()), Some("lower"));
+    // a properly skinned sleeve passes
+    let good = arm_weights_json(&sx, None);
+    let input = format!(
+        r#"{{"body":{body},"body_weights":[{bw}],"cloth":{cloth},"cloth_weights":[{good}],"bones":{ARM_BONES}}}"#
+    );
+    let (ok, text, _) = run_json_cli("clothing-stress", &input, None).unwrap();
+    assert!(ok, "{text}");
+    // cull: faces under the sleeve are hidden, faces past its ends are not
+    let input = format!(r#"{{"body":{body},"covers":[{cloth}]}}"#);
+    let (ok, text, err) = run_json_cli("cull-hidden", &input, None).unwrap();
+    assert!(ok, "{err}");
+    let out = arp_clone::json::parse(&text).unwrap();
+    assert!(out.get("hidden_count").and_then(|v| v.as_f64()).unwrap() > 0.0);
+    // inside-mesh: winding number of an inside and an outside point
+    let input = format!(r#"{{"mesh":{body},"points":[[0,0,0],[0,0.2,0]]}}"#);
+    let (ok, text, _) = run_json_cli("inside-mesh", &input, None).unwrap();
+    assert!(ok);
+    let out = arp_clone::json::parse(&text).unwrap();
+    let inside: Vec<bool> = out
+        .get("inside")
+        .and_then(|v| v.as_arr())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_bool())
+        .collect();
+    assert_eq!(inside, vec![true, false]);
+    // strap: weights blend the first and last bone of the chain
+    let input = format!(
+        r#"{{"cloth":{cloth},"mode":"strap","bone_chain":["upper","lower"],"bones":{ARM_BONES}}}"#
+    );
+    let (ok, text, err) = run_json_cli("transfer-weights", &input, None).unwrap();
+    assert!(ok, "{err}");
+    let out = arp_clone::json::parse(&text).unwrap();
+    assert_eq!(out.get("method").and_then(|v| v.as_str()), Some("strap"));
+    // layers: a jacket worn over the sleeve but sitting under it at rest is reported
+    let (jp, jt, jx) = tube_json(0.2, 0.9, 0.053, 28, 16, Ends::Open);
+    let jw = arm_weights_json(&jx, None);
+    let input = format!(
+        r#"{{"body":{body},"body_weights":[{bw}],"bones":{ARM_BONES},"poses":[],"garments":[
+        {{"name":"sleeve","positions":[{sp}],"triangles":[{st}],"weights":[{good}]}},
+        {{"name":"jacket","positions":[{jp}],"triangles":[{jt}],"weights":[{jw}],"over":["sleeve"]}}]}}"#
+    );
+    let (ok, text, err) = run_json_cli("clothing-stress", &input, None).unwrap();
+    assert!(ok, "{text}{err}");
+    let out = arp_clone::json::parse(&text).unwrap();
+    assert!(out.get("rest_under").and_then(|v| v.as_f64()).unwrap() > 100.0);
+    assert!(text.contains("under 'sleeve' at rest"), "{text}");
+    // fit: a sleeve sunk into the arm comes out
+    let (fp, ft, _) = tube_json(0.15, 0.95, 0.046, 32, 16, Ends::Open);
+    let input = format!(r#"{{"body":{body},"cloth":{{"positions":[{fp}],"triangles":[{ft}]}}}}"#);
+    let (ok, text, err) = run_json_cli("fit-clothing", &input, None).unwrap();
+    assert!(ok, "{text}{err}");
+    let out = arp_clone::json::parse(&text).unwrap();
+    let g = &out.get("garments").and_then(|v| v.as_arr()).unwrap()[0];
+    assert!(g.get("inside_before").and_then(|v| v.as_f64()).unwrap() > 100.0);
+    assert_eq!(g.get("inside_after").and_then(|v| v.as_f64()), Some(0.0));
+}
+
+#[test]
+fn pose_from_points_cli_writes_a_valid_clip() {
+    let dir = std::env::temp_dir().join(format!("arpc-points-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let rig = dir.join("rig.json");
+    let glb = dir.join("rig.glb");
+    let out_glb = dir.join("anim.glb");
+    let made = std::process::Command::new(bin)
+        .args(["preset", "human", "--out"])
+        .arg(&rig)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let exported = std::process::Command::new(bin)
+        .arg("export-skeleton")
+        .arg(&rig)
+        .args(["--profile", "lampiao_gltf", "--out"])
+        .arg(&glb)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    // the GLB's own joints as a rest skeleton (names, parents, heads)
+    let report = std::process::Command::new(bin)
+        .arg("validate-glb")
+        .arg(&glb)
+        .output()
+        .unwrap();
+    let report = arp_clone::json::parse(&String::from_utf8(report.stdout).unwrap()).unwrap();
+    let joints: Vec<String> = report
+        .get("joint_names")
+        .and_then(|v| v.as_arr())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(joints.len() > 3);
+    // a two-bone chain named like the first two joints, swinging over 3 frames
+    let (a, b) = (&joints[0], &joints[1]);
+    let input = format!(
+        r#"{{"bones":[{{"name":"{a}","head":[0,0,1],"tail":[0,0,1.2]}},{{"name":"{b}","parent":"{a}","head":[0,0,1.2],"tail":[0,0,1.4]}}],
+        "smooth":0,
+        "frames":[{{"{a}":[0,0,1],"{b}":[0,0,1.2],"{b}:tail":[0,0,1.4]}},
+                  {{"{a}":[0,0,1],"{b}":[0,0.05,1.19],"{b}:tail":[0,0.15,1.37]}},
+                  {{"{a}":[0,0,1],"{b}":[0,0.1,1.17],"{b}:tail":[0,0.25,1.3]}}]}}"#
+    );
+    let points = dir.join("points.json");
+    std::fs::write(&points, input).unwrap();
+    let run = std::process::Command::new(bin)
+        .arg("pose-from-points")
+        .arg(&points)
+        .arg("--glb")
+        .arg(&glb)
+        .arg("--glb-out")
+        .arg(&out_glb)
+        .args(["--clip", "swing"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = arp_clone::json::parse(&String::from_utf8(run.stdout).unwrap()).unwrap();
+    assert!(
+        out.get("residual_deg")
+            .and_then(|r| r.get("max"))
+            .and_then(|v| v.as_f64())
+            .unwrap()
+            < 2.0
+    );
+    let check = std::process::Command::new(bin)
+        .arg("validate-glb")
+        .arg(&out_glb)
+        .args(["--clips", "swing", "--min-rot-bones", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+    // the clip as stress poses: a body part skinned to the swinging joint
+    // pokes through a garment skinned to its parent (Z-up rig space)
+    let tube = |r: f64, z0: f64, z1: f64| {
+        let (mut p, mut t) = (Vec::new(), Vec::new());
+        for i in 0..=12 {
+            let z = z0 + (z1 - z0) * f64::from(i) / 12.0;
+            for j in 0..16 {
+                let a = std::f64::consts::TAU * f64::from(j) / 16.0;
+                p.push(format!("[{},{},{z}]", r * a.cos(), r * a.sin()));
+            }
+        }
+        for i in 0..12 {
+            for j in 0..16 {
+                let (a, b) = (i * 16 + j, i * 16 + (j + 1) % 16);
+                t.push(format!("[{a},{b},{}]", b + 16));
+                t.push(format!("[{a},{},{}]", b + 16, a + 16));
+            }
+        }
+        let n = p.len();
+        p.push(format!("[0,0,{z0}]"));
+        p.push(format!("[0,0,{z1}]"));
+        for j in 0..16 {
+            let k = (j + 1) % 16;
+            t.push(format!("[{n},{k},{j}]"));
+            t.push(format!("[{},{},{}]", n + 1, 192 + j, 192 + k));
+        }
+        (p.join(","), t.join(","), n + 2)
+    };
+    let (bp, bt, bn) = tube(0.08, 1.06, 1.6);
+    let (gp, gt, gn) = tube(0.09, 0.95, 1.35);
+    let weights = |bone: &str, n: usize| vec![format!(r#"[["{bone}",1]]"#); n].join(",");
+    let stress = |b: &str, g: &str| {
+        format!(
+            r#"{{"body":{{"positions":[{bp}],"triangles":[{bt}]}},"body_weights":[{}],
+            "cloth":{{"positions":[{gp}],"triangles":[{gt}]}},"cloth_weights":[{}]}}"#,
+            weights(b, bn),
+            weights(g, gn)
+        )
+    };
+    let path = dir.join("clip_stress.json");
+    std::fs::write(&path, stress(b, a)).unwrap();
+    let run = std::process::Command::new(bin)
+        .arg("clothing-stress")
+        .arg(&path)
+        .arg("--glb")
+        .arg(&out_glb)
+        .args(["--clip", "swing"])
+        .output()
+        .unwrap();
+    let out = arp_clone::json::parse(&String::from_utf8(run.stdout).unwrap()).unwrap();
+    let clip = out.get("clip").unwrap();
+    // a lampiao_gltf skeleton keeps Z-up numbers: no conversion is picked
+    assert_eq!(clip.get("convert").and_then(|v| v.as_str()), Some("none"));
+    assert_eq!(clip.get("sampled").and_then(|v| v.as_f64()), Some(3.0));
+    let poses = out.get("poses").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(poses.len(), 3);
+    assert!(poses[0]
+        .get("pose")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .starts_with("swing @"));
+    assert_eq!(
+        poses[0].get("new_inside").and_then(|v| v.as_f64()),
+        Some(0.0)
+    );
+    assert_eq!(out.get("pass").and_then(|v| v.as_bool()), Some(false));
+    assert!(!run.status.success());
+    // weights that name no joint of the GLB are refused
+    std::fs::write(&path, stress("nope", "nada")).unwrap();
+    let run = std::process::Command::new(bin)
+        .arg("clothing-stress")
+        .arg(&path)
+        .arg("--glb")
+        .arg(&out_glb)
+        .args(["--clip", "swing"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("no weighted bone is a joint"));
+}
+
 #[test]
 fn face_shapes_cli_and_facial_fit() {
     // a cube has no face: reported, not guessed, and the command fails
@@ -266,6 +584,12 @@ fn headless_features_mcp_stdio() {
         "solve_fabrik",
         "bind_geodesic",
         "face_shapes",
+        "transfer_weights_surface",
+        "clothing_stress",
+        "cull_hidden_faces",
+        "inside_mesh",
+        "pose_from_points",
+        "fit_clothing",
     ] {
         assert!(tools
             .iter()
