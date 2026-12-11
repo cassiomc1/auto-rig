@@ -74,6 +74,21 @@ fn trigger_name(name: &str) -> String {
     out.trim_end_matches('_').to_string()
 }
 
+/// Makes names unique by appending `_2`, `_3`, … to repeats.
+fn unique(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for n in names {
+        let mut t = n.clone();
+        let mut k = 2;
+        while out.contains(&t) {
+            t = format!("{n}_{k}");
+            k += 1;
+        }
+        out.push(t);
+    }
+    out
+}
+
 fn transition(from: &str, to: &str, when: &str, blend: f64) -> Json {
     Json::obj(vec![
         ("from".into(), Json::s(from)),
@@ -92,32 +107,58 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
         return Err("blend must be a non-negative number of seconds".into());
     }
     let kinds: Vec<(Kind, &str)> = clips.iter().map(kind_of).collect();
-    let state = |c: &ClipSummary| short(&c.name).to_string();
+    // state names: the short clip name, or the full one when two clips share it (`A|Walk`, `B|Walk`)
+    let names = unique(
+        clips
+            .iter()
+            .map(|c| {
+                let s = short(&c.name);
+                if clips.iter().filter(|o| short(&o.name) == s).count() > 1 {
+                    c.name.clone()
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect(),
+    );
     let default = match &opts.default {
         Some(d) => clips
             .iter()
-            .find(|c| c.name == *d || short(&c.name) == d)
-            .map(state)
+            .position(|c| c.name == *d || short(&c.name) == d)
+            .map(|i| names[i].clone())
             .ok_or_else(|| format!("default state '{d}' is not a clip of the GLB"))?,
-        None => clips
-            .iter()
-            .zip(&kinds)
-            .find(|(_, k)| k.0 == Kind::Idle)
-            .or_else(|| {
-                clips
-                    .iter()
-                    .zip(&kinds)
-                    .find(|(_, k)| matches!(k.0, Kind::Loop | Kind::Flight))
-            })
-            .map_or_else(|| state(&clips[0]), |(c, _)| state(c)),
+        None => {
+            let first = |f: &dyn Fn(Kind) -> bool| kinds.iter().position(|k| f(k.0));
+            let i = first(&|k| k == Kind::Idle)
+                .or_else(|| first(&|k| matches!(k, Kind::Loop | Kind::Flight)))
+                .unwrap_or(0);
+            names[i].clone()
+        }
+    };
+    let mut triggers: Vec<String> = vec!["speed".into(), "flying".into()];
+    let mut trigger_for = |clip: &str| -> String {
+        let base = trigger_name(clip);
+        let base = if base.is_empty() {
+            "clip".to_string()
+        } else {
+            base
+        };
+        let mut t = base.clone();
+        let mut k = 2;
+        while triggers.contains(&t) {
+            t = format!("{base}_{k}");
+            k += 1;
+        }
+        triggers.push(t.clone());
+        t
     };
     let mut states = Vec::new();
     let mut params: Vec<Json> = Vec::new();
     let mut transitions = Vec::new();
     let mut moves: Vec<(f64, String)> = Vec::new();
     let mut flights: Vec<String> = Vec::new();
-    for (c, (k, source)) in clips.iter().zip(&kinds) {
-        let name = state(c);
+    for ((c, (k, source)), name) in clips.iter().zip(&kinds).zip(&names) {
+        let name = name.clone();
         let looping = !matches!(k, Kind::OneShot);
         let kind = match k {
             Kind::Idle => "idle",
@@ -138,7 +179,7 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
             Kind::Move(v) => moves.push((*v, name)),
             Kind::Flight => flights.push(name),
             Kind::OneShot | Kind::Loop if name != default => {
-                let trig = trigger_name(&c.name);
+                let trig = trigger_for(&c.name);
                 params.push(Json::obj(vec![
                     ("name".into(), Json::s(&trig)),
                     ("type".into(), Json::s("trigger")),
@@ -164,21 +205,19 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
             ]),
         );
         moves.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut below = default.clone();
+        // slowest to fastest, each a step above the one before; the default (idle) sits below the slowest, unless
+        // the default is itself a locomotion clip (no idle), when the slowest clip is the bottom of the ladder
+        let mut below = if moves.iter().any(|m| m.1 == default) {
+            None
+        } else {
+            Some(default.clone())
+        };
         for (v, name) in &moves {
-            transitions.push(transition(
-                &below,
-                name,
-                &format!("speed > {v}"),
-                opts.blend,
-            ));
-            transitions.push(transition(
-                name,
-                &below,
-                &format!("speed <= {v}"),
-                opts.blend,
-            ));
-            below = name.clone();
+            if let Some(b) = &below {
+                transitions.push(transition(b, name, &format!("speed > {v}"), opts.blend));
+                transitions.push(transition(name, b, &format!("speed <= {v}"), opts.blend));
+            }
+            below = Some(name.clone());
         }
     }
     if let Some(hub) = flights.first() {
@@ -191,7 +230,7 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
             transitions.push(transition(hub, &default, "!flying", opts.blend));
         }
         for other in &flights[1..] {
-            let trig = trigger_name(other);
+            let trig = trigger_for(other);
             params.push(Json::obj(vec![
                 ("name".into(), Json::s(&trig)),
                 ("type".into(), Json::s("trigger")),
@@ -214,7 +253,7 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
         ("transitions".into(), Json::Arr(transitions)),
         (
             "notes".into(),
-            Json::s("when: a condition on the parameters, trigger:<name>, or end (the clip finished). from \"*\" is any state. blend in seconds."),
+            Json::s("when: a condition on the parameters, trigger:<name>, or end (the clip finished; for a loop, one full cycle). from \"*\" is any state. blend in seconds."),
         ),
     ]))
 }
@@ -313,6 +352,45 @@ mod tests {
             "open seam reads as a one-shot"
         );
         assert_eq!(trigger_name("Armature|Spin Around"), "spin_around");
+        // two rigs' clips with one short name stay two states; a walk-only character starts from Walk
+        let twins = [clip("A|Walk", 0.0), clip("B|Walk", 0.0), clip("A|Run", 0.0)];
+        let sm = build(&twins, "x.glb", &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let names: Vec<String> = sm
+            .get("states")
+            .and_then(Json::as_arr)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| {
+                        s.get("name")
+                            .and_then(Json::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(names, ["A|Walk", "B|Walk", "Run"]);
+        let walk = StateMachineOpts {
+            default: Some("A|Walk".into()),
+            blend: 0.2,
+        };
+        let sm = build(&twins, "x.glb", &walk).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            whens(&sm, "A|Walk").iter().all(|(to, _)| to != "A|Walk"),
+            "no self-transition"
+        );
+        assert!(whens(&sm, "A|Walk").contains(&("B|Walk".into(), "speed > 0.1".into())));
+        // a faster default still sits in the ladder by speed: Run drops to a walk at speed <= 2
+        let run = StateMachineOpts {
+            default: Some("Run".into()),
+            blend: 0.2,
+        };
+        let sm = build(&twins, "x.glb", &run).unwrap_or_else(|e| unreachable!("{e}"));
+        let from_run = whens(&sm, "Run");
+        assert!(
+            from_run.iter().all(|(_, w)| w == "speed <= 2"),
+            "{from_run:?}"
+        );
+        assert!(whens(&sm, "B|Walk").contains(&("Run".into(), "speed > 2".into())));
         let bad = StateMachineOpts {
             default: Some("Nope".into()),
             blend: 0.2,
