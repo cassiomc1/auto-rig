@@ -544,6 +544,12 @@ Limbs** (serialized in the `RigDef` JSON `limbs` list).
   to `c_eye_target.x` + `Auto-eyelids` + `Blink Pose`, brows (soft/linear),
   eyelids aligned to the globe, lips (4 quadrants, roll, sticky, squishy,
   retain), `Muzzle` for animals [D1, D2].
+- **Shape keys (Shape Keys / Mixed):** `blink_l/r`, `eye_look_up/down` (Eyes),
+  `brow_raise/lower` (Eyebrows), `jaw_open`, `mouth_smile`, `mouth_pout` and the
+  lip-sync vowels `viseme_aa/ih/ou/ee/oh` (Lips; VRM 1.0's aa/ih/ou/ee/oh),
+  `chin_raise` (Chin), `tongue_out` (Tongue). The host creates them empty, to
+  sculpt; lampiao's `lipsync` drives `jaw_open` + the visemes + blinks from a
+  voice WAV and its English or Portuguese transcript, by these names.
 - **Shape Keys Tools (host):** guided `TRANSFORMS` driver creation and
   `Corrective Shape Keys` by relative bone angle [D1].
 

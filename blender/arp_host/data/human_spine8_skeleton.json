@@ -3850,6 +3850,11 @@
     "jaw_open",
     "mouth_smile",
     "mouth_pout",
+    "viseme_aa",
+    "viseme_ih",
+    "viseme_ou",
+    "viseme_ee",
+    "viseme_oh",
     "chin_raise",
     "tongue_out"
   ],
