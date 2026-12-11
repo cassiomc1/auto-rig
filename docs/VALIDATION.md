@@ -26,11 +26,11 @@ installed; they cannot be completed from this repository alone.
 ```bash
 cargo fmt --check                                              # Rust formatting
 cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
-cargo test                                                     # Rust core (187 tests: 171 unit + 16 integration)
+cargo test                                                     # Rust core (227 tests: 208 unit + 19 integration)
 ./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
 ./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_blender_host.py     # Blender binding (104 checks locally on 5.3; CI uses 4.5)
+  --python-exit-code 1 --python tests/test_blender_host.py     # Blender binding (136 checks locally on 5.3; CI uses 4.5)
 blender --background --factory-startup \
   --python-exit-code 1 --python tests/test_spring_bake.py      # spring-bone bake (16 checks)
 blender --background --factory-startup \

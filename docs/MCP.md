@@ -60,7 +60,7 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (32)
+### Tools (40)
 
 | Tool | Description |
 |---|---|
@@ -94,6 +94,12 @@ args = ["mcp"]
 | `solve_fabrik` | Solve a single fixed-root IK chain with constant segment lengths and explicit convergence reporting. |
 | `bind_geodesic` | Bind weights using Dijkstra distances on supplied surface edges, reporting unseeded components rather than bridging them. |
 | `face_shapes` | Find a head's mouth, chin, jaw hinge and brow with depth rays and return sparse offsets for `jaw_open`, `viseme_aa/ih/ou/ee/oh`, `mouth_smile`, `mouth_pout`, `chin_raise`, `brow_raise/lower`, plus facial bone placements; `found: false` with a reason when there is no face, `mouth_closed` when the lips are one surface. |
+| `transfer_weights_surface` | Skin a garment from a weighted body: each garment vertex blends the weights of the body triangle under its closest point when the normals agree within 30 degrees (a sleeve takes no torso weight); the inside of a thick garment is tested with its normal flipped, so it takes the skin it covers; vertices with no such point (loose hems) are filled by a biharmonic solve over the garment. `mode: "strap"` with `bone_chain` and `bones` blends the first and last bone of the chain instead (belts, straps). Returns `weights`, `matched`, `inner`, `filled`, `fallback` and `warnings`. |
+| `clothing_stress` | Bend each joint that moves the garments (their own bones and the body bones under them) by +/-45 degrees, or play the frames of a GLB clip (`glb_path`, `clip`), and count garment vertices that newly enter the posed body (generalized winding number, so open bodies work), with max and p99 depth, and garment triangles that newly cross it (exact triangle-triangle test). With `garments[].over`, each garment is also checked against the garments under it. `pass: false` names the worst pose, count and depth. |
+| `fit_clothing` | Push garments out of the body and out of the garments under them: violating vertices go to the closest body point plus a gap of 0.15% of the body size, the rest follow a smooth displacement that fades with distance; `mode: "rigid"` moves each part as one piece. Reports inside, under and crossing counts before and after, p95 edge strain and the largest move; never returns more crossings than the input. |
+| `cull_hidden_faces` | Body faces covered by opaque garments at rest and, with weights and bones, in every test pose: rays from four samples per face in a 35-degree cone must all hit a garment within 4% of the body size. Returns `hidden` face indices; rays are samples, not a proof. |
+| `inside_mesh` | Inside/outside of query points by generalized winding number (open, non-manifold or multi-shell meshes too). Returns `winding` and `inside` per point and the mesh's open-edge count. |
+| `pose_from_points` | Turn joint positions per frame (pose trackers, mocap CSV) into pose-bone rotations, a root translation and a residual, with continuity, optional rate limit and zero-phase smoothing; with `glb_path`/`out_path`, adds the motion to a rig GLB as an animation clip. |
 | `evaluate_skinning` | SkinTokens-style metrics on raw data: active support (R_z / R_m at weight ≥ 0.1), voxel bone containment, LBS edge stretch under per-joint test poses, skeleton Chamfer J2J/J2B/B2B. |
 | `simulate_spring_chain` | Spring-bone chain with sphere/capsule colliders (static or per-frame), pre-roll, and loop seam blending; returns per-frame positions, contacts, and residual penetration. |
 | `export_skeleton_psk` | Write an Unreal ActorX `.psk` (UE5 mannequin names, ×100) from a rig, with an optional bound mesh and a rest-pose `.psa`. |
@@ -239,6 +245,106 @@ Save as `mesh.json`; run `arp-clone bind-geodesic mesh.json` or call `bind_geode
   binding. Disconnected islands and surface shortcuts need asset-specific
   review. There is one Dijkstra search per bone; working memory is
   O(VK + V + E), where K is the influence limit.
+
+### Clothing on a skinned body
+
+Save as `garment.json`; run `arp-clone fit-clothing garment.json` (when the
+garment sinks into the body), `transfer-weights`, then `clothing-stress` and
+`cull-hidden` on the same kind of input (MCP: `fit_clothing`,
+`transfer_weights_surface`, `clothing_stress`, `cull_hidden_faces`):
+
+```json
+{
+  "body": {"positions": [[0, 0, 0]], "triangles": [[0, 1, 2]]},
+  "body_weights": [[["upper_arm.l", 1.0]]],
+  "cloth": {"positions": [[0, 0, 0]], "triangles": [[0, 1, 2]]},
+  "cloth_weights": [[["upper_arm.l", 1.0]]],
+  "bones": [{"name": "upper_arm.l", "parent": "spine", "head": [0, 0, 0], "tail": [0.3, 0, 0]}]
+}
+```
+
+- `transfer-weights` needs `body`, `body_weights` and `cloth`; options are
+  `max_normal_angle` (30), `max_distance` (5% of the body size) and
+  `max_influences` (4, C0-continuous limit). A garment part with no accepted
+  body point at all (flipped normals, far away) takes the closest body point
+  and is listed in `fallback` with a warning.
+- An inner surface is one whose normal ray meets the skin it sits on (no
+  farther than twice its closest-body distance) and then the garment itself
+  (the far side of a sleeve or skirt); `inner` counts them. A shrug's sleeve
+  facing the torso across a gap is not one.
+  Hem rings mix wall and rim normals and may be filled instead.
+- `clothing-stress` needs `cloth_weights` and `bones` too. Generated poses
+  bend about each bone's local X axis; pass `poses` (`bone`, `axis`,
+  `angle_deg`) to choose them. It fails when more than `max_fraction`
+  (0.002) of the garment goes deeper than `depth_tolerance` (0.2% of the body
+  size). The CLI exits 1 on a fail; MCP returns the report with
+  `pass: false`.
+- The fill over loose parts is biharmonic (cotangent Laplacian with lumped
+  area mass, solved directly by a banded Cholesky in reverse Cuthill-McKee
+  order, or by conjugate gradient when too large), so weights blend smoothly
+  into the matched region; values are clamped to 0..1 and renormalized.
+- `transfer-weights` with `"mode": "strap"`, `bone_chain` (names, first to
+  last) and `bones` gives each vertex the first and last bone of the chain,
+  blended by its projection on the segment between their heads.
+- Layers: instead of `cloth`/`cloth_weights`, give `garments`
+  (`name`, `positions`, `triangles`, `weights`, `over`: names of the garments
+  directly under it). Unknown names and cycles are errors. A garment vertex
+  is under a lower garment when the closest point of that garment lies across
+  its surface (within 5% of the body size) and is farther from the body than
+  the vertex; this does not depend on normal orientation. Vertices already
+  under at rest are reported as `rest_under` with a warning, not counted in
+  the poses.
+- Each pose entry has `garment`, `against` (`body` or a garment), `pose`,
+  `bone`, `angle_deg`, `new_inside`, `fraction`, `max_depth`, `p99_depth`,
+  `crossings`, `new_crossings` and `crossing_fraction`. A pose fails when
+  either fraction exceeds `max_fraction`, so a coarse garment whose edge cuts
+  a finger with no vertex inside still fails. Touching and coplanar contacts
+  are not crossings: an edge that passes exactly through a vertex or edge of
+  the other mesh (both meshes with a loop on the same plane) can be missed.
+- Clip poses: `glb_path` and `clip` (CLI `--glb`, `--clip`) sample up to
+  `max_frames` (24, first and last kept; 0 for every key time) of a skinned
+  GLB's clip and pose the meshes by linear blend skinning with the joints'
+  matrices (inverse bind matrices when the skin has them). Weight bone names
+  must be joint names. `convert` maps GLB coordinates to the meshes': `auto`
+  (default; whichever puts more joints inside the body bounds), `y_to_z`
+  (standard Y-up glTF into auto-rig's Z-up space) or `none` (a `lampiao_gltf`
+  skeleton export keeps Z-up numbers). `bones` is optional with a clip.
+- `fit-clothing` takes `body` and `cloth` or `garments` (`name`, `positions`,
+  `triangles`, `mode`: `cloth` or `rigid`, `over`). Options: `gap_ratio`
+  (0.0015), `radius_ratio` (0.02, how far a push fades), `sweeps` (8).
+  Coincident vertices (UV seams) move together. The CLI exits 1 when a vertex
+  is left inside the body or under a lower layer. This is projection and smoothing, not a simulation: no
+  self-collision.
+- `cull-hidden` takes `covers` (`positions`, `triangles`, optional
+  `weights`, `double_sided`). A single-sided garment hides only from the side
+  it faces. Test poses run only when the body and every cover are weighted
+  and `bones` is given. Nothing is deleted: the output is a list of faces.
+- `inside-mesh` takes `mesh` and `points`; a winding number of 0.5 or more
+  is inside. Ray parity and voxel flood fill (`evaluate_skinning`'s
+  containment) leak on open meshes; this does not.
+
+### Joint points to animation
+
+`arp-clone pose-from-points points.json [--glb rig.glb --glb-out out.glb --clip walk]`
+(MCP `pose_from_points` with `glb_path`, `out_path`, `clip`):
+
+```json
+{
+  "bones": [{"name": "hips", "head": [0, 0, 1], "tail": [0, 0, 1.1]},
+            {"name": "spine", "parent": "hips", "head": [0, 0, 1.1], "tail": [0, 0, 1.3]}],
+  "frames": [{"hips": [0, 0, 1], "spine": [0, 0, 1.1], "spine:tail": [0, 0, 1.3]}],
+  "map": {"pelvis": "hips"},
+  "fps": 30, "up": "z", "smooth": 0.3, "max_step": 0
+}
+```
+
+- A point named like a bone is its head; `bone:tail` is a tail (needed for
+  leaves). `map` renames tracker points. `up: "y"` reads Y-up points.
+- Rotations are pose-bone quaternions (x, y, z, w) relative to the rest
+  pose; `residual_deg` is the angle left between each solved bone and its
+  target. `smooth` lags fast motion; set 0 for raw frames.
+- The GLB clip matches joints by name and reports `unmatched_bones`; the
+  input GLB is not changed.
 
 ### CLI exit status versus MCP results
 

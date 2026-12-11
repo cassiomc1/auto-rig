@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
   <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-187%20Rust%20%2B%20254%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-227%20Rust%20%2B%20286%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -66,6 +66,13 @@ src/
                             four paws, trunk) and Dog/Horse template fitting
   facial.rs                 facial bone derivation + shape-key naming
   face.rs                   face landmarks from depth rays + generated mouth/brow keys
+  surface.rs                triangle BVH, closest point, rays, generalized
+                            winding number (inside/outside of open meshes)
+  clothing.rs               garment weight transfer (surface, biharmonic fill,
+                            strap), stress poses and clip frames with layers
+                            and exact crossings, body faces hidden under clothes
+  garment_fit.rs            push garments out of the body and lower layers
+  pose_points.rs            joint points per frame -> bone rotations + GLB clip
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
   export_profiles.rs        lampiao_gltf / unity / ue / godot /
@@ -89,6 +96,8 @@ blender/
     export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
     psk_io.py               Unreal ActorX PSK/PSA writer
     face_ops.py             Prepare Face: Python mirror of src/face.rs + mouth cut
+    clothing_ops.py         Fit Clothing Weights + Hide Body Under Clothes
+                            (Python mirror of src/clothing.rs)
     retarget_ops.py         blocky_r15 preset + direction-based retarget bake
     accessory_ops.py        accessory rigidify/merge + spring-bone bake
     ui.py                   N-panel tabs (ARP), operators, control picker
@@ -126,7 +135,7 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **34 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **40 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
@@ -134,6 +143,7 @@ It exposes **34 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
 `classify_creature`, `fit_quadruped`, `extract_curve_skeleton`, `normalize_rig_pose`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`, `face_shapes`,
+`transfer_weights_surface`, `clothing_stress`, `fit_clothing`, `cull_hidden_faces`, `inside_mesh`, `pose_from_points`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
 `validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
@@ -144,7 +154,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 187 tests: 171 unit + 16 end-to-end integration
+cargo test            # 227 tests: 208 unit + 19 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -298,6 +308,12 @@ binding pipeline automatically.
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
 | `face-shapes face.json` | `face_shapes` | Find the mouth, chin, jaw hinge and brow of a head mesh with depth rays and fill `jaw_open`, the visemes, smile, pout, chin and brow keys (sparse offsets) plus facial bone placements; reports a closed mouth and keys it cannot make. The Blender **Prepare Face** button does the same on the selected mesh and opens a closed mouth |
+| `transfer-weights garment.json` | `transfer_weights_surface` | Skin a garment from the body surface under it (normals within 30 degrees, so a sleeve takes no torso weight; the inside of a thick garment takes the skin it covers); loose hems are filled over the garment. The Blender **Fit Clothing Weights** button does the same on the selected garments |
+| `clothing-stress garment.json [--glb anim.glb --clip NAME]` | `clothing_stress` | Bend each joint that moves the garments +/-45 degrees (or play a GLB clip) and count vertices that go into the body or under a lower layer, and triangles that cross; exits 1 on a fail |
+| `fit-clothing garment.json` | `fit_clothing` | Push garments out of the body (and lower layers) with a 0.15% gap and a smooth fade; exits 1 when a vertex is left inside or under a lower layer |
+| `cull-hidden covers.json` | `cull_hidden_faces` | List the body faces the garments cover at rest and in the test poses (ray samples). The Blender **Hide Body Under Clothes** button masks them with a vertex group and a Mask modifier |
+| `inside-mesh query.json` | `inside_mesh` | Inside/outside by generalized winding number, open meshes included |
+| `pose-from-points points.json [--glb rig.glb --glb-out out.glb] [--clip NAME]` | `pose_from_points` | Joint positions per frame (trackers, mocap) to bone rotations, root translation and residual, smoothed; optionally written into a rig GLB as a clip |
 | `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N] [--quadruped] [--moving-groups name=j1+j2,...]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`, `moving_groups`, `quadruped`) | Clip contract: required clips and skin joints, at least N joints whose rotation changes in each required clip, and at least one rotating joint per group (`--quadruped`: one group per leg) |
 | `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend\|keep-travel] [--up 0,1,0]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); `keep-travel` closes only the non-travel part of translation seams; warns on seams above the largest key step or 3x it (not a whole cycle); closed loops stay byte-identical; rewrites only BIN floats |
 | `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |

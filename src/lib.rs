@@ -16,9 +16,11 @@
 //! GLB + JSON manifest artifacts directly.
 
 pub mod audit;
+pub mod clothing;
 pub mod export_profiles;
 pub mod face;
 pub mod facial;
+pub mod garment_fit;
 pub mod glb_anim;
 pub mod gltf;
 pub mod json;
@@ -26,6 +28,7 @@ pub mod kinematics;
 pub mod mathx;
 pub mod mcp;
 pub mod naming;
+pub mod pose_points;
 pub mod presets;
 pub mod psk;
 pub mod quadruped;
@@ -38,6 +41,7 @@ pub mod skin;
 pub mod skin_metrics;
 pub mod smart;
 pub mod spring;
+pub mod surface;
 
 pub use export_profiles::ExportProfile;
 pub use rigdef::RigDef;
