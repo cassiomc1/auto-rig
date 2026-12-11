@@ -451,6 +451,12 @@ pub fn audit_animation_json(args: &Json) -> Result<Json, String> {
         Some(Json::Bool(b)) => *b,
         _ => return Err("looping must be a boolean".into()),
     };
+    let style = match args.get("style") {
+        None => false,
+        Some(Json::Bool(b)) => *b,
+        _ => return Err("style must be a boolean".into()),
+    };
+    let mut style_tracks: Vec<StyleTrack> = Vec::new();
     let times = args
         .get("times")
         .and_then(Json::as_arr)
@@ -512,6 +518,13 @@ pub fn audit_animation_json(args: &Json) -> Result<Json, String> {
         }
         let positions = animation_channel::<3>(track, "positions", times.len())?;
         let rotations = animation_channel::<4>(track, "rotations", times.len())?;
+        if style {
+            style_tracks.push(StyleTrack {
+                name: name.to_string(),
+                positions: positions.clone(),
+                rotations: rotations.clone(),
+            });
+        }
         if let Some(p) = positions {
             let p: Vec<_> = p
                 .into_iter()
@@ -660,12 +673,202 @@ pub fn audit_animation_json(args: &Json) -> Result<Json, String> {
     let valid = !issues
         .iter()
         .any(|v| v.get("severity").and_then(Json::as_str) == Some("error"));
-    Ok(Json::obj(vec![
+    let mut fields = vec![
         ("valid".into(), Json::Bool(valid)),
         ("frame_count".into(), Json::num(times.len() as f64)),
         ("track_count".into(), Json::num(tracks.len() as f64)),
         ("issues".into(), Json::Arr(issues)),
-    ]))
+    ];
+    if style {
+        let notes = if valid_times {
+            motion_style_notes(&times, &style_tracks)
+        } else {
+            Vec::new()
+        };
+        fields.push(("style".into(), Json::Arr(notes)));
+    }
+    Ok(Json::obj(fields))
+}
+
+/// One track as given, kept for the motion-craft notes.
+struct StyleTrack {
+    name: String,
+    positions: Option<Vec<[f64; 3]>>,
+    rotations: Option<Vec<[f64; 4]>>,
+}
+
+/// Below this a track is at rest (units/s or rad/s).
+const STYLE_STILL: f64 = 2.5e-3;
+/// A rest this long between two moves reads as a dead hold (seconds).
+const STYLE_DEAD_HOLD_S: f64 = 0.5;
+/// Samples at one constant velocity before a move reads mechanical.
+const STYLE_LINEAR_SAMPLES: usize = 8;
+
+fn style_note(code: &str, track: &str, channel: &str, frame: usize, hint: &str) -> Json {
+    Json::obj(vec![
+        ("code".into(), Json::s(code)),
+        ("track".into(), Json::s(track)),
+        ("channel".into(), Json::s(channel)),
+        ("frame".into(), Json::num(frame as f64)),
+        ("hint".into(), Json::s(hint)),
+    ])
+}
+
+/// Motion-craft notes (never errors, never change `valid`), the animation principles a clip can be read for from its
+/// samples alone: `DEAD_HOLD` (a rest of 0.5 s or more between two moves), `ABRUPT_START` / `ABRUPT_STOP` (rest to
+/// full speed, or back, within one sample), `POP` (one sample step far larger than both neighbours) and, for
+/// positions, `LINEAR_MOTION` (8+ samples at one constant velocity). Speeds are per second, so uneven sampling is
+/// fine. A note's `frame` is the sample index.
+fn motion_style_notes(times: &[f64], tracks: &[StyleTrack]) -> Vec<Json> {
+    let mut out = Vec::new();
+    let n = times.len();
+    if n < 3 {
+        return out;
+    }
+    for tr in tracks {
+        // per-sample step size into sample k (distance, or angle in radians), and its speed
+        let mut channels: Vec<(&str, Vec<f64>)> = Vec::new();
+        if let Some(p) = &tr.positions {
+            if p.iter().all(|v| v.iter().all(|x| animation_finite(*x))) {
+                channels.push((
+                    "position",
+                    (0..n)
+                        .map(|k| {
+                            if k == 0 {
+                                0.0
+                            } else {
+                                animation_distance(p[k - 1], p[k])
+                            }
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        if let Some(q) = &tr.rotations {
+            let unit: Option<Vec<[f64; 4]>> = q
+                .iter()
+                .map(|v| {
+                    let norm = v.iter().fold(0.0_f64, |a, x| a.hypot(*x));
+                    (v.iter().all(|x| animation_finite(*x)) && norm > 0.0)
+                        .then(|| v.map(|x| x / norm))
+                })
+                .collect();
+            if let Some(u) = unit {
+                channels.push((
+                    "rotation",
+                    (0..n)
+                        .map(|k| {
+                            if k == 0 {
+                                0.0
+                            } else {
+                                2.0 * animation_dot(u[k - 1], u[k]).abs().clamp(0.0, 1.0).acos()
+                            }
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        let moving_any: Vec<bool> = (0..n)
+            .map(|k| {
+                k > 0
+                    && channels
+                        .iter()
+                        .any(|(_, d)| d[k] / (times[k] - times[k - 1]) > STYLE_STILL)
+            })
+            .collect();
+        if !moving_any.iter().any(|m| *m) {
+            continue;
+        }
+        // DEAD_HOLD on the track as a whole
+        let mut k = 1;
+        while k < n {
+            if moving_any[k] {
+                k += 1;
+                continue;
+            }
+            let a = k;
+            while k < n && !moving_any[k] {
+                k += 1;
+            }
+            let held = times[(k - 1).max(a)] - times[a - 1];
+            if held >= STYLE_DEAD_HOLD_S && moving_any[1..a].iter().any(|m| *m) && k < n {
+                out.push(style_note("DEAD_HOLD", &tr.name, "all", a, "nothing moves for this long between two moves: keep the pose alive (a slow drift, breath or small settle) or cut the hold"));
+            }
+        }
+        for (channel, d) in &channels {
+            let sp: Vec<f64> = (0..n)
+                .map(|k| {
+                    if k == 0 {
+                        0.0
+                    } else {
+                        d[k] / (times[k] - times[k - 1])
+                    }
+                })
+                .collect();
+            let moving: Vec<bool> = sp
+                .iter()
+                .enumerate()
+                .map(|(k, v)| k > 0 && *v > STYLE_STILL)
+                .collect();
+            let peak = sp.iter().copied().fold(0.0, f64::max);
+            let floor = if *channel == "position" { 0.25 } else { 1.0 };
+            let fast = (peak * 0.5).max(floor);
+            for k in 2..n {
+                if sp[k - 1] >= fast && sp[k] < sp[k - 1] * 0.1 && !moving[k] {
+                    out.push(style_note("ABRUPT_STOP", &tr.name, channel, k, "it stops dead: ease out, or let it overshoot and settle, so the stop has a tail"));
+                }
+                if sp[k] >= fast && !moving[k - 1] && k + 1 < n && sp[k + 1] <= sp[k] * 1.5 {
+                    out.push(style_note("ABRUPT_START", &tr.name, channel, k, "it starts at full speed: ease in, or add a short anticipation the other way first"));
+                }
+            }
+            let pop_min = if *channel == "position" { 0.05 } else { 0.35 };
+            for k in 2..n - 1 {
+                if d[k] > pop_min && sp[k] > 4.0 * sp[k - 1].max(sp[k + 1]) {
+                    out.push(style_note(
+                        "POP",
+                        &tr.name,
+                        channel,
+                        k,
+                        "a one-sample jump: a missing in-between or a stray key",
+                    ));
+                }
+            }
+        }
+        if let Some(p) = &tr.positions {
+            if p.iter().all(|v| v.iter().all(|x| animation_finite(*x))) {
+                let vel = |k: usize| -> [f64; 3] {
+                    std::array::from_fn(|i| (p[k][i] - p[k - 1][i]) / (times[k] - times[k - 1]))
+                };
+                // a run keeps the velocity of its first step within 1% (a slow ease drifts out of it)
+                let mut run = 0usize;
+                let mut v0 = [0.0; 3];
+                for k in 2..=n {
+                    if run == 0 {
+                        v0 = vel(k - 1);
+                    }
+                    let same = k < n && {
+                        let (a, l0) = (vel(k), animation_distance(v0, [0.0; 3]));
+                        l0 > 0.024 && animation_distance(a, v0) <= 0.01 * l0
+                    };
+                    if same {
+                        run += 1;
+                    } else {
+                        if run + 2 >= STYLE_LINEAR_SAMPLES {
+                            out.push(style_note(
+                                "LINEAR_MOTION",
+                                &tr.name,
+                                "position",
+                                k - run - 2,
+                                "constant speed reads mechanical: ease in and out, or arc the path",
+                            ));
+                        }
+                        run = 0;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn animation_finite(n: f64) -> bool {
@@ -814,6 +1017,72 @@ mod tests {
     }
     fn z_rotation(angle: f64) -> [f64; 4] {
         [0.0, 0.0, (angle / 2.0).sin(), (angle / 2.0).cos()]
+    }
+
+    fn style_codes(report: &Json) -> Vec<String> {
+        report
+            .get("style")
+            .and_then(Json::as_arr)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| {
+                        n.get("code")
+                            .and_then(Json::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn style_notes_flag_mechanical_motion_and_only_when_asked() {
+        // 30 fps: rest 4 samples, 12 samples at 1 m/s, dead stop, rest 1 s, then an eased move
+        let times: Vec<f64> = (0..60).map(|i| f64::from(i) / 30.0).collect();
+        let positions: Vec<[f64; 3]> = (0..60)
+            .map(|i| {
+                let x = match i {
+                    0..=3 => 0.0,
+                    4..=15 => f64::from(i - 3) / 30.0,
+                    16..=45 => 0.4,
+                    _ => {
+                        let u = f64::from(i - 45) / 14.0;
+                        0.4 + 0.4 * u * u * (3.0 - 2.0 * u)
+                    }
+                };
+                [x, 0.0, 0.0]
+            })
+            .collect();
+        let plain = animation_input(&times, Some(&positions), None, Json::Bool(false));
+        let report = audit_animation_json(&plain).unwrap();
+        assert!(report.get("style").is_none(), "style notes are opt-in");
+        let mut asked = plain.clone();
+        option(&mut asked, "style", Json::Bool(true));
+        let report = audit_animation_json(&asked).unwrap();
+        let codes = style_codes(&report);
+        for want in ["LINEAR_MOTION", "ABRUPT_START", "ABRUPT_STOP", "DEAD_HOLD"] {
+            assert!(
+                codes.iter().any(|c| c == want),
+                "{want} missing from {codes:?}"
+            );
+        }
+        assert_eq!(
+            report.get("valid"),
+            Some(&Json::Bool(true)),
+            "notes never fail the audit"
+        );
+        // one smooth eased move: no notes
+        let eased: Vec<[f64; 3]> = times
+            .iter()
+            .map(|t| {
+                let u = (t / times[59]).clamp(0.0, 1.0);
+                [u * u * (3.0 - 2.0 * u), 0.0, 0.0]
+            })
+            .collect();
+        let mut smooth = animation_input(&times, Some(&eased), None, Json::Bool(false));
+        option(&mut smooth, "style", Json::Bool(true));
+        let codes = style_codes(&audit_animation_json(&smooth).unwrap());
+        assert!(codes.is_empty(), "{codes:?}");
     }
 
     #[test]

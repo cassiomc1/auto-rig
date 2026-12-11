@@ -959,6 +959,358 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
     Ok((out, report))
 }
 
+// ---------------------------------------------------------------- clip summaries
+
+/// One clip of a GLB, as a state machine needs it.
+#[derive(Debug, Clone)]
+pub struct ClipSummary {
+    /// Name in the file (e.g. `Armature|Walk`).
+    pub name: String,
+    /// Seconds from the first to the last key.
+    pub duration: f64,
+    /// Largest end-to-start rotation difference over its channels (degrees).
+    pub rotation_seam_deg: f64,
+    /// Largest end-to-start translation difference over its channels (file units).
+    pub translation_seam: f64,
+}
+
+/// Name, length and loop seams of every clip in a GLB (channels it cannot read are left out of the seams).
+pub fn clip_summaries(data: &[u8]) -> Result<Vec<ClipSummary>, String> {
+    let glb = parse_glb(data)?;
+    let mut out = Vec::new();
+    for (k, anim) in arr(&glb.doc, "animations").iter().enumerate() {
+        let name = anim
+            .get("name")
+            .and_then(Json::as_str)
+            .map_or_else(|| format!("animation_{k}"), ToString::to_string);
+        let samplers = arr(anim, "samplers");
+        let (mut t0, mut t1) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut rot, mut tr) = (0.0_f64, 0.0_f64);
+        for ch in arr(anim, "channels") {
+            let path = ch
+                .get("target")
+                .and_then(|t| t.get("path"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            let Some(sampler) = index(ch.get("sampler")).and_then(|i| samplers.get(i)) else {
+                continue;
+            };
+            let (Some(input), Some(output)) =
+                (index(sampler.get("input")), index(sampler.get("output")))
+            else {
+                continue;
+            };
+            let Ok(times) = float_accessor(&glb, input, 1).map(|a| read(data, &a)) else {
+                continue;
+            };
+            if let (Some(a), Some(b)) = (times.first(), times.last()) {
+                t0 = t0.min(a[0]);
+                t1 = t1.max(b[0]);
+            }
+            let cubic = sampler.get("interpolation").and_then(Json::as_str) == Some("CUBICSPLINE");
+            if cubic || !matches!(path, "rotation" | "translation") {
+                continue;
+            }
+            let Ok(v) = float_accessor(&glb, output, comps_for(path)).map(|a| read(data, &a))
+            else {
+                continue;
+            };
+            if let (Some(a), Some(b)) = (v.first(), v.last()) {
+                let d = seam(path, a, b);
+                if path == "rotation" {
+                    rot = rot.max(d);
+                } else {
+                    tr = tr.max(d);
+                }
+            }
+        }
+        out.push(ClipSummary {
+            name,
+            duration: if t1 >= t0 { t1 - t0 } else { 0.0 },
+            rotation_seam_deg: rot,
+            translation_seam: tr,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- stepped clips ("on twos")
+
+/// Options for [`step_clips`].
+#[derive(Debug, Clone)]
+pub struct Stepping {
+    pub clips: Vec<String>,
+    /// Hold each pose this many frames: 2 is "on twos", 3 "on threes" (at least 2).
+    pub every: u32,
+    /// Frame rate the holds count in; `None` takes it from the clip's median key spacing (one key per frame).
+    pub fps: Option<f64>,
+    /// Nodes left smooth, by name (often the root, so travel does not stutter while the limbs step).
+    pub keep_smooth: Vec<String>,
+}
+
+/// Value of a sampler at time `t` (between keys: linear, or quaternion slerp; STEP samplers hold).
+fn value_at(times: &[f64], v: &[Vec<f64>], t: f64, path: &str, interp: &str) -> Vec<f64> {
+    let j = times.partition_point(|x| *x <= t + 1e-9).saturating_sub(1);
+    if j + 1 >= times.len() || interp == "STEP" {
+        return v[j.min(v.len() - 1)].clone();
+    }
+    let u = ((t - times[j]) / (times[j + 1] - times[j])).clamp(0.0, 1.0);
+    if path == "rotation" {
+        qslerp(&v[j], &v[j + 1], u)
+    } else {
+        v[j].iter()
+            .zip(&v[j + 1])
+            .map(|(a, b)| a + (b - a) * u)
+            .collect()
+    }
+}
+
+fn field_mut<'a>(v: &'a mut Json, key: &str) -> Option<&'a mut Json> {
+    match v {
+        Json::Obj(p) => p.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn item_mut(v: &mut Json, i: usize) -> Option<&mut Json> {
+    match v {
+        Json::Arr(a) => a.get_mut(i),
+        _ => None,
+    }
+}
+
+/// Re-pack a GLB around a new JSON document, keeping the BIN chunk (and anything after it) byte for byte.
+fn repack(edited: &[u8], doc: &Json) -> Result<Vec<u8>, String> {
+    let old_json = u32_at(edited, 12)?;
+    let rest = &edited[20 + old_json..];
+    let mut j = crate::json::stringify_compact(doc).into_bytes();
+    while !j.len().is_multiple_of(4) {
+        j.push(b' ');
+    }
+    let total = 12 + 8 + j.len() + rest.len();
+    let total32 = u32::try_from(total).map_err(|_| "GLB larger than 4 GiB".to_string())?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&total32.to_le_bytes());
+    out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&j);
+    out.extend_from_slice(rest);
+    Ok(out)
+}
+
+/// Re-time the named clips "on twos" (or threes…): every key takes the pose of the last hold boundary
+/// (`t0 + k * every / fps`) and the sampler becomes `STEP`, so the pose jumps every `every` frames and holds in
+/// between, the stepped look of drawn animation. Key times and counts are unchanged; only the samples and the
+/// samplers' `interpolation` change (the JSON chunk is rewritten, the BIN layout is kept). Channels of
+/// `keep_smooth` nodes, `CUBICSPLINE` samplers and keys sparser than one frame are left as they were and reported.
+pub fn step_clips(data: &[u8], opts: &Stepping) -> Result<(Vec<u8>, Json), String> {
+    if opts.every < 2 {
+        return Err("every must be at least 2 (2 = on twos)".into());
+    }
+    if opts.fps.is_some_and(|f| !(f.is_finite() && f > 0.0)) {
+        return Err("fps must be a positive number".into());
+    }
+    if opts.clips.is_empty() {
+        return Err("name at least one clip to step".into());
+    }
+    let glb = parse_glb(data)?;
+    let found = find_clips(&glb.doc, &opts.clips)?;
+    let foreign = foreign_outputs(&glb.doc, &found.iter().map(|(_, a)| *a).collect::<Vec<_>>());
+    let anims = arr(&glb.doc, "animations");
+    let mut doc = glb.doc.clone();
+    let mut out = data.to_vec();
+    let mut edited = std::collections::BTreeSet::new();
+    let mut to_step: Vec<(usize, usize)> = Vec::new();
+    let mut clips = Vec::new();
+    let mut warnings = Vec::new();
+    for (want, anim) in found {
+        let ai = anims
+            .iter()
+            .position(|a| std::ptr::eq(a, anim))
+            .ok_or("clip lost while reading the GLB")?;
+        let samplers = arr(anim, "samplers");
+        // the clip's frame spacing: given, or its median key spacing
+        let mut gaps: Vec<f64> = Vec::new();
+        let mut chans = Vec::new();
+        for ch in arr(anim, "channels") {
+            let path = ch
+                .get("target")
+                .and_then(|t| t.get("path"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            if !matches!(path, "rotation" | "translation" | "scale") {
+                continue;
+            }
+            let Some(si) = index(ch.get("sampler")) else {
+                continue;
+            };
+            let Some(sampler) = samplers.get(si) else {
+                continue;
+            };
+            let (Some(input), Some(output)) =
+                (index(sampler.get("input")), index(sampler.get("output")))
+            else {
+                continue;
+            };
+            let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?)
+                .into_iter()
+                .map(|v| v[0])
+                .collect();
+            gaps.extend(times.windows(2).map(|w| w[1] - w[0]).filter(|g| *g > 1e-9));
+            let node = node_name(
+                &glb.doc,
+                index(ch.get("target").and_then(|t| t.get("node"))),
+            );
+            let interp = sampler
+                .get("interpolation")
+                .and_then(Json::as_str)
+                .unwrap_or("LINEAR")
+                .to_string();
+            chans.push((path, si, output, times, node, interp));
+        }
+        gaps.sort_by(f64::total_cmp);
+        let median = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+        let fps = match opts.fps {
+            Some(f) => f,
+            None if median > 0.0 => 1.0 / median,
+            None => {
+                warnings.push(format!(
+                    "{want}: no key spacing to count frames in; pass fps"
+                ));
+                continue;
+            }
+        };
+        let hold = f64::from(opts.every) / fps;
+        for k in &opts.keep_smooth {
+            if !chans.iter().any(|c| c.4 == *k) {
+                warnings.push(format!(
+                    "{want}: keep_smooth node '{k}' has no channel in this clip"
+                ));
+            }
+        }
+        let (mut stepped, mut smooth, mut skipped) = (0usize, 0usize, 0usize);
+        let (mut holds, mut constant, mut loops_closed) = (0usize, 0usize, 0usize);
+        for (path, si, output, times, node, interp) in chans {
+            let what = format!("{want}: {node}.{path}");
+            if opts.keep_smooth.contains(&node) {
+                smooth += 1;
+                continue;
+            }
+            if interp == "CUBICSPLINE" {
+                warnings.push(format!("{what} is CUBICSPLINE, left untouched"));
+                skipped += 1;
+                continue;
+            }
+            if times.len() < 2 {
+                continue;
+            }
+            let acc = float_accessor(&glb, output, comps_for(path))?;
+            let v = read(data, &acc);
+            if v.len() != times.len() {
+                return Err(format!(
+                    "{what}: {} samples for {} key times",
+                    v.len(),
+                    times.len()
+                ));
+            }
+            // a channel that never changes (exporters write constant ones as two keys) has nothing to step
+            if v.windows(2)
+                .all(|w| w[0].iter().zip(&w[1]).all(|(a, b)| (a - b).abs() <= 1e-7))
+            {
+                constant += 1;
+                continue;
+            }
+            let sparse = times.windows(2).any(|w| w[1] - w[0] > 1.5 / fps);
+            if sparse {
+                warnings.push(format!(
+                    "{what}: keys more than one frame apart at {fps:.3} fps; bake the clip to every frame first, left smooth"
+                ));
+                skipped += 1;
+                continue;
+            }
+            to_step.push((ai, si));
+            stepped += 1;
+            if !edited.insert(output) {
+                continue; // same samples already stepped through another channel
+            }
+            check_exclusive(&glb, &foreign, output, &what, &mut warnings)?;
+            let t0 = times[0];
+            let mut last_boundary = f64::NAN;
+            let mut poses = 0usize;
+            let held: Vec<Vec<f64>> = times
+                .iter()
+                .map(|t| {
+                    let b = t0 + ((t - t0) / hold + 1e-6).floor() * hold;
+                    if b != last_boundary {
+                        last_boundary = b;
+                        poses += 1;
+                    }
+                    value_at(&times, &v, b, path, &interp)
+                })
+                .collect();
+            holds = holds.max(poses);
+            let mut held = held;
+            // a closed loop stays closed: its last key (the next cycle's first) keeps the start pose
+            let n = v.len();
+            let eps = if path == "rotation" {
+                SEAM_EPS_DEG
+            } else {
+                SEAM_EPS
+            };
+            if seam(path, &v[0], &v[n - 1]) <= eps && seam(path, &held[0], &held[n - 1]) > eps {
+                held[n - 1] = v[n - 1].clone();
+                loops_closed += 1;
+            }
+            write(&mut out, &acc, &held);
+        }
+        clips.push(Json::obj(vec![
+            ("clip".into(), Json::s(&want)),
+            (
+                "name".into(),
+                anim.get("name").cloned().unwrap_or(Json::Null),
+            ),
+            ("fps".into(), Json::num(fps)),
+            ("channels_stepped".into(), Json::num(stepped as f64)),
+            ("channels_kept_smooth".into(), Json::num(smooth as f64)),
+            ("channels_skipped".into(), Json::num(skipped as f64)),
+            ("channels_constant".into(), Json::num(constant as f64)),
+            ("loops_kept_closed".into(), Json::num(loops_closed as f64)),
+            ("poses_held".into(), Json::num(holds as f64)),
+        ]));
+    }
+    for (ai, si) in &to_step {
+        let sampler = field_mut(&mut doc, "animations")
+            .and_then(|a| item_mut(a, *ai))
+            .and_then(|a| field_mut(a, "samplers"))
+            .and_then(|s| item_mut(s, *si))
+            .ok_or("sampler lost while stepping")?;
+        match field_mut(sampler, "interpolation") {
+            Some(v) => *v = Json::s("STEP"),
+            None => {
+                if let Json::Obj(p) = sampler {
+                    p.push(("interpolation".into(), Json::s("STEP")));
+                }
+            }
+        }
+    }
+    let glb_out = if to_step.is_empty() {
+        out
+    } else {
+        repack(&out, &doc)?
+    };
+    let report = Json::obj(vec![
+        ("every".into(), Json::num(f64::from(opts.every))),
+        ("clips".into(), Json::Arr(clips)),
+        (
+            "warnings".into(),
+            Json::Arr(warnings.iter().map(|s| Json::s(s)).collect()),
+        ),
+    ]);
+    Ok((glb_out, report))
+}
+
 // ---------------------------------------------------------------- yaw zeroing
 
 /// Options for [`rezero_yaw`].
@@ -1580,6 +1932,107 @@ mod tests {
         };
         let a = float_accessor(&g, acc, want).unwrap_or_else(|e| unreachable!("{e}"));
         read(data, &a)
+    }
+
+    #[test]
+    fn step_clips_keep_a_closed_loop_closed() {
+        // 24 keys, first == last (a closed loop); on twos the last key (index 23) would hold key 22
+        let rot: Vec<[f32; 4]> = (0..24)
+            .map(|i| yaw((i as f32 / 23.0 * std::f32::consts::TAU).sin() * 30.0))
+            .collect();
+        let tr = vec![[0.0_f32; 3]; 24];
+        let data = glb(&rot, &tr);
+        let opts = Stepping {
+            clips: vec!["Walk".into()],
+            every: 2,
+            fps: None,
+            keep_smooth: vec![],
+        };
+        let (out, report) = step_clips(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let r = samples(&out, 1);
+        assert!(
+            qangle(&r[0], &r[23]) < 1e-4,
+            "seam opened: {} deg",
+            qangle(&r[0], &r[23])
+        );
+        assert!(
+            qangle(&r[21], &r[20]) < 1e-4,
+            "keys 20 and 21 hold one pose"
+        );
+        assert_eq!(clip0(&report, "loops_kept_closed"), 1.0);
+        let list = clip_summaries(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            list[0].rotation_seam_deg < 0.5,
+            "state-machine still reads it as a loop"
+        );
+    }
+
+    #[test]
+    fn clip_summaries_give_length_and_seams() {
+        let (rot, tr) = ramp(9);
+        let list = clip_summaries(&glb(&rot, &tr)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Rig|Walk");
+        assert!((list[0].duration - 2.0).abs() < 1e-6);
+        assert!(
+            (list[0].rotation_seam_deg - 80.0).abs() < 1e-3,
+            "{}",
+            list[0].rotation_seam_deg
+        );
+        assert!((list[0].translation_seam - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_clips_hold_poses_on_twos_and_mark_samplers_step() {
+        // 9 keys 0.25 s apart: inferred 4 fps, on twos holds keys 0, 2, 4, 6, 8
+        let (rot, tr) = ramp(9);
+        let data = glb(&rot, &tr);
+        let opts = Stepping {
+            clips: vec!["Walk".into()],
+            every: 2,
+            fps: None,
+            keep_smooth: vec![],
+        };
+        let (out, report) = step_clips(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let g = parse_glb(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        let samplers = arr(&arr(&g.doc, "animations")[0], "samplers");
+        assert!(samplers
+            .iter()
+            .all(|s| s.get("interpolation").and_then(Json::as_str) == Some("STEP")));
+        let r = samples(&out, 1);
+        let t = samples(&out, 2);
+        for k in 0..9 {
+            let src = k - k % 2;
+            assert!(
+                qangle(
+                    &r[k],
+                    &qnorm(&rot[src].iter().map(|v| f64::from(*v)).collect::<Vec<_>>())
+                ) < 1e-4,
+                "key {k}"
+            );
+            assert!((t[k][0] - f64::from(tr[src][0])).abs() < 1e-6, "key {k}");
+        }
+        assert_eq!(clip0(&report, "channels_stepped"), 2.0);
+        assert_eq!(clip0(&report, "fps"), 4.0);
+        let v =
+            crate::gltf::validate_glb_bytes(&out, crate::gltf::GlbValidationMode::StrictLampiao);
+        assert!(v.valid, "{:?}", v.errors);
+        // the root kept smooth: nothing changes
+        let keep = Stepping {
+            keep_smooth: vec!["root".into()],
+            ..opts
+        };
+        let (same, report) = step_clips(&data, &keep).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(same, data);
+        assert_eq!(clip0(&report, "channels_kept_smooth"), 2.0);
+        // fps given: keys 0.25 s apart at 24 fps are sparse, left smooth
+        let sparse = Stepping {
+            fps: Some(24.0),
+            keep_smooth: vec![],
+            ..keep
+        };
+        let (_, report) = step_clips(&data, &sparse).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(clip0(&report, "channels_skipped"), 2.0);
     }
 
     #[test]

@@ -42,6 +42,8 @@ USAGE:
   arp-clone repair-loop <in.glb> --clips A,B --out <out.glb> [--fraction 0.12]
                         [--translation keep|blend|keep-travel] [--up 0,1,0]
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
+  arp-clone step-clips <in.glb> --clips A,B --out <out.glb> [--every 2] [--fps F] [--keep-smooth root,...]
+  arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2]
   arp-clone validate-psk <file.psk|file.psa> [--out FILE]
   arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
@@ -121,6 +123,15 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
     above 3x that step as likely not a whole cycle (e.g. 1.5 strides).
   rezero-yaw: removes the frame-0 twist about --axis (parent space of --node) from rotation and
     translation of that node. Both rewrite only BIN floats (LINEAR/STEP); the JSON chunk is unchanged.
+  step-clips: re-times clips on twos (--every 2) or threes: each key takes the pose of the last hold boundary and
+    the samplers become STEP, so the pose jumps every N frames and holds in between (the drawn-animation look).
+    --fps counts the frames (default: the clip's median key spacing); --keep-smooth leaves those nodes' channels
+    as they were (the root, so travel stays smooth). A closed loop stays closed. Keys sparser than one frame are
+    reported and left smooth.
+  state-machine: writes a neutral JSON animation graph of the clips for a game engine (states, parameters,
+    transitions): idle is the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying
+    flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on a trigger and
+    return to the default. The GLB is not changed.
 ";
 
 fn fail(msg: &str) -> ! {
@@ -162,8 +173,13 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 26] = [
+const FLAG_LIKE: [&str; 31] = [
     "clips",
+    "default",
+    "blend",
+    "every",
+    "fps",
+    "keep-smooth",
     "glb",
     "glb-out",
     "clip",
@@ -437,6 +453,56 @@ fn main() {
             }
             eprintln!("wrote {out_path}");
             print!("{}", arp_clone::json::stringify(&report));
+        }
+        "step-clips" => {
+            let path = args.pos(0, "glb path");
+            let out_path = args
+                .flag("out")
+                .unwrap_or_else(|| fail("--out <stepped.glb> is required"))
+                .to_string();
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let every = args
+                .flag("every")
+                .map_or(Ok(2), str::parse::<u32>)
+                .unwrap_or_else(|_| fail("--every must be a whole number"));
+            let fps = args.flag("fps").map(|v| {
+                v.parse::<f64>()
+                    .unwrap_or_else(|_| fail("--fps must be a number"))
+            });
+            let opts = arp_clone::glb_anim::Stepping {
+                clips: csv(args.flag("clips")),
+                every,
+                fps,
+                keep_smooth: csv(args.flag("keep-smooth")),
+            };
+            let (glb, report) =
+                arp_clone::glb_anim::step_clips(&data, &opts).unwrap_or_else(|e| fail(&e));
+            if let Err(e) = std::fs::write(&out_path, glb) {
+                fail(&format!("cannot write {out_path}: {e}"));
+            }
+            eprintln!("wrote {out_path}");
+            print!("{}", arp_clone::json::stringify(&report));
+        }
+        "state-machine" => {
+            let path = args.pos(0, "glb path");
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let blend = args
+                .flag("blend")
+                .map_or(Ok(0.2), str::parse::<f64>)
+                .unwrap_or_else(|_| fail("--blend must be a number"));
+            let clips = arp_clone::glb_anim::clip_summaries(&data).unwrap_or_else(|e| fail(&e));
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+            let opts = arp_clone::state_machine::StateMachineOpts {
+                default: args.flag("default").map(ToString::to_string),
+                blend,
+            };
+            let sm =
+                arp_clone::state_machine::build(&clips, &name, &opts).unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&sm), args.flag("out"));
         }
         "validate-psk" => {
             let path = args.pos(0, "psk/psa path");
