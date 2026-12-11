@@ -544,6 +544,7 @@ def match_to_rig(arm):
     _create_bones(arm, facial_deform, deform=True, collection_map=collection_map)
     _create_bones(arm, control_entries, deform=False, collection_map=collection_map)
     _create_bones(arm, facial_controls, deform=False, collection_map=collection_map)
+    apply_face_fit(arm)
     _create_bones(arm, additive_entries, deform=False, collection_map=collection_map)
     _create_bones(arm, kilt_entries, deform=True, collection_map=collection_map)
     _create_bones(arm, breast_entries, deform=True, collection_map=collection_map)
@@ -1020,6 +1021,31 @@ def apply_soft_ik(arm, softness: float = 0.15) -> int:
     bpy.context.view_layer.update()
     set_mode(arm, "OBJECT")
     return adjusted
+
+
+FACE_FIT_PROP = "arpc_face_bones"
+
+
+def apply_face_fit(arm):
+    """Re-place facial bones that Prepare Face fitted to the mesh (stored on the armature), in EDIT mode.
+
+    Match to Rig rebuilds the facial bones from the preset layout; without this a re-match would drop the fit.
+    """
+    raw = arm.get(FACE_FIT_PROP)
+    if not raw:
+        return []
+    try:
+        places = json.loads(raw)
+    except ValueError:
+        return []
+    moved = []
+    for name, (head, tail) in places.items():
+        eb = arm.data.edit_bones.get(name)
+        if eb is not None:
+            eb.head = head
+            eb.tail = tail
+            moved.append(name)
+    return moved
 
 
 def ensure_facial_shape_keys(mesh_obj, names=None, preset: str = "human"):

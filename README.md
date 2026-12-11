@@ -65,6 +65,7 @@ src/
   quadruped.rs              zero-marker quadruped detection (body axis, head end,
                             four paws, trunk) and Dog/Horse template fitting
   facial.rs                 facial bone derivation + shape-key naming
+  face.rs                   face landmarks from depth rays + generated mouth/brow keys
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
   export_profiles.rs        lampiao_gltf / unity / ue / godot /
@@ -87,6 +88,7 @@ blender/
     anim_library.py         zero-marker 1-click auto-rig & 11 procedural anims
     export_ops.py           deform-skeleton copy, engine renaming, FBX/glTF
     psk_io.py               Unreal ActorX PSK/PSA writer
+    face_ops.py             Prepare Face: Python mirror of src/face.rs + mouth cut
     retarget_ops.py         blocky_r15 preset + direction-based retarget bake
     accessory_ops.py        accessory rigidify/merge + spring-bone bake
     ui.py                   N-panel tabs (ARP), operators, control picker
@@ -124,14 +126,14 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **33 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **34 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
 `get_export_profile`, `export_skeleton_glb`, `validate_glb`,
 `list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
 `classify_creature`, `fit_quadruped`, `extract_curve_skeleton`, `normalize_rig_pose`,
-`solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
+`solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`, `face_shapes`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
 `validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
@@ -295,6 +297,7 @@ binding pipeline automatically.
 | `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair |
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
+| `face-shapes face.json` | `face_shapes` | Find the mouth, chin, jaw hinge and brow of a head mesh with depth rays and fill `jaw_open`, the visemes, smile, pout, chin and brow keys (sparse offsets) plus facial bone placements; reports a closed mouth and keys it cannot make. The Blender **Prepare Face** button does the same on the selected mesh and opens a closed mouth |
 | `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N] [--quadruped] [--moving-groups name=j1+j2,...]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`, `moving_groups`, `quadruped`) | Clip contract: required clips and skin joints, at least N joints whose rotation changes in each required clip, and at least one rotating joint per group (`--quadruped`: one group per leg) |
 | `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend\|keep-travel] [--up 0,1,0]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); `keep-travel` closes only the non-travel part of translation seams; warns on seams above the largest key step or 3x it (not a whole cycle); closed loops stay byte-identical; rewrites only BIN floats |
 | `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |
