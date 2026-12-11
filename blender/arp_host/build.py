@@ -280,12 +280,20 @@ def _source_map(skeleton: dict, deform_names: set, control_names: set) -> dict:
         _, side = split_side(name)
         return side
 
+    # Explicit deform -> (fk, ik, switch) entries from Rust (quadruped legs) win over the name rules below.
+    explicit = {
+        e["deform"]: (e.get("fk"), e.get("ik"), e.get("switch"))
+        for e in skeleton.get("fk_ik_sources", [])
+    }
     for name in deform_names:
         side = side_suffix(name)
         base, _ = split_side(name)
         fk = ik = switch = None
-        if name == "root.x":
-            fk = "c_root_master.x"
+        if name in explicit:
+            fk, ik, switch = explicit[name]
+        elif name == "root.x":
+            # Human rigs drive the root from c_root_master.x; other presets (dog, horse, bird) from c_root.x.
+            fk = "c_root_master.x" if "c_root_master.x" in all_controls else "c_root.x"
         elif base.startswith("spine_") or base in ("neck", "head", "shoulder"):
             fk = f"c_{name}"
         elif base == "arm_stretch":

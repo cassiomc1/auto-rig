@@ -4189,6 +4189,7 @@
       "chain_count": 2
     }
   ],
+  "fk_ik_sources": [],
   "collections": [
     {
       "name": "Main",

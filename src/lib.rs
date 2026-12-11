@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod naming;
 pub mod presets;
 pub mod psk;
+pub mod quadruped;
 pub mod quickrig;
 pub mod remap;
 pub mod rigdef;
