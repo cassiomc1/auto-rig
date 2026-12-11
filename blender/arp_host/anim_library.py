@@ -294,15 +294,63 @@ def _key_pose_bones(arm, names: list[str], frame: int):
             pb.keyframe_insert(data_path="rotation_euler", frame=frame)
 
 
+# Presets that loop: anticipation and overshoot leave them alone (they would break the seam); their
+# follow-through lag wraps around the cycle.
+CYCLIC_PRESETS = ("idle", "walk", "wing_flap", "wing_glide", "wing_hover")
+# One-shots whose legs would bend past straight if their curves ran past either end: their own timing
+# (jump already crouches first) is kept, and anticipation and overshoot leave them alone.
+_NO_WARP_PRESETS = ("jump", "crouch")
+# Motion cycles per clip, so follow-through lags a fraction of one cycle, not of the clip.
+_CYCLES = {"wing_flap": 2.0, "wing_hover": 3.0}
+
+
+def _follow_depth(wing_chains) -> dict[int, list[str]]:
+    """Bones that trail their parent for follow-through, by how many links down the chain they sit."""
+    depth = {
+        1: ["c_spine_02.x", "c_forearm_fk.l", "c_forearm_fk.r"],
+        2: ["c_neck.x", "c_head.x"],
+    }
+    for _side, _w0, w1, w2 in wing_chains:
+        depth[1].append(w1)
+        depth[2].append(w2)
+    return depth
+
+
+def _check_knob(name: str, value: float) -> float:
+    v = float(value)
+    if not 0.0 <= v <= 1.0:
+        raise ValueError(f"{name} must be between 0 and 1 (got {value})")
+    return v
+
+
 def apply_animation_preset(arm, preset: str, frame_start: int = 1,
-                           duration: int = 60) -> tuple[int, int]:
+                           duration: int = 60, anticipation: float = 0.0,
+                           overshoot: float = 0.0,
+                           follow_through: float = 0.0) -> tuple[int, int]:
     """Keyframe a built-in procedural animation (`idle`, `walk`, `wave`, `jump`,
     `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`,
     `wing_hover`) onto `arm` starting at `frame_start`.
     Returns `(frame_start, frame_end)`.
+
+    Motion-craft knobs, each 0..1 (0, the default, keys exactly the plain preset):
+    - `anticipation`: one-shot presets first move a little the other way, then
+      snap into the action (the first 20 % of the clip is re-timed).
+    - `overshoot`: one-shot presets run a little past their end pose and settle
+      back (the last 30 % is re-timed), where the preset's curve continues past
+      its end (wave, hero_aim, wing_unfold). Neither applies to `jump` (it
+      already crouches first) or `crouch`, whose knees would bend past straight.
+    - `follow_through`: where the preset moves them, spine, neck, head, forearms
+      and outer wing segments trail the bones they hang from (up to 4 % of one
+      motion cycle per link), so motion ripples down the chain; in loops the lag
+      wraps around, in one-shots it fades in and out so the first and last poses
+      are unchanged.
     """
     if preset not in ANIMATION_PRESETS:
         raise ValueError(f"unknown animation preset '{preset}' (expected {ANIMATION_PRESETS})")
+    anticipation = _check_knob("anticipation", anticipation)
+    overshoot = _check_knob("overshoot", overshoot)
+    follow_through = _check_knob("follow_through", follow_through)
+    cyclic = preset in CYCLIC_PRESETS
 
     build.set_mode(arm, "POSE")
     pb = arm.pose.bones
@@ -375,10 +423,9 @@ def apply_animation_preset(arm, preset: str, frame_start: int = 1,
                     math.radians(sgn * -55.0 * amt),
                 )
 
-    for f in range(frame_start, frame_end + 1):
-        bpy.context.scene.frame_set(f)
+    def _pose_at(t: float) -> None:
+        """Pose every bone for clip time `t` (0..1; the curves continue past both ends)."""
         _reset_pose_bones(arm)
-        t = (f - frame_start) / max(1.0, float(frame_end - frame_start))
         s2 = math.sin(t * 2.0 * math.pi)
         s4 = math.sin(t * 4.0 * math.pi)
         env = math.sin(t * math.pi)
@@ -545,20 +592,52 @@ def apply_animation_preset(arm, preset: str, frame_start: int = 1,
                         math.radians(22.0 + 6.0 * math.sin(phase - 1.5 + ph_off)), 0.0, 0.0
                     )
 
+    def _warp(t: float) -> float:
+        """Clip time re-timed for anticipation and overshoot (one-shots only)."""
+        if cyclic or preset in _NO_WARP_PRESETS:
+            return t
+        w = t
+        if anticipation > 0.0 and t < 0.2:
+            w -= anticipation * 0.2 * math.sin(math.pi * t / 0.2)
+        if overshoot > 0.0 and t > 0.7:
+            w += overshoot * 0.15 * math.sin(math.pi * (t - 0.7) / 0.3)
+        return w
+
+    followers = _follow_depth(wing_chains) if follow_through > 0.0 else {}
+    for f in range(frame_start, frame_end + 1):
+        bpy.context.scene.frame_set(f)
+        t = (f - frame_start) / max(1.0, float(frame_end - frame_start))
+        tw = _warp(t)
+        trailing = {}
+        for depth, names in followers.items():
+            fade = 1.0 if cyclic else math.sin(math.pi * t)
+            _pose_at(tw - follow_through * 0.04 * depth * fade / _CYCLES.get(preset, 1.0))
+            for n in names:
+                if n in pb:
+                    trailing[n] = (pb[n].location.copy(), pb[n].rotation_euler.copy())
+        _pose_at(tw)
+        for n, (loc, rot) in trailing.items():
+            pb[n].location = loc
+            pb[n].rotation_euler = rot
         _key_pose_bones(arm, tracked, f)
 
     build.set_mode(arm, "OBJECT")
     return frame_start, frame_end
 
 
-def chain_animations(arm, presets: list[str], frames_per_clip: int = 45) -> tuple[int, int]:
+def chain_animations(arm, presets: list[str], frames_per_clip: int = 45,
+                     anticipation: float = 0.0, overshoot: float = 0.0,
+                     follow_through: float = 0.0) -> tuple[int, int]:
     """Multi-Stage Motion chaining: concatenate up to N procedural animation
-    presets into one continuous timeline Action.
+    presets into one continuous timeline Action. The motion-craft knobs apply to
+    every stage (see `apply_animation_preset`).
     """
     cur = 1
     end = 1
     for p in presets:
-        _, end = apply_animation_preset(arm, p, frame_start=cur, duration=frames_per_clip)
+        _, end = apply_animation_preset(arm, p, frame_start=cur, duration=frames_per_clip,
+                                        anticipation=anticipation, overshoot=overshoot,
+                                        follow_through=follow_through)
         cur = end + 1
     bpy.context.scene.frame_start = 1
     bpy.context.scene.frame_end = end
@@ -567,8 +646,10 @@ def chain_animations(arm, presets: list[str], frames_per_clip: int = 45) -> tupl
 
 def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_gltf",
                        animations: list[str] | None = None,
-                       target_height: float = 1.75) -> dict:
-    """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ."""
+                       target_height: float = 1.75, anticipation: float = 0.0,
+                       overshoot: float = 0.0, follow_through: float = 0.0) -> dict:
+    """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ.
+    The motion-craft knobs go to every chained animation (see `apply_animation_preset`)."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     ext = os.path.splitext(input_mesh)[1].lower()
     if ext in (".glb", ".gltf"):
@@ -600,7 +681,9 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_g
     bake = False
     f_start, f_end = 1, 1
     if animations:
-        f_start, f_end = chain_animations(arm, animations, frames_per_clip=45)
+        f_start, f_end = chain_animations(arm, animations, frames_per_clip=45,
+                                          anticipation=anticipation, overshoot=overshoot,
+                                          follow_through=follow_through)
         bake = True
 
     profile = export_ops.canonical_profile(profile)
