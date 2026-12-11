@@ -362,16 +362,13 @@ enum Side {
     Right,
 }
 
-/// Side of a joint name: `.l`/`_l`/`-l`/`left` suffixes, `l_`/`left` prefixes (case-insensitive).
+/// Side of a joint name, case-insensitive: an `l`/`r` token anywhere between `.`, `_`, `-` or spaces
+/// (`thigh.l`, `L_arm`, `Bip01 L Thigh`, `DEF-thigh.L.001`), or the word `left`/`right` (`LeftUpLeg`).
 fn side_of(name: &str) -> Option<Side> {
     let n = name.to_ascii_lowercase();
-    let tagged = |c: char, word: &str| {
-        [".", "_", "-", " "]
-            .iter()
-            .any(|sep| n.ends_with(&format!("{sep}{c}")) || n.starts_with(&format!("{c}{sep}")))
-            || n.contains(word)
-    };
-    match (tagged('l', "left"), tagged('r', "right")) {
+    let tokens: Vec<&str> = n.split(['.', '_', '-', ' ', ':', '|']).collect();
+    let tagged = |c: &str, word: &str| tokens.contains(&c) || n.contains(word);
+    match (tagged("l", "left"), tagged("r", "right")) {
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
         _ => None,
@@ -456,6 +453,11 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
         if !joints.iter().any(|j| j == b) {
             errors.push(format!("required joint '{b}' is not a skin joint"));
         }
+    }
+    if !contract.moving_groups.is_empty() && contract.clips.is_empty() {
+        errors.push(
+            "moving groups (or --quadruped) need the clips to check: name them with --clips".into(),
+        );
     }
     for g in &contract.moving_groups {
         if g.joints.is_empty() {
@@ -596,9 +598,14 @@ impl TranslationMode {
         match name {
             "keep" => Ok(TranslationMode::Keep),
             "blend" => Ok(TranslationMode::Blend),
-            "keep-travel" => Ok(TranslationMode::KeepTravel {
-                up: up.unwrap_or([0.0, 1.0, 0.0]),
-            }),
+            "keep-travel" => {
+                let up = up.unwrap_or([0.0, 1.0, 0.0]);
+                let norm = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+                if !norm.is_finite() || norm < 1e-9 {
+                    return Err("up must be a finite, non-zero vector".into());
+                }
+                Ok(TranslationMode::KeepTravel { up })
+            }
             other => Err(format!(
                 "translation must be keep, blend or keep-travel, got {other}"
             )),
@@ -653,8 +660,22 @@ fn non_travel_seam(
         vel[2] - along_up * u[2],
     ];
     let hn = (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt();
-    // Below 1 mm/s of horizontal speed there is no travel to keep.
-    if hn < 1e-3 {
+    // Travel only when the distance covered clearly outgrows the horizontal wobble around the fitted line; an
+    // in-place clip that sways or surges has a slope too, but no more distance than its own wobble.
+    let span = times[times.len() - 1] - times[0];
+    let mut wobble = 0.0f64;
+    for (t, p) in times.iter().zip(v) {
+        let r: Vec<f64> = (0..3)
+            .map(|c| p[c] - p_mean[c] - vel[c] * (t - t_mean))
+            .collect();
+        let ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+        let rh = (0..3)
+            .map(|c| (r[c] - ru * u[c]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        wobble = wobble.max(rh);
+    }
+    if hn * span <= TRAVEL_OVER_WOBBLE * wobble.max(1e-6) {
         return d.to_vec();
     }
     let f = [h[0] / hn, h[1] / hn, h[2] / hn];
@@ -665,6 +686,10 @@ fn non_travel_seam(
 /// A rotation seam larger than this many times the largest step between consecutive keys is not a closing error
 /// but a jump: the clip is most likely not one whole cycle (for example 1.5 strides).
 pub const NOT_A_CYCLE_RATIO: f64 = 3.0;
+/// Rotation seams below this are float noise or held poses, too small to warn about.
+const SEAM_WARN_MIN_DEG: f64 = 0.5;
+/// keep-travel treats a clip as travelling only when the distance it covers is this many times its horizontal wobble.
+const TRAVEL_OVER_WOBBLE: f64 = 4.0;
 
 /// Options for [`repair_loops`].
 #[derive(Debug, Clone)]
@@ -851,7 +876,8 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
                 // The largest step of the motion itself: the last step is left out because it carries the seam
                 // error when the end of the clip drifts.
                 let step = max_step(path, &v[..n - 1]);
-                if before > NOT_A_CYCLE_RATIO * step {
+                if before < SEAM_WARN_MIN_DEG {
+                } else if before > NOT_A_CYCLE_RATIO * step {
                     not_cycle += 1;
                     warnings.push(format!(
                         "{what}: seam of {before:.2} deg is {:.1}x the largest key step ({step:.2} deg) — likely not one whole cycle (e.g. 1.5 strides); the repair hides the jump but the motion will stutter",
@@ -1648,6 +1674,82 @@ mod tests {
                 .any(|e| e.contains("'paw.l' is not a skin joint")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn moving_groups_without_clips_are_an_error() {
+        let data = glb(&[yaw(0.0); 3], &[[0.0; 3]; 3]);
+        let contract = ClipContract {
+            clips: vec![],
+            bones: vec![],
+            min_rot_bones: 0,
+            moving_groups: vec![JointGroup {
+                name: "front.l".into(),
+                joints: vec!["root".into()],
+            }],
+        };
+        let (errors, _) = check_contract(&data, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.iter().any(|e| e.contains("--clips")), "{errors:?}");
+    }
+
+    #[test]
+    fn side_tags_in_the_middle_of_a_name_are_found() {
+        let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<String>>();
+        let g = quadruped_leg_groups(&names(&[
+            "Bip01 L UpperArm",
+            "Bip01 R UpperArm",
+            "Bip01_L_Thigh",
+            "DEF-thigh.R.001",
+        ]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].joints, names(&["Bip01 L UpperArm"]));
+        assert_eq!(g[3].joints, names(&["DEF-thigh.R.001"]));
+    }
+
+    #[test]
+    fn keep_travel_closes_an_in_place_clip_that_sways() {
+        // In place: ±2 cm sideways sway and ±3 cm surge over 2 s, ending 2 cm off sideways. The fitted slope is
+        // not zero, but the distance it covers is no more than the wobble, so the whole seam is closed.
+        let rot = vec![yaw(0.0); 9];
+        let tr: Vec<[f32; 3]> = (0..9)
+            .map(|k| {
+                let ph = std::f32::consts::TAU * k as f32 / 8.0;
+                let end = if k == 8 { 0.02 } else { 0.0 };
+                [0.02 * ph.sin() + end, 0.5, 0.03 * (2.0 * ph).sin()]
+            })
+            .collect();
+        let opts = LoopRepair {
+            translation: TranslationMode::parse("keep-travel", None)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            ..walk_loop()
+        };
+        let (out, _) = repair_loops(&glb(&rot, &tr), &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = samples(&out, 2);
+        assert!(
+            (p[8][0] - p[0][0]).abs() < 1e-5,
+            "sway seam closed: {:?}",
+            p[8]
+        );
+        assert!(TranslationMode::parse("keep-travel", Some([0.0; 3])).is_err());
+        assert!(TranslationMode::parse("keep-travel", Some([f64::NAN, 1.0, 0.0])).is_err());
+    }
+
+    #[test]
+    fn float_noise_seams_raise_no_warning() {
+        // A held pose with 0.002 degrees of noise on the last key and tinier steps before it.
+        let rot: Vec<[f32; 4]> = (0..9)
+            .map(|k| {
+                yaw(if k == 8 {
+                    0.002
+                } else {
+                    0.0005 * (k % 2) as f32
+                })
+            })
+            .collect();
+        let (_, report) = repair_loops(&glb(&rot, &[[0.0; 3]; 9]), &walk_loop())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 0.0);
+        assert_eq!(clip0(&report, "channels_seam_over_step"), 0.0);
     }
 
     #[test]
