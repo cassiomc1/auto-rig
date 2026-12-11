@@ -242,6 +242,157 @@ pub fn derive_control_bones(rig: &RigDef, deform: &[SkeletonBone]) -> Vec<Skelet
         control_parent.insert(b.name.clone(), cname.clone());
         out.push(ctrl(&cname, parent, b.head, b.tail));
     }
+    out.extend(quadruped_leg_controls(rig));
+    out
+}
+
+/// One quadruped leg family: the reference stems of its upper, lower, foot and toes bones.
+#[derive(Debug, Clone, Copy)]
+pub struct QuadrupedLegStems {
+    /// `front` or `hind`.
+    pub label: &'static str,
+    pub upper: &'static str,
+    pub lower: &'static str,
+    pub foot: &'static str,
+    pub toes: &'static str,
+    /// Direction the middle joint bends toward when the chain is straight: the elbow points back (+Y), the stifle
+    /// (hind knee) points forward (-Y).
+    pub fallback_bend: Vec3,
+}
+
+/// Front and hind leg layout of the Dog/Horse templates (`front_arm -> front_forearm -> front_foot`,
+/// `hind_thigh -> hind_leg -> hind_foot`).
+pub const QUADRUPED_LEGS: [QuadrupedLegStems; 2] = [
+    QuadrupedLegStems {
+        label: "front",
+        upper: "front_arm",
+        lower: "front_forearm",
+        foot: "front_foot",
+        toes: "front_toes",
+        fallback_bend: Vec3::new(0.0, 1.0, 0.0),
+    },
+    QuadrupedLegStems {
+        label: "hind",
+        upper: "hind_thigh",
+        lower: "hind_leg",
+        foot: "hind_foot",
+        toes: "hind_toes",
+        fallback_bend: Vec3::new(0.0, -1.0, 0.0),
+    },
+];
+
+/// True when the rig has the four quadruped legs (any preset name: dog, horse, or a custom template).
+pub fn is_quadruped(rig: &RigDef) -> bool {
+    QUADRUPED_LEGS.iter().all(|leg| {
+        ["l", "r"].iter().all(|s| {
+            [leg.upper, leg.lower, leg.foot]
+                .iter()
+                .all(|stem| ref_bone(rig, &format!("{stem}_ref.{s}")).is_some())
+        })
+    })
+}
+
+/// IK pole anchor in the bend plane of a leg: the middle joint pushed away from the root-to-end line, with the
+/// lateral (X) component dropped so the pole stays in the sagittal plane. Unlike [`pole_anchor`] this has no fixed
+/// backward bias, so a hind knee that bends forward gets its pole in front of it. A straight chain uses
+/// `fallback_dir`.
+pub fn bend_pole_anchor(
+    joint: Vec3,
+    chain_start: Vec3,
+    chain_end: Vec3,
+    fallback_dir: Vec3,
+) -> Vec3 {
+    let axis = chain_end - chain_start;
+    let len = axis.length();
+    let foot_of_joint = if len < 1e-6 {
+        chain_start
+    } else {
+        let t = (joint - chain_start).dot(axis) / (len * len);
+        chain_start + axis * t
+    };
+    let mut away = joint - foot_of_joint;
+    away.x = 0.0;
+    let dir = if away.length() < 1e-3 * len.max(1e-3) {
+        fallback_dir.normalized()
+    } else {
+        away.normalized()
+    };
+    let reach = ((joint - chain_start).length() + (chain_end - joint).length()) * 0.5;
+    joint + dir * reach.max(0.05)
+}
+
+/// IK chain, foot target, toes and pole controls for the four legs of a quadruped rig (empty for other rigs). The
+/// FK controls (`c_<deform>`) stay; these are added beside them and blended by the `c_<upper>_ik` switch.
+fn quadruped_leg_controls(rig: &RigDef) -> Vec<SkeletonBone> {
+    let mut out = Vec::new();
+    if !is_quadruped(rig) {
+        return out;
+    }
+    for leg in QUADRUPED_LEGS {
+        for side in ["l", "r"] {
+            let s = format!(".{side}");
+            let (u_h, u_t, u_parent) = seg(rig, &format!("{}_ref{s}", leg.upper));
+            let (l_h, l_t, _) = seg(rig, &format!("{}_ref{s}", leg.lower));
+            let (f_h, f_t, _) = seg(rig, &format!("{}_ref{s}", leg.foot));
+            let chain_parent = u_parent
+                .map(|p| control_name(&deform_name_for_ref(&p)))
+                .unwrap_or_else(|| "c_traj".into());
+            let upper_ik = format!("c_{}_ik{s}", leg.upper);
+            let foot_ik = format!("c_{}_ik{s}", leg.foot);
+            out.push(ctrl(&upper_ik, Some(chain_parent), u_h, u_t));
+            out.push(ctrl(
+                &format!("c_{}_ik{s}", leg.lower),
+                Some(upper_ik.clone()),
+                l_h,
+                l_t,
+            ));
+            out.push(ctrl(&foot_ik, Some("c_traj".into()), f_h, f_t));
+            if let Some(toes) = ref_bone(rig, &format!("{}_ref{s}", leg.toes)) {
+                out.push(ctrl(
+                    &format!("c_{}_ik{s}", leg.toes),
+                    Some(foot_ik.clone()),
+                    toes.head,
+                    toes.tail,
+                ));
+            }
+            let pole = bend_pole_anchor(u_t, u_h, l_t, leg.fallback_bend);
+            let pole_len = ((u_t - u_h).length() * 0.15).max(0.02);
+            out.push(ctrl(
+                &format!("c_{}_leg_pole{s}", leg.label),
+                Some(foot_ik),
+                pole,
+                pole + Vec3::new(0.0, 0.0, pole_len),
+            ));
+        }
+    }
+    out
+}
+
+/// Deform bone -> (FK control, IK control, IK/FK switch bone) for the quadruped legs, so hosts do not have to infer
+/// it from human names. Empty for non-quadruped rigs.
+pub fn quadruped_fk_ik_sources(rig: &RigDef) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    if !is_quadruped(rig) {
+        return out;
+    }
+    for leg in QUADRUPED_LEGS {
+        for side in ["l", "r"] {
+            let s = format!(".{side}");
+            let switch = format!("c_{}_ik{s}", leg.upper);
+            for stem in [leg.upper, leg.lower, leg.foot, leg.toes] {
+                if ref_bone(rig, &format!("{stem}_ref{s}")).is_none() {
+                    continue;
+                }
+                let deform = deform_name_for_ref(&format!("{stem}_ref{s}"));
+                out.push((
+                    deform.clone(),
+                    control_name(&deform),
+                    format!("c_{stem}_ik{s}"),
+                    switch.clone(),
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -560,10 +711,10 @@ pub fn pole_anchor(joint: Vec3, chain_start: Vec3, chain_end: Vec3) -> Vec3 {
     joint + dir * reach.max(0.05)
 }
 
-/// IK definitions for the human preset (arms and legs, both sides).
+/// IK definitions: arms and legs for the human preset, the four legs for a quadruped rig (dog, horse).
 pub fn derive_ik_defs(rig: &RigDef) -> Vec<IkDef> {
     if rig.preset != "human" {
-        return Vec::new();
+        return quadruped_ik_defs(rig);
     }
     let mut out = Vec::new();
     for side in ['l', 'r'] {
@@ -582,6 +733,27 @@ pub fn derive_ik_defs(rig: &RigDef) -> Vec<IkDef> {
             pole: format!("c_leg_pole{s}"),
             chain_count: 2,
         });
+    }
+    out
+}
+
+/// Two-bone IK per quadruped leg: `c_<upper>_ik -> c_<lower>_ik`, target `c_<foot>_ik`, pole `c_<front|hind>_leg_pole`.
+fn quadruped_ik_defs(rig: &RigDef) -> Vec<IkDef> {
+    if !is_quadruped(rig) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for leg in QUADRUPED_LEGS {
+        for side in ["l", "r"] {
+            let s = format!(".{side}");
+            out.push(IkDef {
+                chain_root: format!("c_{}_ik{s}", leg.upper),
+                chain_bone: Some(format!("c_{}_ik{s}", leg.lower)),
+                target: format!("c_{}_ik{s}", leg.foot),
+                pole: format!("c_{}_leg_pole{s}", leg.label),
+                chain_count: 2,
+            });
+        }
     }
     out
 }
@@ -1010,6 +1182,39 @@ pub fn derive_picker_layout(rig: &RigDef) -> Vec<PickerGroup> {
         );
     }
 
+    if is_quadruped(rig) {
+        for leg in QUADRUPED_LEGS {
+            for (side, side_label) in [("l", "L"), ("r", "R")] {
+                let s = format!(".{side}");
+                let mut buttons = Vec::new();
+                for stem in [leg.upper, leg.lower, leg.foot, leg.toes] {
+                    buttons.push(control_name(&deform_name_for_ref(&format!(
+                        "{stem}_ref{s}"
+                    ))));
+                }
+                if leg.label == "front" {
+                    buttons.insert(0, format!("c_front_shoulder{s}"));
+                }
+                for stem in [leg.upper, leg.lower, leg.foot, leg.toes] {
+                    buttons.push(format!("c_{stem}_ik{s}"));
+                }
+                buttons.push(format!("c_{}_leg_pole{s}", leg.label));
+                let title = if leg.label == "front" {
+                    "Front"
+                } else {
+                    "Hind"
+                };
+                add_group(
+                    &format!("{title} Leg {side_label}"),
+                    buttons,
+                    &present,
+                    &mut taken,
+                    &mut groups,
+                );
+            }
+        }
+    }
+
     // Facial controls not already placed.
     let facial_buttons: Vec<String> = facial
         .iter()
@@ -1293,6 +1498,22 @@ pub fn skeleton_json(rig: &RigDef) -> crate::json::Json {
             ),
         ),
         (
+            "fk_ik_sources".into(),
+            Json::Arr(
+                quadruped_fk_ik_sources(rig)
+                    .iter()
+                    .map(|(deform, fk, ik, switch)| {
+                        Json::obj(vec![
+                            ("deform".into(), Json::s(deform)),
+                            ("fk".into(), Json::s(fk)),
+                            ("ik".into(), Json::s(ik)),
+                            ("switch".into(), Json::s(switch)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
             "collections".into(),
             Json::Arr(
                 bone_collections(rig, &deform, &controls)
@@ -1451,6 +1672,121 @@ mod tests {
         }
         let bird_deform = derive_deform_bones(&presets::bird("b"));
         assert!(names(&bird_deform).contains(&"wing_arm.l"));
+    }
+
+    #[test]
+    fn quadruped_legs_get_ik_chains_targets_and_poles() {
+        for rig in [presets::dog("d"), presets::horse("h")] {
+            assert!(is_quadruped(&rig));
+            let deform = derive_deform_bones(&rig);
+            let controls = derive_control_bones(&rig, &deform);
+            let ctrl_names: std::collections::HashSet<&str> =
+                controls.iter().map(|c| c.name.as_str()).collect();
+            let ik = derive_ik_defs(&rig);
+            assert_eq!(ik.len(), 4, "{}: one IK chain per leg", rig.preset);
+            for d in &ik {
+                for name in [d.chain_root.as_str(), d.target.as_str(), d.pole.as_str()]
+                    .into_iter()
+                    .chain(d.chain_bone.as_deref())
+                {
+                    assert!(ctrl_names.contains(name), "{}: missing {name}", rig.preset);
+                }
+            }
+            // FK chain stays beside the IK chain.
+            for fk in ["c_front_arm.l", "c_hind_thigh.r", "c_front_toes.l"] {
+                assert!(ctrl_names.contains(fk), "{}: missing {fk}", rig.preset);
+            }
+            let sources = quadruped_fk_ik_sources(&rig);
+            assert_eq!(sources.len(), 16, "4 bones x 4 legs");
+            let deform_names: std::collections::HashSet<&str> =
+                deform.iter().map(|b| b.name.as_str()).collect();
+            for (d, fk, ik_ctrl, switch) in &sources {
+                assert!(
+                    deform_names.contains(d.as_str()),
+                    "{d} is not a deform bone"
+                );
+                for c in [fk, ik_ctrl, switch] {
+                    assert!(ctrl_names.contains(c.as_str()), "{c} is not a control");
+                }
+            }
+        }
+        assert!(!is_quadruped(&presets::human("h")));
+        assert!(!is_quadruped(&presets::bird("b")));
+        assert!(derive_ik_defs(&presets::bird("b")).is_empty());
+    }
+
+    #[test]
+    fn quadruped_poles_sit_on_the_bend_side() {
+        // The front elbow bends back (+Y), the hind stifle bends forward (-Y): each pole must sit on the same side
+        // of the root-to-foot line as its joint, or IK flips the knee.
+        for rig in [presets::dog("d"), presets::horse("h")] {
+            let deform = derive_deform_bones(&rig);
+            let controls = derive_control_bones(&rig, &deform);
+            for (leg, s, expect) in [
+                ("front", "l", 1.0f32),
+                ("front", "r", 1.0),
+                ("hind", "l", -1.0),
+                ("hind", "r", -1.0),
+            ] {
+                let stems = QUADRUPED_LEGS.iter().find(|l| l.label == leg).unwrap();
+                let up = rig.bone(&format!("{}_ref.{s}", stems.upper)).unwrap();
+                let lo = rig.bone(&format!("{}_ref.{s}", stems.lower)).unwrap();
+                let pole = controls
+                    .iter()
+                    .find(|c| c.name == format!("c_{leg}_leg_pole.{s}"))
+                    .unwrap();
+                let mid_y = (up.head.y + lo.tail.y) * 0.5;
+                assert!(
+                    (pole.head.y - mid_y) * expect > 0.0,
+                    "{} {leg}.{s}: pole y {} vs chain mid {}",
+                    rig.preset,
+                    pole.head.y,
+                    mid_y
+                );
+                assert!(
+                    (pole.head.x - up.tail.x).abs() < 1e-4,
+                    "pole leaves the sagittal plane"
+                );
+            }
+        }
+        // A straight chain falls back to the given bend direction.
+        let p = bend_pole_anchor(
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        );
+        assert!(p.y < -0.1);
+    }
+
+    #[test]
+    fn quadruped_skeleton_json_lists_ik_and_sources_and_picker_legs() {
+        let json = skeleton_json(&presets::dog("d"));
+        assert_eq!(
+            json.get("ik").and_then(|v| v.as_arr()).map(Vec::len),
+            Some(4)
+        );
+        assert_eq!(
+            json.get("fk_ik_sources")
+                .and_then(|v| v.as_arr())
+                .map(Vec::len),
+            Some(16)
+        );
+        let human = skeleton_json(&presets::human("h"));
+        assert_eq!(
+            human
+                .get("fk_ik_sources")
+                .and_then(|v| v.as_arr())
+                .map(Vec::len),
+            Some(0)
+        );
+        let groups = derive_picker_layout(&presets::horse("h"));
+        for g in ["Front Leg L", "Front Leg R", "Hind Leg L", "Hind Leg R"] {
+            assert!(
+                groups.iter().any(|x| x.name == g),
+                "missing picker group {g}"
+            );
+        }
     }
 
     #[test]

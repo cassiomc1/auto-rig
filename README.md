@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-32%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-160%20Rust%20%2B%20136%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://img.shields.io/badge/tests-176%20Rust%20%2B%20254%20Blender-22c55e?style=flat-square" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -62,6 +62,8 @@ src/
   psk.rs                    Unreal ActorX PSK/PSA writer + reader
   skeletonize.rs            creature classifier, 1D medial-axis curve-skeleton,
                             auto A-Pose/T-Pose rest-pose normalization
+  quadruped.rs              zero-marker quadruped detection (body axis, head end,
+                            four paws, trunk) and Dog/Horse template fitting
   facial.rs                 facial bone derivation + shape-key naming
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
   quickrig.rs               existing-skeleton detection + name conversion
@@ -94,6 +96,8 @@ tests/
   test_blender_host.py      headless Blender acceptance test for the binding
   test_spring_bake.py       headless spring-bone bake test
   test_blocky_accessory.py  headless blocky_r15 + accessory merge test
+  quadruped.rs              procedural dog/horse meshes: detection, fit, gait clip pipeline
+  test_quadruped_host.py    headless dog/horse four-leg IK/FK test
 scripts/                    validators, benchmarks, demos, packaging, English check
 docs/
   SPEC.md                   full English implementation specification
@@ -120,13 +124,13 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **32 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **33 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
 `get_export_profile`, `export_skeleton_glb`, `validate_glb`,
 `list_animations`, `blender_auto_rig_one_click`, `audit_rig`,
-`classify_creature`, `extract_curve_skeleton`, `normalize_rig_pose`,
+`classify_creature`, `fit_quadruped`, `extract_curve_skeleton`, `normalize_rig_pose`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
 `validate_psk`, `repair_loop`, `rezero_yaw`, and optional `blender_run_pipeline`), **20 resources**
@@ -138,7 +142,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 160 tests: 153 unit + 7 end-to-end integration
+cargo test            # 176 tests: 163 unit + 13 end-to-end integration
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -201,6 +205,38 @@ blender --background --factory-startup --python-exit-code 1 --python tests/test_
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blocky_accessory.py
 ```
 
+## Quadrupeds (dog, horse)
+
+Quadrupeds get the same pipeline as humanoids, headless and in Blender:
+
+- **Detection** — `classify` / `classify_creature` find a quadruped at any heading and position from four paws in
+  a front and a hind left/right pair. A muzzle or tail tip touching the ground (midline) and a tail lying along the
+  ground are not taken for legs. The measurement (paws, heading, back and belly heights) comes back with the
+  class; `horse` is recommended from a back height of 1.0 m (glTF meters), `dog` below.
+- **Fit** — `fit-quadruped` / `fit_quadruped` fit the Dog or Horse template to the mesh: the spine sits inside the
+  trunk, the body axis is mapped through head, front paws, hind paws and tail, and each leg is pulled onto its paw.
+  The rig stays in the template frame (facing -Y); `origin` and `heading_deg` place it on the mesh
+  (`world = origin + Rz(heading) * rig`).
+- **Four-leg rig** — Match to Rig gives each leg a 2-bone IK chain (`c_front_arm_ik` → `c_front_forearm_ik`,
+  `c_hind_thigh_ik` → `c_hind_leg_ik`), an IK foot (`c_front_foot_ik`, `c_hind_foot_ik`) with IK toes, a pole
+  (`c_front_leg_pole`, `c_hind_leg_pole`) on the side the joint bends (elbow back, stifle forward) and Soft IK,
+  beside the FK chain (`c_front_arm`, ...) with an IK/FK switch on `c_<upper>_ik`. The skeleton JSON lists the
+  deform → FK/IK/switch sources (`fk_ik_sources`), and the root deform follows `c_root.x`.
+- **Clips** — `validate-glb --quadruped` requires every leg to rotate in each required clip (a walk with a frozen
+  leg fails even when the tail moves); `rezero-yaw --node root.x` measures heading against the root's rest
+  rotation, so a root lying along the spine is not turned around.
+
+```bash
+arp-clone classify dog_points.json
+arp-clone fit-quadruped dog_points.json --out dog_fit.json
+arp-clone validate-glb dog.glb --clips Walk,Trot --quadruped
+arp-clone rezero-yaw dog.glb --clips Trot --node root.x --out dog_forward.glb
+blender --background --factory-startup --python-exit-code 1 --python tests/test_quadruped_host.py
+```
+
+Not covered yet: Blender procedural animation presets are humanoid and bird only, so quadruped clips come from
+elsewhere (Meshy, Tripo, hand animation) and are checked and repaired with the commands above.
+
 ## CLI guide
 
 ```bash
@@ -249,12 +285,13 @@ binding pipeline automatically.
 
 | CLI command | MCP tool | Purpose |
 |---|---|---|
+| `fit-quadruped points.json [--preset dog\|horse]` | `fit_quadruped` | Detect a quadruped's paws and body axis and fit the Dog or Horse template; returns the rig, measurement, origin and heading |
 | `audit-animation clip.json` | `audit_animation` | Report quaternion validity, sign flips, loop endpoint errors, and velocity seams; no automatic repair |
 | `fabrik chain.json` | `solve_fabrik` | Solve a fixed-root chain while preserving segment lengths; no joint-angle limits or multiple effectors |
 | `bind-geodesic mesh.json` | `bind_geodesic` | Bind over a supplied surface-edge graph using Dijkstra distances; not volumetric voxel binding |
-| `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`) | Clip contract: required clips and skin joints, and at least N joints whose rotation changes in each required clip |
+| `validate-glb x.glb --clips A,B --bones X,Y [--min-rot-bones N] [--quadruped] [--moving-groups name=j1+j2,...]` | `validate_glb` (`clips`, `bones`, `min_rot_bones`, `moving_groups`, `quadruped`) | Clip contract: required clips and skin joints, at least N joints whose rotation changes in each required clip, and at least one rotating joint per group (`--quadruped`: one group per leg) |
 | `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); closed loops stay byte-identical; rewrites only BIN floats |
-| `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space) from rotation and translation of that node |
+| `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |
 
 ```bash
 arp-clone audit-animation clip.json --out audit.json

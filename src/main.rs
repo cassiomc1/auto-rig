@@ -38,6 +38,7 @@ USAGE:
   arp-clone preset <human|dog|horse|bird|empty> [--name N] [--spine-count N] [--out FILE]
   arp-clone validate <rig.json>
   arp-clone validate-glb <file.glb> [--lampiao] [--clips A,B] [--bones X,Y] [--min-rot-bones N]
+                         [--quadruped] [--moving-groups name=j1+j2,...]
   arp-clone repair-loop <in.glb> --clips A,B --out <out.glb> [--fraction 0.12] [--translation keep|blend]
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone validate-psk <file.psk|file.psa> [--out FILE]
@@ -55,6 +56,7 @@ USAGE:
   arp-clone fabrik <chain.json> [--out FILE]
   arp-clone bind-geodesic <mesh.json> [--out FILE]
   arp-clone classify <points.json> [--out FILE]
+  arp-clone fit-quadruped <points.json> [--preset dog|horse] [--out FILE]
   arp-clone skeletonize <points.json> [--voxel F] [--out FILE]
   arp-clone normalize-pose <rig.json> [--angle DEG] [--out FILE]
   arp-clone foot-lock <positions.json> [--ground Z] [--out FILE]
@@ -71,11 +73,16 @@ JSON INPUTS (new headless tools):
   bind-geodesic: {positions:[[x,y,z],...], edges:[[i,j],...],
     bones:[{name,head:[x,y,z],tail:[x,y,z]}], max_influences?:4, falloff?:2}
     Surface-edge distances, not volumetric voxels; reports unweighted vertices.
+  fit-quadruped: [[x,y,z],...] mesh surface points (+Z up, any heading, dense); finds the four paws and fits the
+    dog or horse template. Prints {rig (facing -Y), measure, origin, heading_deg, paw_error}: place the rig on
+    the mesh with world = origin + Rz(heading_deg) * rig.
   audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
 
 GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Walk):
   validate-glb --clips/--bones: required clips and skin joints; each required clip must rotate at least
-    --min-rot-bones joints (default 1 when --clips is given). Exits 1 on any failure.
+    --min-rot-bones joints (default 1 when --clips is given). --moving-groups requires at least one joint of each
+    group to rotate in every required clip; --quadruped adds the four legs (front.l/front.r/hind.l/hind.r) found
+    from the skin joint names, so a walk with a frozen leg fails. Exits 1 on any failure.
   repair-loop: spreads the end-to-start difference over the last --fraction of each channel (smoothstep), so a
     repeated clip has no pop; translations are kept unless --translation blend (in-place clips).
   rezero-yaw: removes the frame-0 twist about --axis (parent space of --node) from rotation and
@@ -121,8 +128,9 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 20] = [
+const FLAG_LIKE: [&str; 21] = [
     "clips",
+    "moving-groups",
     "bones",
     "min-rot-bones",
     "fraction",
@@ -213,10 +221,42 @@ fn glb_contract_from_args(args: &Args) -> arp_clone::glb_anim::ClipContract {
             v.parse()
                 .unwrap_or_else(|_| fail("--min-rot-bones must be a non-negative integer"))
         });
+    let mut moving_groups: Vec<arp_clone::glb_anim::JointGroup> = args
+        .flag("moving-groups")
+        .map(|spec| {
+            spec.split(',')
+                .filter(|g| !g.trim().is_empty())
+                .map(|g| {
+                    let (name, joints) = g
+                        .split_once('=')
+                        .unwrap_or_else(|| fail("--moving-groups must be name=joint+joint,..."));
+                    arp_clone::glb_anim::JointGroup {
+                        name: name.trim().to_string(),
+                        joints: joints
+                            .split('+')
+                            .map(str::trim)
+                            .filter(|j| !j.is_empty())
+                            .map(ToString::to_string)
+                            .collect(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if args.has_switch("quadruped") {
+        let path = args.pos(0, "glb path");
+        let data =
+            std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+        let joints = arp_clone::glb_anim::skin_joint_names(&data).unwrap_or_else(|e| fail(&e));
+        moving_groups.extend(
+            arp_clone::glb_anim::quadruped_leg_groups(&joints).unwrap_or_else(|e| fail(&e)),
+        );
+    }
     arp_clone::glb_anim::ClipContract {
         clips,
         bones: csv(args.flag("bones")),
         min_rot_bones,
+        moving_groups,
     }
 }
 
@@ -288,7 +328,10 @@ fn main() {
             let mut doc = report.to_json();
             let mut valid = report.valid;
             let contract = glb_contract_from_args(&args);
-            if !contract.clips.is_empty() || !contract.bones.is_empty() {
+            if !contract.clips.is_empty()
+                || !contract.bones.is_empty()
+                || !contract.moving_groups.is_empty()
+            {
                 let (errors, detail) = arp_clone::glb_anim::check_contract(&data, &contract)
                     .unwrap_or_else(|e| fail(&e));
                 valid &= errors.is_empty();
@@ -685,6 +728,20 @@ fn main() {
             let result = skeletonize::classify_creature(&points);
             emit(
                 &arp_clone::json::stringify(&result.to_json()),
+                args.flag("out"),
+            );
+        }
+        "fit-quadruped" => {
+            let path = args.pos(0, "points.json path");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let arr = v
+                .as_arr()
+                .unwrap_or_else(|| fail("points.json must be [[x,y,z],...]"));
+            let points: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, "point")).collect();
+            let fit = arp_clone::quadruped::fit_quadruped(&points, args.flag("preset"))
+                .unwrap_or_else(|e| fail(&e));
+            emit(
+                &arp_clone::json::stringify(&fit.to_json()),
                 args.flag("out"),
             );
         }

@@ -4,8 +4,9 @@
 //!   in each required clip (an exported clip with no moving rotation is caught before rendering).
 //! * [`repair_loops`] — closes the loop seam of cyclic clips by blending the last fraction of every channel back to
 //!   its first sample (smoothstep weight), so a clip repeated back to back has no pop.
-//! * [`rezero_yaw`] — removes the frame-0 heading (twist about an axis in the parent space of one node) from a whole
-//!   clip, so a clip that starts turned sideways faces forward.
+//! * [`rezero_yaw`] — removes the frame-0 heading (twist about an axis in the parent space of one node, measured
+//!   against the node's rest rotation) from a whole clip, so a clip that starts turned sideways faces forward. Rest
+//!   relative matters for quadrupeds: their root bone lies along the spine, and its rest roll is not a heading.
 //!
 //! Clip names match exactly or by the part after the last `|` (Blender exports `Armature|Walk`). The repairs only
 //! rewrite float samples inside the BIN chunk: the JSON chunk and the file layout stay byte-identical, so every other
@@ -264,6 +265,65 @@ fn qslerp(a: &[f64], b: &[f64], t: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Rest (bind) rotation of a node: its `rotation`, the rotation part of its `matrix`, or identity.
+fn rest_rotation(doc: &Json, node: usize) -> Vec<f64> {
+    let nd = arr(doc, "nodes").get(node);
+    let nums = |key: &str| -> Option<Vec<f64>> {
+        nd.and_then(|n| n.get(key))
+            .and_then(Json::as_arr)
+            .map(|a| a.iter().filter_map(Json::as_f64).collect())
+    };
+    if let Some(q) = nums("rotation").filter(|q| q.len() == 4) {
+        return qnorm(&q);
+    }
+    if let Some(m) = nums("matrix").filter(|m| m.len() == 16) {
+        // Column-major; normalize the basis columns to drop scale, then convert the 3x3 to a quaternion.
+        let col = |c: usize| {
+            let v = [m[4 * c], m[4 * c + 1], m[4 * c + 2]];
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+            [v[0] / n, v[1] / n, v[2] / n]
+        };
+        let (x, y, z) = (col(0), col(1), col(2));
+        let (m00, m11, m22) = (x[0], y[1], z[2]);
+        let tr = m00 + m11 + m22;
+        let q = if tr > 0.0 {
+            let s = (tr + 1.0).sqrt() * 2.0;
+            vec![
+                (y[2] - z[1]) / s,
+                (z[0] - x[2]) / s,
+                (x[1] - y[0]) / s,
+                0.25 * s,
+            ]
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            vec![
+                0.25 * s,
+                (y[0] + x[1]) / s,
+                (z[0] + x[2]) / s,
+                (y[2] - z[1]) / s,
+            ]
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            vec![
+                (y[0] + x[1]) / s,
+                0.25 * s,
+                (z[1] + y[2]) / s,
+                (z[0] - x[2]) / s,
+            ]
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            vec![
+                (z[0] + x[2]) / s,
+                (z[1] + y[2]) / s,
+                0.25 * s,
+                (x[1] - y[0]) / s,
+            ]
+        };
+        return qnorm(&q);
+    }
+    vec![0.0, 0.0, 0.0, 1.0]
+}
+
 /// Twist of `q` about the unit `axis` (swing-twist decomposition), or identity when undefined.
 fn twist(q: &[f64], axis: &[f64; 3]) -> Vec<f64> {
     let proj = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2];
@@ -277,6 +337,13 @@ fn twist(q: &[f64], axis: &[f64; 3]) -> Vec<f64> {
 
 // ---------------------------------------------------------------- contract
 
+/// A named set of joints of which at least one must rotate in every required clip (for example one leg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointGroup {
+    pub name: String,
+    pub joints: Vec<String>,
+}
+
 /// Requirements checked by [`check_contract`].
 #[derive(Debug, Clone, Default)]
 pub struct ClipContract {
@@ -284,6 +351,92 @@ pub struct ClipContract {
     pub bones: Vec<String>,
     /// Minimum joints whose rotation changes within each required clip (0 disables the check).
     pub min_rot_bones: usize,
+    /// Groups that must each have a rotating joint in every required clip. A joint count alone lets a locomotion
+    /// clip pass with a frozen leg (or with only the tail moving); one group per leg catches that.
+    pub moving_groups: Vec<JointGroup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// Side of a joint name: `.l`/`_l`/`-l`/`left` suffixes, `l_`/`left` prefixes (case-insensitive).
+fn side_of(name: &str) -> Option<Side> {
+    let n = name.to_ascii_lowercase();
+    let tagged = |c: char, word: &str| {
+        [".", "_", "-", " "]
+            .iter()
+            .any(|sep| n.ends_with(&format!("{sep}{c}")) || n.starts_with(&format!("{c}{sep}")))
+            || n.contains(word)
+    };
+    match (tagged('l', "left"), tagged('r', "right")) {
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        _ => None,
+    }
+}
+
+const FRONT_TOKENS: [&str; 10] = [
+    "front", "fore", "arm", "hand", "shoulder", "clavicle", "elbow", "wrist", "scapula", "humerus",
+];
+const HIND_TOKENS: [&str; 14] = [
+    "hind", "rear", "back", "thigh", "upleg", "knee", "shin", "calf", "hock", "ankle", "foot",
+    "toe", "paw", "leg",
+];
+
+/// Split the skin joints of a quadruped into its four legs (`front.l`, `front.r`, `hind.l`, `hind.r`) by name: a
+/// sided joint is a front leg when its name has a front token (`front`, `fore`, `arm`, `shoulder`, ...), else a hind
+/// leg when it has a hind token (`hind`, `back`, `thigh`, `leg`, `foot`, ...). Sideless joints (spine, tail) and
+/// sided joints with neither token (ears, eyes) are left out. Errors when a leg gets no joint.
+pub fn quadruped_leg_groups(joints: &[String]) -> Result<Vec<JointGroup>, String> {
+    let mut groups: Vec<JointGroup> = ["front.l", "front.r", "hind.l", "hind.r"]
+        .iter()
+        .map(|n| JointGroup {
+            name: (*n).to_string(),
+            joints: Vec::new(),
+        })
+        .collect();
+    for j in joints {
+        let Some(side) = side_of(j) else { continue };
+        let n = j.to_ascii_lowercase();
+        let front = if FRONT_TOKENS.iter().any(|t| n.contains(t)) {
+            true
+        } else if HIND_TOKENS.iter().any(|t| n.contains(t)) {
+            false
+        } else {
+            continue;
+        };
+        let slot = usize::from(!front) * 2 + usize::from(side == Side::Right);
+        groups[slot].joints.push(j.clone());
+    }
+    let empty: Vec<&str> = groups
+        .iter()
+        .filter(|g| g.joints.is_empty())
+        .map(|g| g.name.as_str())
+        .collect();
+    if !empty.is_empty() {
+        return Err(format!(
+            "no skin joint found for quadruped leg(s) {} (name joints with front/hind and .l/.r, or pass explicit groups)",
+            empty.join(", ")
+        ));
+    }
+    Ok(groups)
+}
+
+/// Skin joint names of a GLB (in skin order, every skin).
+pub fn skin_joint_names(data: &[u8]) -> Result<Vec<String>, String> {
+    let glb = parse_glb(data)?;
+    let doc = &glb.doc;
+    Ok(arr(doc, "skins")
+        .iter()
+        .flat_map(|s| {
+            arr(s, "joints")
+                .iter()
+                .map(|j| node_name(doc, index(Some(j))))
+        })
+        .collect())
 }
 
 /// Check required clips/joints in a GLB; returns `(errors, report)`.
@@ -302,6 +455,19 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
     for b in &contract.bones {
         if !joints.iter().any(|j| j == b) {
             errors.push(format!("required joint '{b}' is not a skin joint"));
+        }
+    }
+    for g in &contract.moving_groups {
+        if g.joints.is_empty() {
+            errors.push(format!("group '{}' names no joint", g.name));
+        }
+        for j in &g.joints {
+            if !joints.iter().any(|x| x == j) {
+                errors.push(format!(
+                    "group '{}': joint '{j}' is not a skin joint",
+                    g.name
+                ));
+            }
         }
     }
     let mut clips = Vec::new();
@@ -364,6 +530,17 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
                 contract.min_rot_bones
             ));
         }
+        let mut still_groups = Vec::new();
+        for g in &contract.moving_groups {
+            if !g.joints.iter().any(|j| moving.contains(j)) {
+                errors.push(format!(
+                    "clip '{want}': no joint of group '{}' rotates ({})",
+                    g.name,
+                    g.joints.join(", ")
+                ));
+                still_groups.push(Json::s(&g.name));
+            }
+        }
         clips.push(Json::obj(vec![
             ("clip".into(), Json::s(want)),
             ("found".into(), Json::Bool(true)),
@@ -376,6 +553,7 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
                 "rotating_joints".into(),
                 Json::Arr(moving.iter().map(|s| Json::s(s)).collect()),
             ),
+            ("still_groups".into(), Json::Arr(still_groups)),
         ]));
     }
     let report = Json::obj(vec![
@@ -649,7 +827,7 @@ pub struct YawZero {
     pub axis: [f64; 3],
 }
 
-/// Remove the frame-0 twist about `axis` of `node` from the named clips (rotation, and translation about the
+/// Remove the frame-0 twist about `axis` of `node` (relative to its rest rotation) from the named clips (rotation, and translation about the
 /// frame-0 position); returns the edited GLB bytes and a report with the heading removed per clip.
 pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String> {
     let n = opts.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -665,6 +843,7 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
         .iter()
         .position(|nd| nd.get("name").and_then(Json::as_str) == Some(opts.node.as_str()))
         .ok_or(format!("node '{}' not found", opts.node))?;
+    let rest = rest_rotation(&glb.doc, node);
     let mut out = data.to_vec();
     let mut edited = std::collections::BTreeSet::new();
     let mut clips = Vec::new();
@@ -723,9 +902,24 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
         let Some(q0) = q.first().cloned() else {
             continue;
         };
-        let tw = twist(&q0, &axis);
+        // Heading is measured against the node's rest rotation: a quadruped root lies along the spine, and its rest
+        // roll about the bone would otherwise read as a heading and turn a correctly facing clip sideways.
+        let delta = qmul(&q0, &qconj(&rest));
+        let tw = twist(&delta, &axis);
         let inv = qconj(&tw);
         let removed = qangle(&tw, &[0.0, 0.0, 0.0, 1.0]).to_degrees();
+        if removed <= SEAM_EPS_DEG {
+            // Already facing forward: leave the samples byte-identical instead of renormalizing them.
+            clips.push(Json::obj(vec![
+                ("clip".into(), Json::s(&want)),
+                (
+                    "name".into(),
+                    anim.get("name").cloned().unwrap_or(Json::Null),
+                ),
+                ("yaw_removed_deg".into(), Json::num(0.0)),
+            ]));
+            continue;
+        }
         if edited.insert(rot_out) {
             for qi in &mut q {
                 *qi = qnorm(&qmul(&inv, qi));
@@ -865,6 +1059,7 @@ mod tests {
             clips: vec!["Walk".into()],
             bones: vec!["root".into()],
             min_rot_bones: 1,
+            moving_groups: vec![],
         };
         let (errors, report) = check_contract(&moving, &ok).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(errors.is_empty(), "{errors:?}");
@@ -873,6 +1068,7 @@ mod tests {
             clips: vec!["Walk".into(), "Run".into()],
             bones: vec!["hand_r".into()],
             min_rot_bones: 2,
+            moving_groups: vec![],
         };
         let (errors, _) = check_contract(&moving, &bad).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(errors.len(), 3, "{errors:?}");
@@ -1052,6 +1248,85 @@ mod tests {
         assert!(rezero_yaw(&data, &missing).is_err());
     }
 
+    /// Quaternion product of plain arrays, for fixtures.
+    fn qm(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        let a: Vec<f64> = a.iter().map(|v| *v as f64).collect();
+        let b: Vec<f64> = b.iter().map(|v| *v as f64).collect();
+        let r = qmul(&a, &b);
+        [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]
+    }
+
+    #[test]
+    fn rezero_yaw_is_measured_from_a_horizontal_rolled_quadruped_root() {
+        // glTF (Y up): a quadruped root bone lies along the spine (rest pitch of 90 degrees about X) and carries a
+        // 40-degree roll about its own axis. That rest twists about +Y, so an absolute-twist rezero would turn a
+        // clip that already faces forward by about 30 degrees.
+        let h = 45.0f32.to_radians();
+        let pitch = [h.sin(), 0.0, 0.0, h.cos()];
+        let r = 20.0f32.to_radians();
+        let roll_about_bone = [0.0, r.sin(), 0.0, r.cos()];
+        let rest = qm(pitch, roll_about_bone);
+        let rest_json = format!(
+            r#"{{"name":"root","rotation":[{},{},{},{}]}}"#,
+            rest[0], rest[1], rest[2], rest[3]
+        );
+        let tr = [[0.0, 0.5, 0.0], [0.0, 0.5, 0.3], [0.0, 0.5, 0.6]];
+        // Frame 0 at rest: nothing to remove.
+        let at_rest = patch_json(
+            &glb(&[rest, rest, rest], &tr),
+            r#"{"name":"root"}"#,
+            &rest_json,
+        );
+        let (out, report) =
+            rezero_yaw(&at_rest, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!(deg.abs() < 1e-3, "rest roll read as heading: {deg}");
+        assert_eq!(
+            out, at_rest,
+            "a clip at rest must stay byte-identical in its samples"
+        );
+        // The same rest turned 35 degrees about +Y in the parent: exactly that heading is removed.
+        let turned = qm(yaw(35.0), rest);
+        let data = patch_json(
+            &glb(&[turned, turned, turned], &tr),
+            r#"{"name":"root"}"#,
+            &rest_json,
+        );
+        let (out, report) = rezero_yaw(&data, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!((deg - 35.0).abs() < 1e-3, "{deg}");
+        let q = samples(&out, 1);
+        let rest64: Vec<f64> = rest.iter().map(|v| *v as f64).collect();
+        assert!(qangle(&q[0], &rest64) < 1e-5, "frame 0 is back at rest");
+    }
+
+    #[test]
+    fn rezero_yaw_reads_rest_from_a_node_matrix() {
+        // Rest given as a matrix: 90 degrees about +Y (column-major), frame 0 equal to it.
+        let rest = yaw(90.0);
+        let m = r#"{"name":"root","matrix":[0,0,-1,0, 0,1,0,0, 1,0,0,0, 0,0,0,1]}"#;
+        let data = patch_json(
+            &glb(&[rest, rest, rest], &[[0.0; 3], [0.0; 3], [0.0; 3]]),
+            r#"{"name":"root"}"#,
+            m,
+        );
+        let (_, report) = rezero_yaw(&data, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!(deg.abs() < 1e-3, "{deg}");
+    }
+
     /// Rebuild a GLB with one substring of its JSON chunk replaced (BIN chunk unchanged).
     fn patch_json(data: &[u8], from: &str, to: &str) -> Vec<u8> {
         let g = parse_glb(data).unwrap_or_else(|e| unreachable!("{e}"));
@@ -1094,6 +1369,107 @@ mod tests {
     }
 
     #[test]
+    fn quadruped_legs_are_grouped_from_common_joint_names() {
+        let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // This crate's deform names (dog/horse presets).
+        let ours = names(&[
+            "root.x",
+            "spine_01.x",
+            "neck.x",
+            "head.x",
+            "tail_01.x",
+            "ear_01.l",
+            "front_shoulder.l",
+            "front_arm.l",
+            "front_forearm.l",
+            "front_foot.l",
+            "front_shoulder.r",
+            "front_arm.r",
+            "front_forearm.r",
+            "front_foot.r",
+            "hind_thigh.l",
+            "hind_leg.l",
+            "hind_foot.l",
+            "hind_thigh.r",
+            "hind_leg.r",
+            "hind_foot.r",
+        ]);
+        let g = quadruped_leg_groups(&ours).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].name, "front.l");
+        assert!(g[0].joints.contains(&"front_forearm.l".to_string()));
+        assert!(!g[0].joints.iter().any(|j| j.starts_with("ear")));
+        assert_eq!(
+            g[3].joints,
+            names(&["hind_thigh.r", "hind_leg.r", "hind_foot.r"])
+        );
+        // Generator-style names (Left/Right, Fore/Back, Upper/Lower).
+        let other = names(&[
+            "Hips",
+            "Spine",
+            "LeftForeArm",
+            "LeftHand",
+            "RightShoulder",
+            "RightForeArm",
+            "Left_BackLeg_Upper",
+            "Left_BackLeg_Lower",
+            "R_Thigh",
+            "R_Calf",
+            "TailBase",
+        ]);
+        let g = quadruped_leg_groups(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].joints, names(&["LeftForeArm", "LeftHand"]));
+        assert_eq!(g[1].joints, names(&["RightShoulder", "RightForeArm"]));
+        assert_eq!(
+            g[2].joints,
+            names(&["Left_BackLeg_Upper", "Left_BackLeg_Lower"])
+        );
+        assert_eq!(g[3].joints, names(&["R_Thigh", "R_Calf"]));
+        // A biped-only skeleton has no front legs.
+        let err = quadruped_leg_groups(&names(&["thigh.l", "thigh.r", "spine"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("front.l") && err.contains("front.r"), "{err}");
+    }
+
+    #[test]
+    fn moving_groups_catch_a_frozen_leg() {
+        let moving = glb(&[yaw(0.0), yaw(10.0), yaw(20.0)], &[[0.0; 3]; 3]);
+        let mut contract = ClipContract {
+            clips: vec!["Walk".into()],
+            bones: vec![],
+            min_rot_bones: 1,
+            moving_groups: vec![JointGroup {
+                name: "front.l".into(),
+                joints: vec!["root".into()],
+            }],
+        };
+        let (errors, _) =
+            check_contract(&moving, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.is_empty(), "{errors:?}");
+        let still = glb(&[yaw(0.0); 3], &[[0.0; 3]; 3]);
+        contract.min_rot_bones = 0;
+        let (errors, report) =
+            check_contract(&still, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("group 'front.l'"), "{errors:?}");
+        let still_groups = report.get("clips").and_then(Json::as_arr).and_then(|c| {
+            c[0].get("still_groups")
+                .and_then(Json::as_arr)
+                .map(Vec::len)
+        });
+        assert_eq!(still_groups, Some(1));
+        contract.moving_groups[0].joints = vec!["paw.l".into()];
+        let (errors, _) =
+            check_contract(&moving, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("'paw.l' is not a skin joint")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn corrupt_accessor_count_is_an_error_not_an_allocation() {
         let (rot, tr) = ramp(8);
         let data = patch_json(
@@ -1107,6 +1483,7 @@ mod tests {
             clips: vec!["Walk".into()],
             bones: vec![],
             min_rot_bones: 1,
+            moving_groups: vec![],
         };
         let (errors, _) = check_contract(&data, &contract).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
