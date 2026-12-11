@@ -573,14 +573,15 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "repair_loop",
-            "Close the loop seam of cyclic clips in a .glb: spread the end-to-start difference over the last fraction of each channel (smoothstep), rewriting only BIN floats (LINEAR/STEP samplers). Reports the seam before repair.",
+            "Close the loop seam of cyclic clips in a .glb: spread the end-to-start difference over the last fraction of each channel (smoothstep), rewriting only BIN floats (LINEAR/STEP samplers). Reports the seam before repair, and warns when a rotation seam exceeds the largest key step (feet may slide in the window) or 3x it (likely not a whole cycle).",
             schema_obj(
                 vec![
                     ("glb_path", prop_str("Input .glb")),
                     ("out_path", prop_str("Output .glb")),
                     ("clips", prop_arr("Clips to repair (exact name or the part after the last '|')", "string")),
                     ("fraction", prop_num("Fraction of the clip blended back, in (0, 0.5] (default 0.12)")),
-                    ("translation", prop_str("keep (default; clips that travel) or blend (in-place clips)")),
+                    ("translation", prop_str("keep (default; clips that travel), blend (in-place clips), or keep-travel (keep the travel along the clip's horizontal velocity, close the vertical bob and sideways drift: gallops and other bouncing gaits)")),
+                    ("up", prop_vec3("Up axis in the node's parent space for keep-travel (default [0, 1, 0])")),
                 ],
                 &["glb_path", "out_path", "clips"],
             ),
@@ -1681,15 +1682,20 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .unwrap_or_default();
             let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
             let (glb, report) = if name == "repair_loop" {
-                let translation = match args
-                    .get("translation")
-                    .and_then(Json::as_str)
-                    .unwrap_or("keep")
-                {
-                    "keep" => crate::glb_anim::TranslationMode::Keep,
-                    "blend" => crate::glb_anim::TranslationMode::Blend,
-                    other => return Err(format!("translation must be keep or blend, got {other}")),
+                let up = match args.get("up").and_then(Json::as_arr) {
+                    None => None,
+                    Some(a) if a.len() == 3 => {
+                        let c = |i: usize| a[i].as_f64().ok_or("up must contain numbers");
+                        Some([c(0)?, c(1)?, c(2)?])
+                    }
+                    Some(_) => return Err("up must be [x, y, z]".into()),
                 };
+                let translation = crate::glb_anim::TranslationMode::parse(
+                    args.get("translation")
+                        .and_then(Json::as_str)
+                        .unwrap_or("keep"),
+                    up,
+                )?;
                 let fraction = args.get("fraction").and_then(Json::as_f64).unwrap_or(0.12);
                 crate::glb_anim::repair_loops(
                     &data,

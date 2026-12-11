@@ -570,13 +570,101 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
 // ---------------------------------------------------------------- loop repair
 
 /// What [`repair_loops`] does with translation channels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TranslationMode {
     /// Blend translations back to their first sample too (in-place clips).
     Blend,
     /// Leave translations alone (clips that travel: root motion is intended).
     Keep,
+    /// Keep the travel, close the rest: the part of the seam along the clip's travel direction (least-squares
+    /// horizontal velocity, perpendicular to `up`, in the node's parent space) stays, and the vertical bob and
+    /// sideways drift are blended back. For gaits that travel and bounce, such as a gallop.
+    KeepTravel { up: [f64; 3] },
 }
+
+impl TranslationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TranslationMode::Blend => "blend",
+            TranslationMode::Keep => "keep",
+            TranslationMode::KeepTravel { .. } => "keep-travel",
+        }
+    }
+
+    /// Parse `keep`, `blend` or `keep-travel` (glTF up axis `[0, 1, 0]` unless `up` is given).
+    pub fn parse(name: &str, up: Option<[f64; 3]>) -> Result<TranslationMode, String> {
+        match name {
+            "keep" => Ok(TranslationMode::Keep),
+            "blend" => Ok(TranslationMode::Blend),
+            "keep-travel" => Ok(TranslationMode::KeepTravel {
+                up: up.unwrap_or([0.0, 1.0, 0.0]),
+            }),
+            other => Err(format!(
+                "translation must be keep, blend or keep-travel, got {other}"
+            )),
+        }
+    }
+}
+
+/// The part of a translation seam `d` that is not travel: `d` minus its projection on the horizontal (perpendicular
+/// to `up`) least-squares velocity of the samples up to `window_start` (the end of the clip carries the seam error
+/// and would tilt the travel direction). With no horizontal velocity the clip is in place and all of `d` is returned.
+fn non_travel_seam(
+    times: &[f64],
+    v: &[Vec<f64>],
+    d: &[f64],
+    up: &[f64; 3],
+    window_start: f64,
+) -> Vec<f64> {
+    let mut keep = times.iter().filter(|t| **t <= window_start).count();
+    if keep < 2 {
+        keep = times.len().saturating_sub(1);
+    }
+    let (times, v) = (&times[..keep], &v[..keep]);
+    if times.len() < 2 {
+        return d.to_vec();
+    }
+    let n = times.len() as f64;
+    let t_mean = times.iter().sum::<f64>() / n;
+    let mut p_mean = [0.0f64; 3];
+    for p in v {
+        for c in 0..3 {
+            p_mean[c] += p[c] / n;
+        }
+    }
+    let (mut num, mut den) = ([0.0f64; 3], 0.0f64);
+    for (t, p) in times.iter().zip(v) {
+        let dt = t - t_mean;
+        den += dt * dt;
+        for c in 0..3 {
+            num[c] += dt * (p[c] - p_mean[c]);
+        }
+    }
+    let un = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+    if den <= 0.0 || un <= 0.0 {
+        return d.to_vec();
+    }
+    let u = [up[0] / un, up[1] / un, up[2] / un];
+    let vel = [num[0] / den, num[1] / den, num[2] / den];
+    let along_up = vel[0] * u[0] + vel[1] * u[1] + vel[2] * u[2];
+    let h = [
+        vel[0] - along_up * u[0],
+        vel[1] - along_up * u[1],
+        vel[2] - along_up * u[2],
+    ];
+    let hn = (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt();
+    // Below 1 mm/s of horizontal speed there is no travel to keep.
+    if hn < 1e-3 {
+        return d.to_vec();
+    }
+    let f = [h[0] / hn, h[1] / hn, h[2] / hn];
+    let k = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+    vec![d[0] - k * f[0], d[1] - k * f[1], d[2] - k * f[2]]
+}
+
+/// A rotation seam larger than this many times the largest step between consecutive keys is not a closing error
+/// but a jump: the clip is most likely not one whole cycle (for example 1.5 strides).
+pub const NOT_A_CYCLE_RATIO: f64 = 3.0;
 
 /// Options for [`repair_loops`].
 #[derive(Debug, Clone)]
@@ -670,6 +758,7 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
         let (mut rot_before, mut tr_before, mut step_before, mut step_after) =
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         let (mut repaired, mut closed, mut skipped) = (0usize, 0usize, 0usize);
+        let (mut not_cycle, mut fast_window) = (0usize, 0usize);
         for ch in arr(anim, "channels") {
             let path = ch
                 .get("target")
@@ -714,7 +803,19 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
             }
             let n = v.len();
             let (first, last) = (v[0].clone(), v[n - 1].clone());
-            let before = seam(path, &first, &last);
+            // Translation seam to close: all of it, or (keep-travel) only what is not travel.
+            let tr_fix = match (path, opts.translation) {
+                ("translation", TranslationMode::KeepTravel { up }) => {
+                    let d: Vec<f64> = last.iter().zip(&first).map(|(a, b)| a - b).collect();
+                    let ws = times[n - 1] - opts.fraction * (times[n - 1] - times[0]);
+                    Some(non_travel_seam(&times, &v, &d, &up, ws))
+                }
+                _ => None,
+            };
+            let before = match &tr_fix {
+                Some(d) => d.iter().map(|x| x * x).sum::<f64>().sqrt(),
+                None => seam(path, &first, &last),
+            };
             if path == "rotation" {
                 rot_before = rot_before.max(before);
             } else if path == "translation" {
@@ -747,9 +848,27 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
             check_exclusive(&glb, &foreign, output, &what, &mut warnings)?;
             if path == "rotation" {
                 step_before = step_before.max(max_step(path, &v));
+                // The largest step of the motion itself: the last step is left out because it carries the seam
+                // error when the end of the clip drifts.
+                let step = max_step(path, &v[..n - 1]);
+                if before > NOT_A_CYCLE_RATIO * step {
+                    not_cycle += 1;
+                    warnings.push(format!(
+                        "{what}: seam of {before:.2} deg is {:.1}x the largest key step ({step:.2} deg) — likely not one whole cycle (e.g. 1.5 strides); the repair hides the jump but the motion will stutter",
+                        before / step.max(1e-9)
+                    ));
+                } else if before > step {
+                    fast_window += 1;
+                    warnings.push(format!(
+                        "{what}: seam of {before:.2} deg exceeds the largest key step ({step:.2} deg); the last {:.0}% moves faster than the rest of the clip, and a foot in contact there may slide — check footfalls in that window",
+                        opts.fraction * 100.0
+                    ));
+                }
             }
             // rotation: last = d * first, so removing slerp(identity, d, w) on the left closes the loop
-            let d = if path == "rotation" {
+            let d = if let Some(fix) = tr_fix {
+                fix
+            } else if path == "rotation" {
                 let l = if qdot(&last, &first) < 0.0 {
                     last.iter().map(|x| -x).collect::<Vec<_>>()
                 } else {
@@ -794,18 +913,16 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
                 Json::num(step_before),
             ),
             ("max_rotation_step_deg_after".into(), Json::num(step_after)),
+            ("channels_not_a_cycle".into(), Json::num(not_cycle as f64)),
+            (
+                "channels_seam_over_step".into(),
+                Json::num(fast_window as f64),
+            ),
         ]));
     }
     let report = Json::obj(vec![
         ("fraction".into(), Json::num(opts.fraction)),
-        (
-            "translation".into(),
-            Json::s(if opts.translation == TranslationMode::Blend {
-                "blend"
-            } else {
-                "keep"
-            }),
-        ),
+        ("translation".into(), Json::s(opts.translation.as_str())),
         ("clips".into(), Json::Arr(clips)),
         (
             "warnings".into(),
@@ -1119,6 +1236,8 @@ mod tests {
         }
         assert_eq!(samples(&out, 2), samples(&data, 2), "translation kept");
         assert!((clip0(&report, "max_rotation_seam_deg_before") - 80.0).abs() < 1e-3);
+        // An 80-degree seam on 10-degree steps is a ramp, not a cycle.
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 1.0);
         assert!(clip0(&report, "max_rotation_step_deg_after") < 80.0);
         let blend = LoopRepair {
             translation: TranslationMode::Blend,
@@ -1134,6 +1253,68 @@ mod tests {
             (p[4][0] - 0.4).abs() < 1e-6,
             "translation before the window untouched"
         );
+    }
+
+    #[test]
+    fn a_seam_above_the_largest_step_is_reported() {
+        // A swing cycle of 10-degree steps whose last key lands 15 degrees off: closable, but faster than the clip.
+        let rot: Vec<[f32; 4]> = [0.0, 10.0, 20.0, 10.0, 0.0, -10.0, -20.0, -10.0, 15.0]
+            .iter()
+            .map(|d| yaw(*d))
+            .collect();
+        let data = glb(&rot, &[[0.0; 3]; 9]);
+        let (out, report) =
+            repair_loops(&data, &walk_loop()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(clip0(&report, "channels_seam_over_step"), 1.0);
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 0.0);
+        let q = samples(&out, 1);
+        assert!(qangle(&q[0], &q[8]) < 1e-5);
+    }
+
+    #[test]
+    fn keep_travel_closes_bob_and_drift_but_keeps_the_travel() {
+        // 9 keys over 2 s: travel +Z at 0.4 m/s, a vertical bob that ends 3 cm high, 2 cm of sideways drift at the end.
+        let rot = vec![yaw(0.0); 9];
+        let tr: Vec<[f32; 3]> = (0..9)
+            .map(|k| {
+                let t = k as f32 * 0.25;
+                let bob = 0.05 * (std::f32::consts::TAU * t).sin();
+                let (dy, dx) = if k == 8 { (0.03, 0.02) } else { (0.0, 0.0) };
+                [dx, 0.5 + bob + dy, 0.4 * t]
+            })
+            .collect();
+        let data = glb(&rot, &tr);
+        let opts = LoopRepair {
+            translation: TranslationMode::parse("keep-travel", None)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            ..walk_loop()
+        };
+        let (out, report) = repair_loops(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let (p, p_in) = (samples(&out, 2), samples(&data, 2));
+        assert!((p[8][1] - p[0][1]).abs() < 1e-5, "bob closed: {:?}", p[8]);
+        assert!((p[8][0] - p[0][0]).abs() < 1e-3, "drift closed: {:?}", p[8]);
+        assert!((p[8][2] - 0.8).abs() < 1e-3, "travel kept: {:?}", p[8]);
+        for k in 0..=4 {
+            assert_eq!(p[k], p_in[k], "key {k} before the window is untouched");
+        }
+        let seam = clip0(&report, "max_translation_seam_before");
+        assert!(
+            seam > 0.03 && seam < 0.04,
+            "only the non-travel seam is reported: {seam}"
+        );
+        assert_eq!(
+            report.get("translation").and_then(Json::as_str),
+            Some("keep-travel")
+        );
+        // An in-place clip (no horizontal velocity) is closed completely.
+        let still: Vec<[f32; 3]> = (0..9)
+            .map(|k| [0.0, if k == 8 { 0.03 } else { 0.0 }, 0.0])
+            .collect();
+        let (out, _) =
+            repair_loops(&glb(&rot, &still), &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = samples(&out, 2);
+        assert!(p[8][1].abs() < 1e-6);
+        assert!(TranslationMode::parse("sideways", None).is_err());
     }
 
     #[test]

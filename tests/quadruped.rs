@@ -422,6 +422,39 @@ fn axis_angle(axis: [f32; 3], deg: f32) -> [f32; 4] {
 /// Append a 1 s "Armature|Trot" clip: the root starts turned `yaw0` degrees about +Y and bobs; each joint in `legs`
 /// swings about its local X with the phase given; the clip ends slightly off its first frame (an open seam).
 fn add_trot(glb: &[u8], yaw0: f32, legs: &[(&str, f32)]) -> Vec<u8> {
+    add_gait(
+        glb,
+        &Gait {
+            name: "Armature|Trot",
+            yaw0,
+            legs,
+            bob: 0.02,
+            bobs_per_cycle: 2.0,
+            end_lift: 0.0,
+            leg_drift_deg: 0.0,
+        },
+    )
+}
+
+/// A synthetic gait clip appended by [`add_gait`].
+struct Gait<'a> {
+    name: &'a str,
+    yaw0: f32,
+    /// Joints that swing (25 degrees about local X) and their phase, in cycles.
+    legs: &'a [(&'a str, f32)],
+    /// Vertical bob of the root (meters) and how many bobs per cycle.
+    bob: f32,
+    bobs_per_cycle: f32,
+    /// Extra height of the root on the last key (an open vertical seam).
+    end_lift: f32,
+    /// Extra swing of every leg on the last key (an open rotation seam).
+    leg_drift_deg: f32,
+}
+
+/// Append a 1 s, 25-key clip: the root travels 0.4 m along +Z, starts turned `yaw0` about +Y, sways and bobs; the
+/// last key drifts (4 degrees of root heading, `end_lift`, `leg_drift_deg`), so the loop seam is open.
+fn add_gait(glb: &[u8], gait: &Gait) -> Vec<u8> {
+    let (yaw0, legs) = (gait.yaw0, gait.legs);
     let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
     let text = String::from_utf8_lossy(&glb[20..20 + json_len]).to_string();
     let mut doc = json::parse(&text).unwrap_or_else(|e| unreachable!("{e}"));
@@ -528,13 +561,19 @@ fn add_trot(glb: &[u8], yaw0: f32, legs: &[(&str, f32)]) -> Vec<u8> {
     let mut tr = Vec::new();
     for (k, t) in times.iter().enumerate() {
         let ph = std::f32::consts::TAU * t;
-        let drift = if k == n - 1 { 4.0 } else { 0.0 };
+        let last = k == n - 1;
+        let drift = if last { 4.0 } else { 0.0 };
+        let lift = if last { gait.end_lift } else { 0.0 };
         let q = qmul(
             axis_angle([0.0, 1.0, 0.0], yaw0 + drift),
             qmul(axis_angle([0.0, 0.0, 1.0], 3.0 * ph.sin()), rest),
         );
         rot.extend_from_slice(&q);
-        tr.extend_from_slice(&[t0[0], t0[1] + 0.02 * (2.0 * ph).sin(), t0[2] + 0.4 * t]);
+        tr.extend_from_slice(&[
+            t0[0],
+            t0[1] + gait.bob * (gait.bobs_per_cycle * ph).sin() + lift,
+            t0[2] + 0.4 * t,
+        ]);
     }
     channel(&mut doc, root, "rotation", rot, "VEC4");
     channel(&mut doc, root, "translation", tr, "VEC3");
@@ -542,8 +581,9 @@ fn add_trot(glb: &[u8], yaw0: f32, legs: &[(&str, f32)]) -> Vec<u8> {
         let i = node_idx(name);
         let rest = rest_of(i);
         let mut rot = Vec::new();
-        for t in &times {
-            let swing = 25.0 * (std::f32::consts::TAU * (t + phase)).sin();
+        for (k, t) in times.iter().enumerate() {
+            let drift = if k == n - 1 { gait.leg_drift_deg } else { 0.0 };
+            let swing = 25.0 * (std::f32::consts::TAU * (t + phase)).sin() + drift;
             rot.extend_from_slice(&qmul(rest, axis_angle([1.0, 0.0, 0.0], swing)));
         }
         channel(&mut doc, i, "rotation", rot, "VEC4");
@@ -552,7 +592,7 @@ fn add_trot(glb: &[u8], yaw0: f32, legs: &[(&str, f32)]) -> Vec<u8> {
         &mut doc,
         "animations",
         Json::obj(vec![
-            ("name".into(), Json::s("Armature|Trot")),
+            ("name".into(), Json::s(gait.name)),
             ("samplers".into(), Json::Arr(samplers)),
             ("channels".into(), Json::Arr(channels)),
         ]),
@@ -692,4 +732,344 @@ fn end_to_end_dog_and_horse_mesh_to_repaired_gait_clip() {
             "{preset}: repaired clip broke the contract: {errors:?}"
         );
     }
+}
+
+// ------------------------------------------------------------------ four-beat gallop
+
+/// Signed swing (degrees about local X, relative to rest) of every key of one joint's rotation channel in a clip.
+fn swing_curve(glb: &[u8], clip: &str, joint: &str) -> Vec<f32> {
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let doc = json::parse(&String::from_utf8_lossy(&glb[20..20 + json_len]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let bin = 28 + json_len;
+    let arr = |j: &Json, k: &str| j.get(k).and_then(Json::as_arr).cloned().unwrap_or_default();
+    let idx = |j: &Json, k: &str| {
+        j.get(k)
+            .and_then(Json::as_f64)
+            .map_or(usize::MAX, |x| x as usize)
+    };
+    let nodes = arr(&doc, "nodes");
+    let node = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some(joint))
+        .unwrap_or(usize::MAX);
+    let rest: Vec<f32> = arr(&nodes[node], "rotation")
+        .iter()
+        .filter_map(Json::as_f64)
+        .map(|x| x as f32)
+        .collect();
+    let anim = arr(&doc, "animations")
+        .into_iter()
+        .find(|a| a.get("name").and_then(Json::as_str) == Some(clip))
+        .unwrap_or_else(|| unreachable!("clip {clip}"));
+    let samplers = arr(&anim, "samplers");
+    let ch = arr(&anim, "channels")
+        .into_iter()
+        .find(|c| {
+            c.get("target").is_some_and(|t| {
+                idx(t, "node") == node && t.get("path").and_then(Json::as_str) == Some("rotation")
+            })
+        })
+        .unwrap_or_else(|| unreachable!("{joint} has no rotation"));
+    let acc = &arr(&doc, "accessors")[idx(&samplers[idx(&ch, "sampler")], "output")];
+    let view = &arr(&doc, "bufferViews")[idx(acc, "bufferView")];
+    let base = bin + idx(view, "byteOffset");
+    let f = |o: usize| f32::from_le_bytes([glb[o], glb[o + 1], glb[o + 2], glb[o + 3]]);
+    let inv = [-rest[0], -rest[1], -rest[2], rest[3]];
+    (0..idx(acc, "count"))
+        .map(|k| {
+            let o = base + 16 * k;
+            let q = [f(o), f(o + 4), f(o + 8), f(o + 12)];
+            let local = qmul(inv, q);
+            let s = if local[3] < 0.0 { -1.0 } else { 1.0 };
+            2.0 * (s * local[0]).atan2(s * local[3]).to_degrees()
+        })
+        .collect()
+}
+
+fn root_translation(glb: &[u8], clip: &str) -> Vec<[f32; 3]> {
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let doc = json::parse(&String::from_utf8_lossy(&glb[20..20 + json_len]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let arr = |j: &Json, k: &str| j.get(k).and_then(Json::as_arr).cloned().unwrap_or_default();
+    let idx = |j: &Json, k: &str| {
+        j.get(k)
+            .and_then(Json::as_f64)
+            .map_or(usize::MAX, |x| x as usize)
+    };
+    let root = arr(&doc, "nodes")
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("root.x"))
+        .unwrap_or(usize::MAX);
+    let anim = arr(&doc, "animations")
+        .into_iter()
+        .find(|a| a.get("name").and_then(Json::as_str) == Some(clip))
+        .unwrap_or_else(|| unreachable!("clip {clip}"));
+    let samplers = arr(&anim, "samplers");
+    let ch = arr(&anim, "channels")
+        .into_iter()
+        .find(|c| {
+            c.get("target").is_some_and(|t| {
+                idx(t, "node") == root
+                    && t.get("path").and_then(Json::as_str) == Some("translation")
+            })
+        })
+        .unwrap_or_else(|| unreachable!("root has no translation"));
+    let acc = &arr(&doc, "accessors")[idx(&samplers[idx(&ch, "sampler")], "output")];
+    let view = &arr(&doc, "bufferViews")[idx(acc, "bufferView")];
+    let base = 28 + json_len + idx(view, "byteOffset");
+    let f = |o: usize| f32::from_le_bytes([glb[o], glb[o + 1], glb[o + 2], glb[o + 3]]);
+    (0..idx(acc, "count"))
+        .map(|k| {
+            let o = base + 12 * k;
+            [f(o), f(o + 4), f(o + 8)]
+        })
+        .collect()
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .fold(
+            (0, f32::MIN),
+            |(bi, bv), (i, x)| if *x > bv { (i, *x) } else { (bi, bv) },
+        )
+        .0
+}
+
+#[test]
+fn four_beat_gallop_loops_without_losing_the_footfall_order_or_the_travel() {
+    // Transverse gallop: four separate beats, hind.l, hind.r, front.l, front.r (peak swing at 0.05, 0.15, 0.40 and
+    // 0.50 of the cycle, all before the repair window). The root bounces once per stride and ends 3 cm high, every
+    // leg ends 6 degrees off its first key.
+    let legs = [
+        ("hind_thigh.l", 0.2f32),
+        ("hind_thigh.r", 0.1),
+        ("front_arm.l", -0.15),
+        ("front_arm.r", -0.25),
+    ];
+    let order = ["hind_thigh.l", "hind_thigh.r", "front_arm.l", "front_arm.r"];
+    for (body, preset) in [(dog(), "dog"), (horse(), "horse")] {
+        let fit = fit_quadruped(&mesh(&body, 0.0, v(0.0, 0.0, 0.0)), None)
+            .unwrap_or_else(|e| unreachable!("{preset}: {e}"));
+        let glb = skeleton_glb(&fit.rig, &export_profiles::lampiao_gltf());
+        let gallop = add_gait(
+            &glb,
+            &Gait {
+                name: "Armature|Gallop",
+                yaw0: 0.0,
+                legs: &legs,
+                bob: 0.06,
+                bobs_per_cycle: 1.0,
+                end_lift: 0.03,
+                leg_drift_deg: 6.0,
+            },
+        );
+        let contract = ClipContract {
+            clips: vec!["Gallop".into()],
+            bones: vec![],
+            min_rot_bones: 4,
+            moving_groups: quadruped_leg_groups(
+                &skin_joint_names(&glb).unwrap_or_else(|e| unreachable!("{e}")),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}")),
+        };
+        let (errors, _) =
+            check_contract(&gallop, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.is_empty(), "{preset}: {errors:?}");
+
+        // The four beats are distinct and in transverse-gallop order.
+        let peaks: Vec<usize> = order
+            .iter()
+            .map(|j| argmax(&swing_curve(&gallop, "Armature|Gallop", j)[..20]))
+            .collect();
+        assert!(
+            peaks.windows(2).all(|w| w[0] < w[1]),
+            "{preset}: beats {peaks:?}"
+        );
+
+        let repair = |mode: &str| {
+            let lr = LoopRepair {
+                clips: vec!["Gallop".into()],
+                fraction: 0.2,
+                translation: TranslationMode::parse(mode, None)
+                    .unwrap_or_else(|e| unreachable!("{e}")),
+            };
+            repair_loops(&gallop, &lr).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let tr_in = root_translation(&gallop, "Armature|Gallop");
+        let travel = tr_in[24][2] - tr_in[0][2];
+
+        // keep (default) leaves the 3 cm vertical pop; blend pulls the travel back to the start.
+        let (kept, _) = repair("keep");
+        let p = root_translation(&kept, "Armature|Gallop");
+        assert!(
+            (p[24][1] - p[0][1] - 0.03).abs() < 1e-4,
+            "{preset}: keep left the bob"
+        );
+        let (blended, _) = repair("blend");
+        let p = root_translation(&blended, "Armature|Gallop");
+        assert!(
+            (p[24][2] - p[0][2]).abs() < 1e-4,
+            "{preset}: blend undoes the travel"
+        );
+
+        // keep-travel closes the bob, keeps the travel, and closes every leg.
+        let (looped, report) = repair("keep-travel");
+        let p = root_translation(&looped, "Armature|Gallop");
+        assert!(
+            (p[24][1] - p[0][1]).abs() < 1e-4,
+            "{preset}: bob not closed {:?}",
+            p[24]
+        );
+        assert!(
+            (p[24][0] - p[0][0]).abs() < 1e-4,
+            "{preset}: sideways drift"
+        );
+        assert!(
+            ((p[24][2] - p[0][2]) - travel).abs() < 1e-4,
+            "{preset}: travel lost"
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(Json::as_arr)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("leg")
+                    || s.contains("thigh")
+                    || s.contains("front_arm"))),
+            "{preset}: a 6-degree leg seam on 6.5-degree steps needs no warning: {warnings:?}"
+        );
+        for (j, peak) in order.iter().zip(&peaks) {
+            let before = swing_curve(&gallop, "Armature|Gallop", j);
+            let after = swing_curve(&looped, "Armature|Gallop", j);
+            assert!(
+                (after[24] - after[0]).abs() < 0.05,
+                "{preset}: {j} seam {} -> {}",
+                before[24] - before[0],
+                after[24] - after[0]
+            );
+            // Keys before the window are untouched, so each beat stays where it was.
+            for k in 0..19 {
+                assert!(
+                    (after[k] - before[k]).abs() < 1e-3,
+                    "{preset}: {j} key {k} moved"
+                );
+            }
+            assert_eq!(argmax(&after[..20]), *peak, "{preset}: {j} beat moved");
+            // Spreading a seam can push the window past the stride's own range, but never by more than the seam.
+            // (the stride's range: every key but the drifted last one)
+            let range = before[..24].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let seam = (before[24] - before[0]).abs();
+            assert!(
+                after[19..].iter().all(|x| x.abs() <= range + seam + 0.5),
+                "{preset}: {j} overshoots by more than the seam"
+            );
+        }
+        let (_, rep2) = repair_loops(
+            &looped,
+            &LoopRepair {
+                clips: vec!["Gallop".into()],
+                fraction: 0.2,
+                translation: TranslationMode::parse("keep-travel", None)
+                    .unwrap_or_else(|e| unreachable!("{e}")),
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let seam = rep2
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("max_translation_seam_before"))
+            .and_then(Json::as_f64)
+            .unwrap_or(f64::NAN);
+        assert!(
+            seam < 1e-4,
+            "{preset}: a second pass still sees a {seam} m seam"
+        );
+        assert!(validate_glb_bytes(&looped, GlbValidationMode::StrictLampiao).valid);
+    }
+}
+
+#[test]
+fn a_gallop_cut_at_one_and_a_half_strides_is_reported_as_not_a_cycle() {
+    let fit = fit_quadruped(&mesh(&horse(), 0.0, v(0.0, 0.0, 0.0)), None)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let glb = skeleton_glb(&fit.rig, &export_profiles::lampiao_gltf());
+    // Phase 0.5 at the end of the clip: every leg is half a cycle out (its end key is the mirror of its first).
+    let legs = [("hind_thigh.l", 0.2f32), ("front_arm.r", -0.25)];
+    let mut clip = add_gait(
+        &glb,
+        &Gait {
+            name: "Armature|Gallop",
+            yaw0: 0.0,
+            legs: &legs,
+            bob: 0.0,
+            bobs_per_cycle: 1.0,
+            end_lift: 0.0,
+            leg_drift_deg: 0.0,
+        },
+    );
+    // Re-time: 1.5 strides squeezed into the 25 keys would need new samples; instead cut a whole-cycle clip so its
+    // last key sits half a stride away, by overwriting the last key of each leg with its mid-cycle value.
+    let json_len = u32::from_le_bytes([clip[12], clip[13], clip[14], clip[15]]) as usize;
+    let doc = json::parse(&String::from_utf8_lossy(&clip[20..20 + json_len]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let accessors = doc
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let views = doc
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let anim = doc
+        .get("animations")
+        .and_then(Json::as_arr)
+        .and_then(|a| a.last().cloned())
+        .unwrap_or(Json::Null);
+    let samplers = anim
+        .get("samplers")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let idx = |j: &Json, k: &str| j.get(k).and_then(Json::as_f64).map_or(0, |x| x as usize);
+    // Samplers 2 and 3 are the two legs (0 and 1 are the root).
+    for s in &samplers[2..] {
+        let acc = &accessors[idx(s, "output")];
+        let base = 28 + json_len + idx(&views[idx(acc, "bufferView")], "byteOffset");
+        let (mid, last) = (base + 16 * 12, base + 16 * 24);
+        let mid_bytes: Vec<u8> = clip[mid..mid + 16].to_vec();
+        clip[last..last + 16].copy_from_slice(&mid_bytes);
+    }
+    let lr = LoopRepair {
+        clips: vec!["Gallop".into()],
+        fraction: 0.2,
+        translation: TranslationMode::Keep,
+    };
+    let (_, report) = repair_loops(&clip, &lr).unwrap_or_else(|e| unreachable!("{e}"));
+    let not_cycle = report
+        .get("clips")
+        .and_then(Json::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("channels_not_a_cycle"))
+        .and_then(Json::as_f64)
+        .unwrap_or(0.0);
+    assert!(
+        not_cycle >= 2.0,
+        "both half-stride legs must be flagged: {report:?}"
+    );
+    let warnings = report
+        .get("warnings")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    assert!(warnings.iter().any(|w| w
+        .as_str()
+        .is_some_and(|s| s.contains("not one whole cycle"))));
 }
