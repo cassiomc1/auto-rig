@@ -2232,10 +2232,12 @@ fn run_blender_one_click(args: &Json) -> Result<Json, String> {
     )?;
     let anims_py = format!("{anims:?}");
     let knob = |k: &str| -> Result<f64, String> {
-        match args.get(k).and_then(|x| x.as_f64()) {
-            None => Ok(0.0),
-            Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
-            Some(_) => Err(format!("{k} must be between 0 and 1")),
+        match args.get(k) {
+            None | Some(Json::Null) => Ok(0.0),
+            Some(x) => match x.as_f64() {
+                Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
+                _ => Err(format!("{k} must be a number between 0 and 1")),
+            },
         }
     };
     let (anticipation, overshoot, follow_through) = (
