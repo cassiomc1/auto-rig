@@ -559,27 +559,36 @@ pub fn tools_list() -> Json {
                     ("clips", prop_arr("Required animation clips (exact name or the part after the last '|')", "string")),
                     ("bones", prop_arr("Required skin joint names", "string")),
                     ("min_rot_bones", prop_int("Joints whose rotation must change in each required clip (default 1 when clips are given)")),
+                    (
+                        "moving_groups",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Joint groups [{name, joints: [..]}]; each needs at least one rotating joint in every required clip (e.g. one group per leg)")),
+                        ]),
+                    ),
+                    ("quadruped", prop_bool("Add the four quadruped legs (front.l, front.r, hind.l, hind.r) found from the skin joint names as moving groups, so a clip with a frozen leg fails (default: false)")),
                 ],
                 &["glb_path"],
             ),
         ),
         tool_def(
             "repair_loop",
-            "Close the loop seam of cyclic clips in a .glb: spread the end-to-start difference over the last fraction of each channel (smoothstep), rewriting only BIN floats (LINEAR/STEP samplers). Reports the seam before repair.",
+            "Close the loop seam of cyclic clips in a .glb: spread the end-to-start difference over the last fraction of each channel (smoothstep), rewriting only BIN floats (LINEAR/STEP samplers). Reports the seam before repair, and warns when a rotation seam exceeds the largest key step (feet may slide in the window) or 3x it (likely not a whole cycle).",
             schema_obj(
                 vec![
                     ("glb_path", prop_str("Input .glb")),
                     ("out_path", prop_str("Output .glb")),
                     ("clips", prop_arr("Clips to repair (exact name or the part after the last '|')", "string")),
                     ("fraction", prop_num("Fraction of the clip blended back, in (0, 0.5] (default 0.12)")),
-                    ("translation", prop_str("keep (default; clips that travel) or blend (in-place clips)")),
+                    ("translation", prop_str("keep (default; clips that travel), blend (in-place clips), or keep-travel (keep the travel along the clip's horizontal velocity, close the vertical bob and sideways drift: gallops and other bouncing gaits)")),
+                    ("up", prop_vec3("Up axis in the node's parent space for keep-travel (default [0, 1, 0])")),
                 ],
                 &["glb_path", "out_path", "clips"],
             ),
         ),
         tool_def(
             "rezero_yaw",
-            "Remove the frame-0 heading (twist about an axis in the parent space of one node) from whole clips in a .glb, rotating that node's rotation and translation, so a clip that starts turned faces forward.",
+            "Remove the frame-0 heading (twist about an axis in the parent space of one node, measured against the node's rest rotation, so a quadruped root lying along the spine works) from whole clips in a .glb, rotating that node's rotation and translation, so a clip that starts turned faces forward.",
             schema_obj(
                 vec![
                     ("glb_path", prop_str("Input .glb")),
@@ -732,7 +741,7 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "classify_creature",
-            "Deterministic anatomy classifier from a 3D mesh point cloud (no AI): classifies as biped, quadruped, bird, serpentine, or generic, detects ground-contact clusters, and recommends a rig preset.",
+            "Deterministic anatomy classifier from a 3D mesh point cloud (no AI): classifies as biped, quadruped, bird, serpentine, or generic, detects ground-contact clusters, and recommends a rig preset. Quadrupeds are found at any heading from four paws in a front and a hind left/right pair, with dog or horse recommended from the back height and the measurement (paws, heading, belly/back heights) returned.",
             schema_obj(
                 vec![(
                     "points",
@@ -741,6 +750,23 @@ pub fn tools_list() -> Json {
                         ("description", Json::s("Array of [x, y, z] 3D mesh surface points (+Z up)")),
                     ]),
                 )],
+                &["points"],
+            ),
+        ),
+        tool_def(
+            "fit_quadruped",
+            "Zero-marker quadruped auto-rig from a dense mesh point cloud (+Z up, any heading; no AI): finds the body axis, head end and four paws (ignoring a muzzle or tail touching the ground), then fits the Dog or Horse template so each leg reaches its paw and the spine sits inside the trunk. Returns the rig in the template frame (facing -Y) plus origin and heading_deg to place it on the mesh (world = origin + Rz(heading) * rig).",
+            schema_obj(
+                vec![
+                    (
+                        "points",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Array of [x, y, z] mesh surface points (+Z up, meters); a few thousand or more")),
+                        ]),
+                    ),
+                    ("preset", prop_str("dog | horse (default: recommended from the back height; horse from 1.0 m)")),
+                ],
                 &["points"],
             ),
         ),
@@ -1582,7 +1608,31 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             };
             let clips = strings("clips");
             let bones = strings("bones");
-            if clips.is_empty() && bones.is_empty() {
+            let mut moving_groups = Vec::new();
+            if let Some(groups) = args.get("moving_groups").and_then(Json::as_arr) {
+                for g in groups {
+                    let name = g
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .ok_or("moving_groups[].name must be a string")?;
+                    let joints = g
+                        .get("joints")
+                        .and_then(Json::as_arr)
+                        .ok_or("moving_groups[].joints must be an array")?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect();
+                    moving_groups.push(crate::glb_anim::JointGroup {
+                        name: name.to_string(),
+                        joints,
+                    });
+                }
+            }
+            if args.get("quadruped").and_then(Json::as_bool) == Some(true) {
+                let joints = crate::glb_anim::skin_joint_names(&data)?;
+                moving_groups.extend(crate::glb_anim::quadruped_leg_groups(&joints)?);
+            }
+            if clips.is_empty() && bones.is_empty() && moving_groups.is_empty() {
                 return Ok(report.to_json());
             }
             let min_rot_bones = args
@@ -1593,6 +1643,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 clips,
                 bones,
                 min_rot_bones,
+                moving_groups,
             };
             let (errors, detail) = crate::glb_anim::check_contract(&data, &contract)?;
             let mut doc = report.to_json();
@@ -1631,15 +1682,20 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .unwrap_or_default();
             let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
             let (glb, report) = if name == "repair_loop" {
-                let translation = match args
-                    .get("translation")
-                    .and_then(Json::as_str)
-                    .unwrap_or("keep")
-                {
-                    "keep" => crate::glb_anim::TranslationMode::Keep,
-                    "blend" => crate::glb_anim::TranslationMode::Blend,
-                    other => return Err(format!("translation must be keep or blend, got {other}")),
+                let up = match args.get("up").and_then(Json::as_arr) {
+                    None => None,
+                    Some(a) if a.len() == 3 => {
+                        let c = |i: usize| a[i].as_f64().ok_or("up must contain numbers");
+                        Some([c(0)?, c(1)?, c(2)?])
+                    }
+                    Some(_) => return Err("up must be [x, y, z]".into()),
                 };
+                let translation = crate::glb_anim::TranslationMode::parse(
+                    args.get("translation")
+                        .and_then(Json::as_str)
+                        .unwrap_or("keep"),
+                    up,
+                )?;
                 let fraction = args.get("fraction").and_then(Json::as_f64).unwrap_or(0.12);
                 crate::glb_anim::repair_loops(
                     &data,
@@ -1765,6 +1821,19 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 pts.push(parse_vec3(p, &format!("points[{i}]"))?);
             }
             Ok(skeletonize::classify_creature(&pts).to_json())
+        }
+
+        "fit_quadruped" => {
+            let arr = args
+                .get("points")
+                .and_then(|x| x.as_arr())
+                .ok_or("missing required array 'points'")?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, p) in arr.iter().enumerate() {
+                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+            }
+            let preset = args.get("preset").and_then(Json::as_str);
+            Ok(crate::quadruped::fit_quadruped(&pts, preset)?.to_json())
         }
 
         "extract_curve_skeleton" => {
@@ -2340,8 +2409,51 @@ mod tests {
         ]);
         let cls = call_tool("classify_creature", &obj(vec![("points", pts.clone())]));
         assert_eq!(cls.get("isError").and_then(|x| x.as_bool()), Some(false));
-        let sk = call_tool("extract_curve_skeleton", &obj(vec![("points", pts)]));
+        let sk = call_tool(
+            "extract_curve_skeleton",
+            &obj(vec![("points", pts.clone())]),
+        );
         assert_eq!(sk.get("isError").and_then(|x| x.as_bool()), Some(false));
+
+        // fit_quadruped: a box trunk on four leg columns, facing +X; the biped cloud above is refused.
+        let mut quad = Vec::new();
+        for i in 0..40 {
+            for j in 0..8 {
+                for k in 0..6 {
+                    let p = Vec3::new(
+                        -0.4 + i as f32 * 0.02,
+                        -0.12 + j as f32 * 0.035,
+                        0.32 + k as f32 * 0.05,
+                    );
+                    quad.push(vec3_json(p));
+                }
+            }
+        }
+        for (x, y) in [(0.3, 0.09), (0.3, -0.09), (-0.3, 0.09), (-0.3, -0.09)] {
+            for k in 0..16 {
+                for (dx, dy) in [(0.0, 0.0), (0.02, 0.0), (0.0, 0.02), (0.02, 0.02)] {
+                    quad.push(vec3_json(Vec3::new(x + dx, y + dy, k as f32 * 0.02)));
+                }
+            }
+        }
+        // Head end: a neck and head block beyond the front legs (+X).
+        for i in 0..10 {
+            for k in 0..8 {
+                quad.push(vec3_json(Vec3::new(
+                    0.4 + i as f32 * 0.02,
+                    0.0,
+                    0.5 + k as f32 * 0.03,
+                )));
+            }
+        }
+        let fit = call_tool("fit_quadruped", &obj(vec![("points", Json::Arr(quad))]));
+        assert_eq!(
+            fit.get("isError").and_then(|x| x.as_bool()),
+            Some(false),
+            "{fit:?}"
+        );
+        let refused = call_tool("fit_quadruped", &obj(vec![("points", pts)]));
+        assert_eq!(refused.get("isError").and_then(|x| x.as_bool()), Some(true));
 
         // normalize_rig_pose
         let np = call_tool(

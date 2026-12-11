@@ -53,3 +53,5 @@ jobs:
         run: blender --background --factory-startup --python-exit-code 1 --python tests/test_spring_bake.py
       - name: Headless blocky R15 and accessory test
         run: blender --background --factory-startup --python-exit-code 1 --python tests/test_blocky_accessory.py
+      - name: Headless quadruped (dog, horse) four-leg IK test
+        run: blender --background --factory-startup --python-exit-code 1 --python tests/test_quadruped_host.py

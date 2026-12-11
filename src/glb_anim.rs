@@ -4,8 +4,9 @@
 //!   in each required clip (an exported clip with no moving rotation is caught before rendering).
 //! * [`repair_loops`] — closes the loop seam of cyclic clips by blending the last fraction of every channel back to
 //!   its first sample (smoothstep weight), so a clip repeated back to back has no pop.
-//! * [`rezero_yaw`] — removes the frame-0 heading (twist about an axis in the parent space of one node) from a whole
-//!   clip, so a clip that starts turned sideways faces forward.
+//! * [`rezero_yaw`] — removes the frame-0 heading (twist about an axis in the parent space of one node, measured
+//!   against the node's rest rotation) from a whole clip, so a clip that starts turned sideways faces forward. Rest
+//!   relative matters for quadrupeds: their root bone lies along the spine, and its rest roll is not a heading.
 //!
 //! Clip names match exactly or by the part after the last `|` (Blender exports `Armature|Walk`). The repairs only
 //! rewrite float samples inside the BIN chunk: the JSON chunk and the file layout stay byte-identical, so every other
@@ -264,6 +265,65 @@ fn qslerp(a: &[f64], b: &[f64], t: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Rest (bind) rotation of a node: its `rotation`, the rotation part of its `matrix`, or identity.
+fn rest_rotation(doc: &Json, node: usize) -> Vec<f64> {
+    let nd = arr(doc, "nodes").get(node);
+    let nums = |key: &str| -> Option<Vec<f64>> {
+        nd.and_then(|n| n.get(key))
+            .and_then(Json::as_arr)
+            .map(|a| a.iter().filter_map(Json::as_f64).collect())
+    };
+    if let Some(q) = nums("rotation").filter(|q| q.len() == 4) {
+        return qnorm(&q);
+    }
+    if let Some(m) = nums("matrix").filter(|m| m.len() == 16) {
+        // Column-major; normalize the basis columns to drop scale, then convert the 3x3 to a quaternion.
+        let col = |c: usize| {
+            let v = [m[4 * c], m[4 * c + 1], m[4 * c + 2]];
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+            [v[0] / n, v[1] / n, v[2] / n]
+        };
+        let (x, y, z) = (col(0), col(1), col(2));
+        let (m00, m11, m22) = (x[0], y[1], z[2]);
+        let tr = m00 + m11 + m22;
+        let q = if tr > 0.0 {
+            let s = (tr + 1.0).sqrt() * 2.0;
+            vec![
+                (y[2] - z[1]) / s,
+                (z[0] - x[2]) / s,
+                (x[1] - y[0]) / s,
+                0.25 * s,
+            ]
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            vec![
+                0.25 * s,
+                (y[0] + x[1]) / s,
+                (z[0] + x[2]) / s,
+                (y[2] - z[1]) / s,
+            ]
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            vec![
+                (y[0] + x[1]) / s,
+                0.25 * s,
+                (z[1] + y[2]) / s,
+                (z[0] - x[2]) / s,
+            ]
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            vec![
+                (z[0] + x[2]) / s,
+                (z[1] + y[2]) / s,
+                0.25 * s,
+                (x[1] - y[0]) / s,
+            ]
+        };
+        return qnorm(&q);
+    }
+    vec![0.0, 0.0, 0.0, 1.0]
+}
+
 /// Twist of `q` about the unit `axis` (swing-twist decomposition), or identity when undefined.
 fn twist(q: &[f64], axis: &[f64; 3]) -> Vec<f64> {
     let proj = q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2];
@@ -277,6 +337,13 @@ fn twist(q: &[f64], axis: &[f64; 3]) -> Vec<f64> {
 
 // ---------------------------------------------------------------- contract
 
+/// A named set of joints of which at least one must rotate in every required clip (for example one leg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointGroup {
+    pub name: String,
+    pub joints: Vec<String>,
+}
+
 /// Requirements checked by [`check_contract`].
 #[derive(Debug, Clone, Default)]
 pub struct ClipContract {
@@ -284,6 +351,89 @@ pub struct ClipContract {
     pub bones: Vec<String>,
     /// Minimum joints whose rotation changes within each required clip (0 disables the check).
     pub min_rot_bones: usize,
+    /// Groups that must each have a rotating joint in every required clip. A joint count alone lets a locomotion
+    /// clip pass with a frozen leg (or with only the tail moving); one group per leg catches that.
+    pub moving_groups: Vec<JointGroup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// Side of a joint name, case-insensitive: an `l`/`r` token anywhere between `.`, `_`, `-` or spaces
+/// (`thigh.l`, `L_arm`, `Bip01 L Thigh`, `DEF-thigh.L.001`), or the word `left`/`right` (`LeftUpLeg`).
+fn side_of(name: &str) -> Option<Side> {
+    let n = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = n.split(['.', '_', '-', ' ', ':', '|']).collect();
+    let tagged = |c: &str, word: &str| tokens.contains(&c) || n.contains(word);
+    match (tagged("l", "left"), tagged("r", "right")) {
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        _ => None,
+    }
+}
+
+const FRONT_TOKENS: [&str; 10] = [
+    "front", "fore", "arm", "hand", "shoulder", "clavicle", "elbow", "wrist", "scapula", "humerus",
+];
+const HIND_TOKENS: [&str; 14] = [
+    "hind", "rear", "back", "thigh", "upleg", "knee", "shin", "calf", "hock", "ankle", "foot",
+    "toe", "paw", "leg",
+];
+
+/// Split the skin joints of a quadruped into its four legs (`front.l`, `front.r`, `hind.l`, `hind.r`) by name: a
+/// sided joint is a front leg when its name has a front token (`front`, `fore`, `arm`, `shoulder`, ...), else a hind
+/// leg when it has a hind token (`hind`, `back`, `thigh`, `leg`, `foot`, ...). Sideless joints (spine, tail) and
+/// sided joints with neither token (ears, eyes) are left out. Errors when a leg gets no joint.
+pub fn quadruped_leg_groups(joints: &[String]) -> Result<Vec<JointGroup>, String> {
+    let mut groups: Vec<JointGroup> = ["front.l", "front.r", "hind.l", "hind.r"]
+        .iter()
+        .map(|n| JointGroup {
+            name: (*n).to_string(),
+            joints: Vec::new(),
+        })
+        .collect();
+    for j in joints {
+        let Some(side) = side_of(j) else { continue };
+        let n = j.to_ascii_lowercase();
+        let front = if FRONT_TOKENS.iter().any(|t| n.contains(t)) {
+            true
+        } else if HIND_TOKENS.iter().any(|t| n.contains(t)) {
+            false
+        } else {
+            continue;
+        };
+        let slot = usize::from(!front) * 2 + usize::from(side == Side::Right);
+        groups[slot].joints.push(j.clone());
+    }
+    let empty: Vec<&str> = groups
+        .iter()
+        .filter(|g| g.joints.is_empty())
+        .map(|g| g.name.as_str())
+        .collect();
+    if !empty.is_empty() {
+        return Err(format!(
+            "no skin joint found for quadruped leg(s) {} (name joints with front/hind and .l/.r, or pass explicit groups)",
+            empty.join(", ")
+        ));
+    }
+    Ok(groups)
+}
+
+/// Skin joint names of a GLB (in skin order, every skin).
+pub fn skin_joint_names(data: &[u8]) -> Result<Vec<String>, String> {
+    let glb = parse_glb(data)?;
+    let doc = &glb.doc;
+    Ok(arr(doc, "skins")
+        .iter()
+        .flat_map(|s| {
+            arr(s, "joints")
+                .iter()
+                .map(|j| node_name(doc, index(Some(j))))
+        })
+        .collect())
 }
 
 /// Check required clips/joints in a GLB; returns `(errors, report)`.
@@ -302,6 +452,24 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
     for b in &contract.bones {
         if !joints.iter().any(|j| j == b) {
             errors.push(format!("required joint '{b}' is not a skin joint"));
+        }
+    }
+    if !contract.moving_groups.is_empty() && contract.clips.is_empty() {
+        errors.push(
+            "moving groups (or --quadruped) need the clips to check: name them with --clips".into(),
+        );
+    }
+    for g in &contract.moving_groups {
+        if g.joints.is_empty() {
+            errors.push(format!("group '{}' names no joint", g.name));
+        }
+        for j in &g.joints {
+            if !joints.iter().any(|x| x == j) {
+                errors.push(format!(
+                    "group '{}': joint '{j}' is not a skin joint",
+                    g.name
+                ));
+            }
         }
     }
     let mut clips = Vec::new();
@@ -364,6 +532,17 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
                 contract.min_rot_bones
             ));
         }
+        let mut still_groups = Vec::new();
+        for g in &contract.moving_groups {
+            if !g.joints.iter().any(|j| moving.contains(j)) {
+                errors.push(format!(
+                    "clip '{want}': no joint of group '{}' rotates ({})",
+                    g.name,
+                    g.joints.join(", ")
+                ));
+                still_groups.push(Json::s(&g.name));
+            }
+        }
         clips.push(Json::obj(vec![
             ("clip".into(), Json::s(want)),
             ("found".into(), Json::Bool(true)),
@@ -376,6 +555,7 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
                 "rotating_joints".into(),
                 Json::Arr(moving.iter().map(|s| Json::s(s)).collect()),
             ),
+            ("still_groups".into(), Json::Arr(still_groups)),
         ]));
     }
     let report = Json::obj(vec![
@@ -392,13 +572,124 @@ pub fn check_contract(data: &[u8], contract: &ClipContract) -> Result<(Vec<Strin
 // ---------------------------------------------------------------- loop repair
 
 /// What [`repair_loops`] does with translation channels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TranslationMode {
     /// Blend translations back to their first sample too (in-place clips).
     Blend,
     /// Leave translations alone (clips that travel: root motion is intended).
     Keep,
+    /// Keep the travel, close the rest: the part of the seam along the clip's travel direction (least-squares
+    /// horizontal velocity, perpendicular to `up`, in the node's parent space) stays, and the vertical bob and
+    /// sideways drift are blended back. For gaits that travel and bounce, such as a gallop.
+    KeepTravel { up: [f64; 3] },
 }
+
+impl TranslationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TranslationMode::Blend => "blend",
+            TranslationMode::Keep => "keep",
+            TranslationMode::KeepTravel { .. } => "keep-travel",
+        }
+    }
+
+    /// Parse `keep`, `blend` or `keep-travel` (glTF up axis `[0, 1, 0]` unless `up` is given).
+    pub fn parse(name: &str, up: Option<[f64; 3]>) -> Result<TranslationMode, String> {
+        match name {
+            "keep" => Ok(TranslationMode::Keep),
+            "blend" => Ok(TranslationMode::Blend),
+            "keep-travel" => {
+                let up = up.unwrap_or([0.0, 1.0, 0.0]);
+                let norm = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+                if !norm.is_finite() || norm < 1e-9 {
+                    return Err("up must be a finite, non-zero vector".into());
+                }
+                Ok(TranslationMode::KeepTravel { up })
+            }
+            other => Err(format!(
+                "translation must be keep, blend or keep-travel, got {other}"
+            )),
+        }
+    }
+}
+
+/// The part of a translation seam `d` that is not travel: `d` minus its projection on the horizontal (perpendicular
+/// to `up`) least-squares velocity of the samples up to `window_start` (the end of the clip carries the seam error
+/// and would tilt the travel direction). With no horizontal velocity the clip is in place and all of `d` is returned.
+fn non_travel_seam(
+    times: &[f64],
+    v: &[Vec<f64>],
+    d: &[f64],
+    up: &[f64; 3],
+    window_start: f64,
+) -> Vec<f64> {
+    let mut keep = times.iter().filter(|t| **t <= window_start).count();
+    if keep < 2 {
+        keep = times.len().saturating_sub(1);
+    }
+    let (times, v) = (&times[..keep], &v[..keep]);
+    if times.len() < 2 {
+        return d.to_vec();
+    }
+    let n = times.len() as f64;
+    let t_mean = times.iter().sum::<f64>() / n;
+    let mut p_mean = [0.0f64; 3];
+    for p in v {
+        for c in 0..3 {
+            p_mean[c] += p[c] / n;
+        }
+    }
+    let (mut num, mut den) = ([0.0f64; 3], 0.0f64);
+    for (t, p) in times.iter().zip(v) {
+        let dt = t - t_mean;
+        den += dt * dt;
+        for c in 0..3 {
+            num[c] += dt * (p[c] - p_mean[c]);
+        }
+    }
+    let un = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+    if den <= 0.0 || un <= 0.0 {
+        return d.to_vec();
+    }
+    let u = [up[0] / un, up[1] / un, up[2] / un];
+    let vel = [num[0] / den, num[1] / den, num[2] / den];
+    let along_up = vel[0] * u[0] + vel[1] * u[1] + vel[2] * u[2];
+    let h = [
+        vel[0] - along_up * u[0],
+        vel[1] - along_up * u[1],
+        vel[2] - along_up * u[2],
+    ];
+    let hn = (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt();
+    // Travel only when the distance covered clearly outgrows the horizontal wobble around the fitted line; an
+    // in-place clip that sways or surges has a slope too, but no more distance than its own wobble.
+    let span = times[times.len() - 1] - times[0];
+    let mut wobble = 0.0f64;
+    for (t, p) in times.iter().zip(v) {
+        let r: Vec<f64> = (0..3)
+            .map(|c| p[c] - p_mean[c] - vel[c] * (t - t_mean))
+            .collect();
+        let ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+        let rh = (0..3)
+            .map(|c| (r[c] - ru * u[c]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        wobble = wobble.max(rh);
+    }
+    if hn * span <= TRAVEL_OVER_WOBBLE * wobble.max(1e-6) {
+        return d.to_vec();
+    }
+    let f = [h[0] / hn, h[1] / hn, h[2] / hn];
+    let k = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+    vec![d[0] - k * f[0], d[1] - k * f[1], d[2] - k * f[2]]
+}
+
+/// A rotation seam larger than this many times the largest step between consecutive keys is not a closing error
+/// but a jump: the clip is most likely not one whole cycle (for example 1.5 strides).
+pub const NOT_A_CYCLE_RATIO: f64 = 3.0;
+/// Rotation seams below this are float noise or held poses, too small to warn about.
+const SEAM_WARN_MIN_DEG: f64 = 0.5;
+/// keep-travel treats a clip as travelling only when the distance it covers is this many times its horizontal wobble.
+const TRAVEL_OVER_WOBBLE: f64 = 4.0;
 
 /// Options for [`repair_loops`].
 #[derive(Debug, Clone)]
@@ -492,6 +783,7 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
         let (mut rot_before, mut tr_before, mut step_before, mut step_after) =
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         let (mut repaired, mut closed, mut skipped) = (0usize, 0usize, 0usize);
+        let (mut not_cycle, mut fast_window) = (0usize, 0usize);
         for ch in arr(anim, "channels") {
             let path = ch
                 .get("target")
@@ -536,7 +828,19 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
             }
             let n = v.len();
             let (first, last) = (v[0].clone(), v[n - 1].clone());
-            let before = seam(path, &first, &last);
+            // Translation seam to close: all of it, or (keep-travel) only what is not travel.
+            let tr_fix = match (path, opts.translation) {
+                ("translation", TranslationMode::KeepTravel { up }) => {
+                    let d: Vec<f64> = last.iter().zip(&first).map(|(a, b)| a - b).collect();
+                    let ws = times[n - 1] - opts.fraction * (times[n - 1] - times[0]);
+                    Some(non_travel_seam(&times, &v, &d, &up, ws))
+                }
+                _ => None,
+            };
+            let before = match &tr_fix {
+                Some(d) => d.iter().map(|x| x * x).sum::<f64>().sqrt(),
+                None => seam(path, &first, &last),
+            };
             if path == "rotation" {
                 rot_before = rot_before.max(before);
             } else if path == "translation" {
@@ -569,9 +873,28 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
             check_exclusive(&glb, &foreign, output, &what, &mut warnings)?;
             if path == "rotation" {
                 step_before = step_before.max(max_step(path, &v));
+                // The largest step of the motion itself: the last step is left out because it carries the seam
+                // error when the end of the clip drifts.
+                let step = max_step(path, &v[..n - 1]);
+                if before < SEAM_WARN_MIN_DEG {
+                } else if before > NOT_A_CYCLE_RATIO * step {
+                    not_cycle += 1;
+                    warnings.push(format!(
+                        "{what}: seam of {before:.2} deg is {:.1}x the largest key step ({step:.2} deg) — likely not one whole cycle (e.g. 1.5 strides); the repair hides the jump but the motion will stutter",
+                        before / step.max(1e-9)
+                    ));
+                } else if before > step {
+                    fast_window += 1;
+                    warnings.push(format!(
+                        "{what}: seam of {before:.2} deg exceeds the largest key step ({step:.2} deg); the last {:.0}% moves faster than the rest of the clip, and a foot in contact there may slide — check footfalls in that window",
+                        opts.fraction * 100.0
+                    ));
+                }
             }
             // rotation: last = d * first, so removing slerp(identity, d, w) on the left closes the loop
-            let d = if path == "rotation" {
+            let d = if let Some(fix) = tr_fix {
+                fix
+            } else if path == "rotation" {
                 let l = if qdot(&last, &first) < 0.0 {
                     last.iter().map(|x| -x).collect::<Vec<_>>()
                 } else {
@@ -616,18 +939,16 @@ pub fn repair_loops(data: &[u8], opts: &LoopRepair) -> Result<(Vec<u8>, Json), S
                 Json::num(step_before),
             ),
             ("max_rotation_step_deg_after".into(), Json::num(step_after)),
+            ("channels_not_a_cycle".into(), Json::num(not_cycle as f64)),
+            (
+                "channels_seam_over_step".into(),
+                Json::num(fast_window as f64),
+            ),
         ]));
     }
     let report = Json::obj(vec![
         ("fraction".into(), Json::num(opts.fraction)),
-        (
-            "translation".into(),
-            Json::s(if opts.translation == TranslationMode::Blend {
-                "blend"
-            } else {
-                "keep"
-            }),
-        ),
+        ("translation".into(), Json::s(opts.translation.as_str())),
         ("clips".into(), Json::Arr(clips)),
         (
             "warnings".into(),
@@ -649,7 +970,7 @@ pub struct YawZero {
     pub axis: [f64; 3],
 }
 
-/// Remove the frame-0 twist about `axis` of `node` from the named clips (rotation, and translation about the
+/// Remove the frame-0 twist about `axis` of `node` (relative to its rest rotation) from the named clips (rotation, and translation about the
 /// frame-0 position); returns the edited GLB bytes and a report with the heading removed per clip.
 pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String> {
     let n = opts.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -665,6 +986,7 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
         .iter()
         .position(|nd| nd.get("name").and_then(Json::as_str) == Some(opts.node.as_str()))
         .ok_or(format!("node '{}' not found", opts.node))?;
+    let rest = rest_rotation(&glb.doc, node);
     let mut out = data.to_vec();
     let mut edited = std::collections::BTreeSet::new();
     let mut clips = Vec::new();
@@ -723,9 +1045,24 @@ pub fn rezero_yaw(data: &[u8], opts: &YawZero) -> Result<(Vec<u8>, Json), String
         let Some(q0) = q.first().cloned() else {
             continue;
         };
-        let tw = twist(&q0, &axis);
+        // Heading is measured against the node's rest rotation: a quadruped root lies along the spine, and its rest
+        // roll about the bone would otherwise read as a heading and turn a correctly facing clip sideways.
+        let delta = qmul(&q0, &qconj(&rest));
+        let tw = twist(&delta, &axis);
         let inv = qconj(&tw);
         let removed = qangle(&tw, &[0.0, 0.0, 0.0, 1.0]).to_degrees();
+        if removed <= SEAM_EPS_DEG {
+            // Already facing forward: leave the samples byte-identical instead of renormalizing them.
+            clips.push(Json::obj(vec![
+                ("clip".into(), Json::s(&want)),
+                (
+                    "name".into(),
+                    anim.get("name").cloned().unwrap_or(Json::Null),
+                ),
+                ("yaw_removed_deg".into(), Json::num(0.0)),
+            ]));
+            continue;
+        }
         if edited.insert(rot_out) {
             for qi in &mut q {
                 *qi = qnorm(&qmul(&inv, qi));
@@ -865,6 +1202,7 @@ mod tests {
             clips: vec!["Walk".into()],
             bones: vec!["root".into()],
             min_rot_bones: 1,
+            moving_groups: vec![],
         };
         let (errors, report) = check_contract(&moving, &ok).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(errors.is_empty(), "{errors:?}");
@@ -873,6 +1211,7 @@ mod tests {
             clips: vec!["Walk".into(), "Run".into()],
             bones: vec!["hand_r".into()],
             min_rot_bones: 2,
+            moving_groups: vec![],
         };
         let (errors, _) = check_contract(&moving, &bad).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(errors.len(), 3, "{errors:?}");
@@ -923,6 +1262,8 @@ mod tests {
         }
         assert_eq!(samples(&out, 2), samples(&data, 2), "translation kept");
         assert!((clip0(&report, "max_rotation_seam_deg_before") - 80.0).abs() < 1e-3);
+        // An 80-degree seam on 10-degree steps is a ramp, not a cycle.
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 1.0);
         assert!(clip0(&report, "max_rotation_step_deg_after") < 80.0);
         let blend = LoopRepair {
             translation: TranslationMode::Blend,
@@ -938,6 +1279,68 @@ mod tests {
             (p[4][0] - 0.4).abs() < 1e-6,
             "translation before the window untouched"
         );
+    }
+
+    #[test]
+    fn a_seam_above_the_largest_step_is_reported() {
+        // A swing cycle of 10-degree steps whose last key lands 15 degrees off: closable, but faster than the clip.
+        let rot: Vec<[f32; 4]> = [0.0, 10.0, 20.0, 10.0, 0.0, -10.0, -20.0, -10.0, 15.0]
+            .iter()
+            .map(|d| yaw(*d))
+            .collect();
+        let data = glb(&rot, &[[0.0; 3]; 9]);
+        let (out, report) =
+            repair_loops(&data, &walk_loop()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(clip0(&report, "channels_seam_over_step"), 1.0);
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 0.0);
+        let q = samples(&out, 1);
+        assert!(qangle(&q[0], &q[8]) < 1e-5);
+    }
+
+    #[test]
+    fn keep_travel_closes_bob_and_drift_but_keeps_the_travel() {
+        // 9 keys over 2 s: travel +Z at 0.4 m/s, a vertical bob that ends 3 cm high, 2 cm of sideways drift at the end.
+        let rot = vec![yaw(0.0); 9];
+        let tr: Vec<[f32; 3]> = (0..9)
+            .map(|k| {
+                let t = k as f32 * 0.25;
+                let bob = 0.05 * (std::f32::consts::TAU * t).sin();
+                let (dy, dx) = if k == 8 { (0.03, 0.02) } else { (0.0, 0.0) };
+                [dx, 0.5 + bob + dy, 0.4 * t]
+            })
+            .collect();
+        let data = glb(&rot, &tr);
+        let opts = LoopRepair {
+            translation: TranslationMode::parse("keep-travel", None)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            ..walk_loop()
+        };
+        let (out, report) = repair_loops(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let (p, p_in) = (samples(&out, 2), samples(&data, 2));
+        assert!((p[8][1] - p[0][1]).abs() < 1e-5, "bob closed: {:?}", p[8]);
+        assert!((p[8][0] - p[0][0]).abs() < 1e-3, "drift closed: {:?}", p[8]);
+        assert!((p[8][2] - 0.8).abs() < 1e-3, "travel kept: {:?}", p[8]);
+        for k in 0..=4 {
+            assert_eq!(p[k], p_in[k], "key {k} before the window is untouched");
+        }
+        let seam = clip0(&report, "max_translation_seam_before");
+        assert!(
+            seam > 0.03 && seam < 0.04,
+            "only the non-travel seam is reported: {seam}"
+        );
+        assert_eq!(
+            report.get("translation").and_then(Json::as_str),
+            Some("keep-travel")
+        );
+        // An in-place clip (no horizontal velocity) is closed completely.
+        let still: Vec<[f32; 3]> = (0..9)
+            .map(|k| [0.0, if k == 8 { 0.03 } else { 0.0 }, 0.0])
+            .collect();
+        let (out, _) =
+            repair_loops(&glb(&rot, &still), &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = samples(&out, 2);
+        assert!(p[8][1].abs() < 1e-6);
+        assert!(TranslationMode::parse("sideways", None).is_err());
     }
 
     #[test]
@@ -1052,6 +1455,85 @@ mod tests {
         assert!(rezero_yaw(&data, &missing).is_err());
     }
 
+    /// Quaternion product of plain arrays, for fixtures.
+    fn qm(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        let a: Vec<f64> = a.iter().map(|v| *v as f64).collect();
+        let b: Vec<f64> = b.iter().map(|v| *v as f64).collect();
+        let r = qmul(&a, &b);
+        [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]
+    }
+
+    #[test]
+    fn rezero_yaw_is_measured_from_a_horizontal_rolled_quadruped_root() {
+        // glTF (Y up): a quadruped root bone lies along the spine (rest pitch of 90 degrees about X) and carries a
+        // 40-degree roll about its own axis. That rest twists about +Y, so an absolute-twist rezero would turn a
+        // clip that already faces forward by about 30 degrees.
+        let h = 45.0f32.to_radians();
+        let pitch = [h.sin(), 0.0, 0.0, h.cos()];
+        let r = 20.0f32.to_radians();
+        let roll_about_bone = [0.0, r.sin(), 0.0, r.cos()];
+        let rest = qm(pitch, roll_about_bone);
+        let rest_json = format!(
+            r#"{{"name":"root","rotation":[{},{},{},{}]}}"#,
+            rest[0], rest[1], rest[2], rest[3]
+        );
+        let tr = [[0.0, 0.5, 0.0], [0.0, 0.5, 0.3], [0.0, 0.5, 0.6]];
+        // Frame 0 at rest: nothing to remove.
+        let at_rest = patch_json(
+            &glb(&[rest, rest, rest], &tr),
+            r#"{"name":"root"}"#,
+            &rest_json,
+        );
+        let (out, report) =
+            rezero_yaw(&at_rest, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!(deg.abs() < 1e-3, "rest roll read as heading: {deg}");
+        assert_eq!(
+            out, at_rest,
+            "a clip at rest must stay byte-identical in its samples"
+        );
+        // The same rest turned 35 degrees about +Y in the parent: exactly that heading is removed.
+        let turned = qm(yaw(35.0), rest);
+        let data = patch_json(
+            &glb(&[turned, turned, turned], &tr),
+            r#"{"name":"root"}"#,
+            &rest_json,
+        );
+        let (out, report) = rezero_yaw(&data, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!((deg - 35.0).abs() < 1e-3, "{deg}");
+        let q = samples(&out, 1);
+        let rest64: Vec<f64> = rest.iter().map(|v| *v as f64).collect();
+        assert!(qangle(&q[0], &rest64) < 1e-5, "frame 0 is back at rest");
+    }
+
+    #[test]
+    fn rezero_yaw_reads_rest_from_a_node_matrix() {
+        // Rest given as a matrix: 90 degrees about +Y (column-major), frame 0 equal to it.
+        let rest = yaw(90.0);
+        let m = r#"{"name":"root","matrix":[0,0,-1,0, 0,1,0,0, 1,0,0,0, 0,0,0,1]}"#;
+        let data = patch_json(
+            &glb(&[rest, rest, rest], &[[0.0; 3], [0.0; 3], [0.0; 3]]),
+            r#"{"name":"root"}"#,
+            m,
+        );
+        let (_, report) = rezero_yaw(&data, &walk_yaw()).unwrap_or_else(|e| unreachable!("{e}"));
+        let deg = report
+            .get("clips")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("yaw_removed_deg").and_then(Json::as_f64))
+            .unwrap_or(f64::NAN);
+        assert!(deg.abs() < 1e-3, "{deg}");
+    }
+
     /// Rebuild a GLB with one substring of its JSON chunk replaced (BIN chunk unchanged).
     fn patch_json(data: &[u8], from: &str, to: &str) -> Vec<u8> {
         let g = parse_glb(data).unwrap_or_else(|e| unreachable!("{e}"));
@@ -1094,6 +1576,183 @@ mod tests {
     }
 
     #[test]
+    fn quadruped_legs_are_grouped_from_common_joint_names() {
+        let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // This crate's deform names (dog/horse presets).
+        let ours = names(&[
+            "root.x",
+            "spine_01.x",
+            "neck.x",
+            "head.x",
+            "tail_01.x",
+            "ear_01.l",
+            "front_shoulder.l",
+            "front_arm.l",
+            "front_forearm.l",
+            "front_foot.l",
+            "front_shoulder.r",
+            "front_arm.r",
+            "front_forearm.r",
+            "front_foot.r",
+            "hind_thigh.l",
+            "hind_leg.l",
+            "hind_foot.l",
+            "hind_thigh.r",
+            "hind_leg.r",
+            "hind_foot.r",
+        ]);
+        let g = quadruped_leg_groups(&ours).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].name, "front.l");
+        assert!(g[0].joints.contains(&"front_forearm.l".to_string()));
+        assert!(!g[0].joints.iter().any(|j| j.starts_with("ear")));
+        assert_eq!(
+            g[3].joints,
+            names(&["hind_thigh.r", "hind_leg.r", "hind_foot.r"])
+        );
+        // Generator-style names (Left/Right, Fore/Back, Upper/Lower).
+        let other = names(&[
+            "Hips",
+            "Spine",
+            "LeftForeArm",
+            "LeftHand",
+            "RightShoulder",
+            "RightForeArm",
+            "Left_BackLeg_Upper",
+            "Left_BackLeg_Lower",
+            "R_Thigh",
+            "R_Calf",
+            "TailBase",
+        ]);
+        let g = quadruped_leg_groups(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].joints, names(&["LeftForeArm", "LeftHand"]));
+        assert_eq!(g[1].joints, names(&["RightShoulder", "RightForeArm"]));
+        assert_eq!(
+            g[2].joints,
+            names(&["Left_BackLeg_Upper", "Left_BackLeg_Lower"])
+        );
+        assert_eq!(g[3].joints, names(&["R_Thigh", "R_Calf"]));
+        // A biped-only skeleton has no front legs.
+        let err = quadruped_leg_groups(&names(&["thigh.l", "thigh.r", "spine"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("front.l") && err.contains("front.r"), "{err}");
+    }
+
+    #[test]
+    fn moving_groups_catch_a_frozen_leg() {
+        let moving = glb(&[yaw(0.0), yaw(10.0), yaw(20.0)], &[[0.0; 3]; 3]);
+        let mut contract = ClipContract {
+            clips: vec!["Walk".into()],
+            bones: vec![],
+            min_rot_bones: 1,
+            moving_groups: vec![JointGroup {
+                name: "front.l".into(),
+                joints: vec!["root".into()],
+            }],
+        };
+        let (errors, _) =
+            check_contract(&moving, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.is_empty(), "{errors:?}");
+        let still = glb(&[yaw(0.0); 3], &[[0.0; 3]; 3]);
+        contract.min_rot_bones = 0;
+        let (errors, report) =
+            check_contract(&still, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("group 'front.l'"), "{errors:?}");
+        let still_groups = report.get("clips").and_then(Json::as_arr).and_then(|c| {
+            c[0].get("still_groups")
+                .and_then(Json::as_arr)
+                .map(Vec::len)
+        });
+        assert_eq!(still_groups, Some(1));
+        contract.moving_groups[0].joints = vec!["paw.l".into()];
+        let (errors, _) =
+            check_contract(&moving, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("'paw.l' is not a skin joint")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn moving_groups_without_clips_are_an_error() {
+        let data = glb(&[yaw(0.0); 3], &[[0.0; 3]; 3]);
+        let contract = ClipContract {
+            clips: vec![],
+            bones: vec![],
+            min_rot_bones: 0,
+            moving_groups: vec![JointGroup {
+                name: "front.l".into(),
+                joints: vec!["root".into()],
+            }],
+        };
+        let (errors, _) = check_contract(&data, &contract).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(errors.iter().any(|e| e.contains("--clips")), "{errors:?}");
+    }
+
+    #[test]
+    fn side_tags_in_the_middle_of_a_name_are_found() {
+        let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<String>>();
+        let g = quadruped_leg_groups(&names(&[
+            "Bip01 L UpperArm",
+            "Bip01 R UpperArm",
+            "Bip01_L_Thigh",
+            "DEF-thigh.R.001",
+        ]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(g[0].joints, names(&["Bip01 L UpperArm"]));
+        assert_eq!(g[3].joints, names(&["DEF-thigh.R.001"]));
+    }
+
+    #[test]
+    fn keep_travel_closes_an_in_place_clip_that_sways() {
+        // In place: ±2 cm sideways sway and ±3 cm surge over 2 s, ending 2 cm off sideways. The fitted slope is
+        // not zero, but the distance it covers is no more than the wobble, so the whole seam is closed.
+        let rot = vec![yaw(0.0); 9];
+        let tr: Vec<[f32; 3]> = (0..9)
+            .map(|k| {
+                let ph = std::f32::consts::TAU * k as f32 / 8.0;
+                let end = if k == 8 { 0.02 } else { 0.0 };
+                [0.02 * ph.sin() + end, 0.5, 0.03 * (2.0 * ph).sin()]
+            })
+            .collect();
+        let opts = LoopRepair {
+            translation: TranslationMode::parse("keep-travel", None)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            ..walk_loop()
+        };
+        let (out, _) = repair_loops(&glb(&rot, &tr), &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = samples(&out, 2);
+        assert!(
+            (p[8][0] - p[0][0]).abs() < 1e-5,
+            "sway seam closed: {:?}",
+            p[8]
+        );
+        assert!(TranslationMode::parse("keep-travel", Some([0.0; 3])).is_err());
+        assert!(TranslationMode::parse("keep-travel", Some([f64::NAN, 1.0, 0.0])).is_err());
+    }
+
+    #[test]
+    fn float_noise_seams_raise_no_warning() {
+        // A held pose with 0.002 degrees of noise on the last key and tinier steps before it.
+        let rot: Vec<[f32; 4]> = (0..9)
+            .map(|k| {
+                yaw(if k == 8 {
+                    0.002
+                } else {
+                    0.0005 * (k % 2) as f32
+                })
+            })
+            .collect();
+        let (_, report) = repair_loops(&glb(&rot, &[[0.0; 3]; 9]), &walk_loop())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(clip0(&report, "channels_not_a_cycle"), 0.0);
+        assert_eq!(clip0(&report, "channels_seam_over_step"), 0.0);
+    }
+
+    #[test]
     fn corrupt_accessor_count_is_an_error_not_an_allocation() {
         let (rot, tr) = ramp(8);
         let data = patch_json(
@@ -1107,6 +1766,7 @@ mod tests {
             clips: vec!["Walk".into()],
             bones: vec![],
             min_rot_bones: 1,
+            moving_groups: vec![],
         };
         let (errors, _) = check_contract(&data, &contract).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
