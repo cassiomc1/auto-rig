@@ -28,7 +28,7 @@ host bindings — see SPEC §1.1).
 | 12. Native vs from-scratch | this table | Native/host: Blender bones, collections, constraints, drivers, heat/diffusion skinning, FBX/glTF mesh export, UI. Rust core: naming, roll/pole geometry, Smart solver, finger voxels, creature classification, medial-axis skeletonization, pose normalization, kinematics/physics, weight ops, retarget matrices, name mapping, profiles, GLB skeleton/validator, rig auditor, MCP server |
 | 13. Phases | below | Phases 0–7 implemented and verified across Rust CI + headless Blender 4.5/5.x |
 | 14. Risks | `docs/SPEC.md` §14 | Carried over; mitigations living in this crate are marked Implemented above |
-| 15. Acceptance tests | `cargo test` (**180 tests**: 165 unit + 15 integration, incl. `tests/quadruped.rs` on procedural dog/horse meshes) + `tests/test_blender_host.py` (104 checks) + `tests/test_spring_bake.py` (16 checks) + `tests/test_blocky_accessory.py` (16 checks) + `tests/test_quadruped_host.py` (118 checks) | Full end-to-end Rust pipeline, MCP stdio test, headless Blender host suite, and `ohmyrust` strict lint guardrails (`clippy.toml` + `Cargo.toml [lints]`) |
+| 15. Acceptance tests | `cargo test` (**187 tests**: 171 unit + 16 integration, incl. `tests/quadruped.rs` on procedural dog/horse meshes) + `tests/test_blender_host.py` (104 checks) + `tests/test_spring_bake.py` (16 checks) + `tests/test_blocky_accessory.py` (16 checks) + `tests/test_quadruped_host.py` (118 checks) | Full end-to-end Rust pipeline, MCP stdio test, headless Blender host suite, and `ohmyrust` strict lint guardrails (`clippy.toml` + `Cargo.toml [lints]`) |
 
 ## Phase status (SPEC §13, adapted to the Rust core)
 

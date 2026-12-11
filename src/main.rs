@@ -204,16 +204,20 @@ fn csv(v: Option<&str>) -> Vec<String> {
 }
 
 fn parse_axis(v: &str) -> [f64; 3] {
+    parse_flag_vec3("axis", v)
+}
+
+fn parse_flag_vec3(flag: &str, v: &str) -> [f64; 3] {
     let p: Vec<f64> = v
         .split(',')
         .map(|x| {
             x.trim()
                 .parse::<f64>()
-                .unwrap_or_else(|_| fail("--axis must be x,y,z"))
+                .unwrap_or_else(|_| fail(&format!("--{flag} must be x,y,z")))
         })
         .collect();
     if p.len() != 3 {
-        fail("--axis must be x,y,z");
+        fail(&format!("--{flag} must be x,y,z"));
     }
     [p[0], p[1], p[2]]
 }
@@ -372,7 +376,7 @@ fn main() {
                     .flag("fraction")
                     .map_or(Ok(0.12), str::parse::<f64>)
                     .unwrap_or_else(|_| fail("--fraction must be a number"));
-                let up = args.flag("up").map(parse_axis);
+                let up = args.flag("up").map(|v| parse_flag_vec3("up", v));
                 let translation = arp_clone::glb_anim::TranslationMode::parse(
                     args.flag("translation").unwrap_or("keep"),
                     up,

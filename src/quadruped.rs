@@ -34,6 +34,8 @@ const CONTACT_SLICE: f32 = 0.05;
 const CONTACT_CELL: f32 = 0.02;
 /// Minimum left/right and front/hind separation of paws, as a fraction of the body length.
 const MIN_PAW_GAP: f32 = 0.02;
+/// The two paws of a pair stand within this fraction of the body length of each other along the body.
+const PAIR_MAX_STAGGER: f32 = 0.25;
 /// Spine height between belly (0) and back (1).
 const SPINE_DEPTH: f32 = 0.62;
 
@@ -197,17 +199,51 @@ fn clusters(uv: &[(f32, f32)], cell: f32) -> Vec<Contact> {
 /// Left paw `(u, v)`, right paw `(u, v)`, and how many midline clusters were dropped.
 type PawPair = ((f32, f32), (f32, f32), usize);
 
-/// Pick the left (largest `v`) and right (smallest `v`) paw of one leg pair; the clusters in between (midline
-/// contacts) are dropped. A single cluster wide enough to hold two paws is split at its largest `v` gap.
-fn pair_paws(group: &[Contact], members: &[(f32, f32)], min_gap: f32) -> Result<PawPair, String> {
+/// Pick the left (outermost `v` above `v_center`) and right (outermost below) paw of one leg pair. Clusters near
+/// the body's midline (a muzzle or tail tip on the ground) are dropped first, so a midline contact never stands in
+/// for a lifted paw; the two paws must also sit at a similar place along the body. A single cluster wide enough to
+/// hold two paws is split at its largest `v` gap, and each half must be a paw-sized share of the points on its own
+/// side of the midline.
+fn pair_paws(
+    group: &[Contact],
+    members: &[(f32, f32)],
+    min_gap: f32,
+    v_center: f32,
+    length: f32,
+) -> Result<PawPair, String> {
     if group.len() >= 2 {
-        let mut g: Vec<&Contact> = group.iter().collect();
-        g.sort_by(|a, b| a.v.total_cmp(&b.v));
-        let (r, l) = (g[0], g[g.len() - 1]);
+        let reach = group
+            .iter()
+            .map(|c| (c.v - v_center).abs())
+            .fold(0.0f32, f32::max);
+        let off_midline = |c: &&Contact| (c.v - v_center).abs() > (0.3 * reach).max(min_gap * 0.5);
+        let l = group
+            .iter()
+            .filter(off_midline)
+            .filter(|c| c.v > v_center)
+            .max_by(|a, b| a.v.total_cmp(&b.v));
+        let r = group
+            .iter()
+            .filter(off_midline)
+            .filter(|c| c.v < v_center)
+            .min_by(|a, b| a.v.total_cmp(&b.v));
+        let (Some(l), Some(r)) = (l, r) else {
+            return Err(
+                "a leg pair has contacts on one side of the body only (a paw is lifted, or a midline contact)"
+                    .into(),
+            );
+        };
         if l.v - r.v < min_gap {
             return Err("left and right paws overlap".into());
         }
-        return Ok(((l.u, l.v), (r.u, r.v), g.len() - 2));
+        if (l.u - r.u).abs() > PAIR_MAX_STAGGER * length {
+            return Err(format!(
+                "left and right paws of a pair are {:.3} apart along the body (more than {:.0}% of its length)",
+                (l.u - r.u).abs(),
+                PAIR_MAX_STAGGER * 100.0
+            ));
+        }
+        return Ok(((l.u, l.v), (r.u, r.v), group.len() - 2));
     }
     // One cluster: paws touching or nearly so. Split at the largest gap across the body.
     let mut vs: Vec<(f32, f32)> = members.to_vec();
@@ -221,6 +257,17 @@ fn pair_paws(group: &[Contact], members: &[(f32, f32)], min_gap: f32) -> Result<
     };
     if w[1].1 - w[0].1 < min_gap * 0.5 {
         return Err("only one paw found in a leg pair (paws merged or a leg is lifted)".into());
+    }
+    let (right, left) = (&vs[..=at], &vs[at + 1..]);
+    let min_side = (vs.len() / 5).max(3);
+    let on_side = |s: &[(f32, f32)], above: bool| {
+        s.len() >= min_side && s.iter().filter(|p| (p.1 > v_center) == above).count() * 2 > s.len()
+    };
+    if !on_side(left, true) || !on_side(right, false) {
+        return Err(
+            "one contact cluster that does not split into a left and a right paw (a tail tip or a lifted leg?)"
+                .into(),
+        );
     }
     let mean = |s: &[(f32, f32)]| {
         let n = s.len().max(1) as f32;
@@ -309,8 +356,13 @@ pub fn measure_quadruped(points: &[Vec3]) -> Result<QuadrupedMeasure, String> {
             .collect()
     };
     let min_gap = MIN_PAW_GAP * length;
-    let (low_l, low_r, low_ignored) = pair_paws(low, &members_of(low), min_gap)?;
-    let (high_l, high_r, high_ignored) = pair_paws(high, &members_of(high), min_gap)?;
+    // Body midline across: the median of all points (the trunk outweighs any limb on one side).
+    let mut v_sorted: Vec<f32> = uv.iter().map(|q| q.1).collect();
+    v_sorted.sort_by(f32::total_cmp);
+    let v_center = v_sorted[v_sorted.len() / 2];
+    let (low_l, low_r, low_ignored) = pair_paws(low, &members_of(low), min_gap, v_center, length)?;
+    let (high_l, high_r, high_ignored) =
+        pair_paws(high, &members_of(high), min_gap, v_center, length)?;
     ignored += low_ignored + high_ignored;
 
     // Head end: more body beyond the paws (neck + head outweigh a tail), raised by how high that end reaches.
@@ -619,6 +671,64 @@ pub fn fit_quadruped(points: &[Vec3], preset: Option<&str>) -> Result<QuadrupedF
 
 #[cfg(test)]
 mod tests {
+    fn contact(u: f32, v: f32) -> super::Contact {
+        super::Contact {
+            u,
+            v,
+            u_ext: 0.05,
+            v_ext: 0.05,
+        }
+    }
+
+    #[test]
+    fn a_midline_contact_is_not_taken_as_a_paw() {
+        // Body 1.7 m long, midline at v = 0: one hoof at +0.12 and a muzzle on the midline.
+        let (gap, len) = (0.034, 1.7);
+        let r = super::pair_paws(
+            &[contact(0.0, 0.12), contact(-0.6, 0.0)],
+            &[],
+            gap,
+            0.0,
+            len,
+        );
+        assert!(r.is_err(), "{r:?}");
+        // Two hooves with a muzzle between them: the muzzle is dropped.
+        let r = super::pair_paws(
+            &[contact(0.0, 0.12), contact(-0.6, 0.0), contact(0.02, -0.12)],
+            &[],
+            gap,
+            0.0,
+            len,
+        );
+        let ((lu, lv), (_, rv), dropped) = r.unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((lu, lv, rv, dropped), (0.0, 0.12, -0.12, 1));
+        // Paws far apart along the body are not a pair.
+        let r = super::pair_paws(
+            &[contact(0.0, 0.12), contact(0.6, -0.12)],
+            &[],
+            gap,
+            0.0,
+            len,
+        );
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn a_tail_tip_does_not_split_into_two_paws() {
+        // One midline contact (a tail tip) with a single stray point a little to one side.
+        let mut members: Vec<(f32, f32)> =
+            (0..13).map(|i| (1.9, -0.03 + 0.005 * i as f32)).collect();
+        members.push((1.9, 0.06));
+        let r = super::pair_paws(&[contact(1.9, 0.0)], &members, 0.044, 0.0, 2.2);
+        assert!(r.is_err(), "{r:?}");
+        // Two touching paws, one on each side of the midline, still split.
+        let paws: Vec<(f32, f32)> = (0..10)
+            .map(|i| (0.0, -0.12 + 0.005 * i as f32))
+            .chain((0..10).map(|i| (0.0, 0.08 + 0.005 * i as f32)))
+            .collect();
+        assert!(super::pair_paws(&[contact(0.0, 0.0)], &paws, 0.034, 0.0, 1.7).is_ok());
+    }
+
     use super::*;
 
     #[test]

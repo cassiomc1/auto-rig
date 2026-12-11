@@ -26,7 +26,7 @@ installed; they cannot be completed from this repository alone.
 ```bash
 cargo fmt --check                                              # Rust formatting
 cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
-cargo test                                                     # Rust core (180 tests: 165 unit + 15 integration)
+cargo test                                                     # Rust core (187 tests: 171 unit + 16 integration)
 ./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
 ./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \

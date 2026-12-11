@@ -322,6 +322,34 @@ fn a_biped_and_a_three_legged_stand_are_not_quadrupeds() {
 }
 
 #[test]
+fn a_midline_contact_never_stands_in_for_a_lifted_paw() {
+    // A grazing horse (muzzle on the ground, in the front group) with its right fore hoof lifted: the muzzle must
+    // not be taken as the right paw.
+    let grazing = Body {
+        muzzle_down: true,
+        ..horse()
+    };
+    let b = horse();
+    let pts: Vec<Vec3> = mesh(&grazing, 0.0, v(0.0, 0.0, 0.0))
+        .into_iter()
+        .filter(|p| !(p.x < -0.05 && (p.y - b.front_y).abs() < 0.2 && p.z < 0.3))
+        .collect();
+    let r = measure_quadruped(&pts);
+    assert!(r.is_err(), "muzzle taken as a paw: {r:?}");
+    // A biped with a long tail whose tip rests on the ground behind it (a theropod) is not a quadruped.
+    let mut rex = Vec::new();
+    for x in [0.14f32, -0.14] {
+        capsule(&mut rex, v(x, 0.0, 0.04), v(x, 0.0, 0.95), 0.07, 0.02);
+    }
+    ellipsoid(&mut rex, v(0.0, 0.0, 1.1), v(0.25, 0.7, 0.3), 0.02);
+    capsule(&mut rex, v(0.0, -0.6, 1.2), v(0.0, -1.0, 1.5), 0.12, 0.02);
+    capsule(&mut rex, v(0.0, 0.6, 1.05), v(0.0, 1.9, 0.03), 0.03, 0.02);
+    let r = measure_quadruped(&rex);
+    assert!(r.is_err(), "tail tip split into two paws: {r:?}");
+    assert_ne!(classify_creature(&rex).kind, CreatureKind::Quadruped);
+}
+
+#[test]
 fn fitted_dog_and_horse_rigs_reach_the_paws_and_keep_the_spine_in_the_trunk() {
     for (body, preset, heading) in [(dog(), "dog", 40.0f32), (horse(), "horse", -115.0)] {
         let offset = v(-1.5, 2.0, 0.25);
