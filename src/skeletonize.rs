@@ -43,6 +43,8 @@ pub struct CreatureClassification {
     pub confidence: f32,
     pub ground_contacts: usize,
     pub bounds_size: Vec3,
+    /// Four-paw measurement when the points stand as a quadruped (any heading).
+    pub quadruped: Option<crate::quadruped::QuadrupedMeasure>,
 }
 
 impl CreatureClassification {
@@ -66,12 +68,24 @@ impl CreatureClassification {
                     Json::num(self.bounds_size.z as f64),
                 ]),
             ),
+            (
+                "quadruped".into(),
+                self.quadruped
+                    .as_ref()
+                    .map_or(Json::Null, crate::quadruped::QuadrupedMeasure::to_json),
+            ),
         ])
     }
 }
 
 /// Classify a 3D mesh point cloud (+Z up) into Biped / Quadruped / Bird /
 /// Serpentine / Generic using aspect ratios and ground-contact cluster counts.
+///
+/// A cloud that stands on four paws in a front and a hind left/right pair
+/// ([`crate::quadruped::measure_quadruped`], any heading, midline contacts such
+/// as a lowered muzzle or a tail tip ignored) is a Quadruped, with `dog` or
+/// `horse` recommended from its back height. Otherwise the aspect-ratio rules
+/// below apply (they assume the body lies along Y).
 pub fn classify_creature(points: &[Vec3]) -> CreatureClassification {
     if points.is_empty() {
         return CreatureClassification {
@@ -80,8 +94,10 @@ pub fn classify_creature(points: &[Vec3]) -> CreatureClassification {
             confidence: 0.0,
             ground_contacts: 0,
             bounds_size: Vec3::new(0.0, 0.0, 0.0),
+            quadruped: None,
         };
     }
+    let quadruped = crate::quadruped::measure_quadruped(points).ok();
     let mut mn = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
     let mut mx = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
     for p in points {
@@ -127,7 +143,9 @@ pub fn classify_creature(points: &[Vec3]) -> CreatureClassification {
         }
     }
 
-    let (kind, conf) = if contacts >= 4 && d > h * 0.85 {
+    let (kind, conf) = if quadruped.is_some() {
+        (CreatureKind::Quadruped, 0.94)
+    } else if contacts >= 4 && d > h * 0.85 {
         (CreatureKind::Quadruped, 0.90)
     } else if w > h * 1.45 && contacts <= 2 {
         (CreatureKind::Bird, 0.85)
@@ -141,12 +159,17 @@ pub fn classify_creature(points: &[Vec3]) -> CreatureClassification {
         (CreatureKind::Generic, 0.55)
     };
 
+    let recommended_preset = match (&kind, &quadruped) {
+        (CreatureKind::Quadruped, Some(q)) => q.recommended_preset.clone(),
+        _ => kind.recommended_preset().into(),
+    };
     CreatureClassification {
-        recommended_preset: kind.recommended_preset().into(),
+        recommended_preset,
         kind,
         confidence: conf,
         ground_contacts: contacts,
         bounds_size: size,
+        quadruped,
     }
 }
 

@@ -353,6 +353,12 @@ Dog/Horse/Bird names are **[NC]** (validate via E-01, §17).
 | Ears | `ear_01.l/r`… | Ears limb, variable count |
 | Facial | `jawbone`, `eye`, `eyelid_*`, `lips_*`, `brow_*` | Muzzle controller on by default (D7) |
 
+Controls (`skeleton.rs`): an FK control `c_<deform>` per deform bone, plus per leg a 2-bone IK chain
+(`c_front_arm_ik` → `c_front_forearm_ik`, `c_hind_thigh_ik` → `c_hind_leg_ik`), an IK foot `c_<foot>_ik` with IK
+toes, and a pole `c_front_leg_pole` / `c_hind_leg_pole` placed in the sagittal plane on the side the middle joint
+bends (front elbow back, hind stifle forward; `bend_pole_anchor`). `c_<upper>_ik` carries the IK/FK switch; the
+deform → FK/IK/switch map is emitted as `fk_ik_sources`. Zero-marker fitting from a mesh: `quadruped.rs`.
+
 #### 2.8.2 Bird template — implemented in `presets.rs`
 
 | Region | Bones (our template) | Note |

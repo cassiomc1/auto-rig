@@ -1093,6 +1093,326 @@
       ],
       "use_deform": false,
       "kind": "control"
+    },
+    {
+      "name": "c_front_arm_ik.l",
+      "parent": "c_front_shoulder.l",
+      "head": [
+        0.27900001406669617,
+        -0.4339999854564667,
+        1.3174999952316284
+      ],
+      "tail": [
+        0.2944999933242798,
+        -0.41850000619888306,
+        0.7749999761581421
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_forearm_ik.l",
+      "parent": "c_front_arm_ik.l",
+      "head": [
+        0.2944999933242798,
+        -0.41850000619888306,
+        0.7749999761581421
+      ],
+      "tail": [
+        0.2944999933242798,
+        -0.4494999647140503,
+        0.1550000011920929
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_foot_ik.l",
+      "parent": "c_traj",
+      "head": [
+        0.2944999933242798,
+        -0.4494999647140503,
+        0.1550000011920929
+      ],
+      "tail": [
+        0.2944999933242798,
+        -0.6200000047683716,
+        0.07750000059604645
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_toes_ik.l",
+      "parent": "c_front_foot_ik.l",
+      "head": [
+        0.2944999933242798,
+        -0.6200000047683716,
+        0.07750000059604645
+      ],
+      "tail": [
+        0.2944999933242798,
+        -0.7439999580383301,
+        0.06199999526143074
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_leg_pole.l",
+      "parent": "c_front_foot_ik.l",
+      "head": [
+        0.2944999933242798,
+        0.16333764791488647,
+        0.7700628042221069
+      ],
+      "tail": [
+        0.2944999933242798,
+        0.16333764791488647,
+        0.8515042066574097
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_arm_ik.r",
+      "parent": "c_front_shoulder.r",
+      "head": [
+        -0.27900001406669617,
+        -0.4339999854564667,
+        1.3174999952316284
+      ],
+      "tail": [
+        -0.2944999933242798,
+        -0.41850000619888306,
+        0.7749999761581421
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_forearm_ik.r",
+      "parent": "c_front_arm_ik.r",
+      "head": [
+        -0.2944999933242798,
+        -0.41850000619888306,
+        0.7749999761581421
+      ],
+      "tail": [
+        -0.2944999933242798,
+        -0.4494999647140503,
+        0.1550000011920929
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_foot_ik.r",
+      "parent": "c_traj",
+      "head": [
+        -0.2944999933242798,
+        -0.4494999647140503,
+        0.1550000011920929
+      ],
+      "tail": [
+        -0.2944999933242798,
+        -0.6200000047683716,
+        0.07750000059604645
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_toes_ik.r",
+      "parent": "c_front_foot_ik.r",
+      "head": [
+        -0.2944999933242798,
+        -0.6200000047683716,
+        0.07750000059604645
+      ],
+      "tail": [
+        -0.2944999933242798,
+        -0.7439999580383301,
+        0.06199999526143074
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_front_leg_pole.r",
+      "parent": "c_front_foot_ik.r",
+      "head": [
+        -0.2944999933242798,
+        0.16333764791488647,
+        0.7700628042221069
+      ],
+      "tail": [
+        -0.2944999933242798,
+        0.16333764791488647,
+        0.8515042066574097
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_thigh_ik.l",
+      "parent": "c_root.x",
+      "head": [
+        0.27900001406669617,
+        0.6509999632835388,
+        1.5499999523162842
+      ],
+      "tail": [
+        0.3100000023841858,
+        0.4339999854564667,
+        0.8989999294281006
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_leg_ik.l",
+      "parent": "c_hind_thigh_ik.l",
+      "head": [
+        0.3100000023841858,
+        0.4339999854564667,
+        0.8989999294281006
+      ],
+      "tail": [
+        0.3100000023841858,
+        0.7439999580383301,
+        0.21699999272823334
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_foot_ik.l",
+      "parent": "c_traj",
+      "head": [
+        0.3100000023841858,
+        0.7439999580383301,
+        0.21699999272823334
+      ],
+      "tail": [
+        0.3100000023841858,
+        0.6200000047683716,
+        0.07750000059604645
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_toes_ik.l",
+      "parent": "c_hind_foot_ik.l",
+      "head": [
+        0.3100000023841858,
+        0.6200000047683716,
+        0.07750000059604645
+      ],
+      "tail": [
+        0.3100000023841858,
+        0.4959999620914459,
+        0.06199999526143074
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_leg_pole.l",
+      "parent": "c_hind_foot_ik.l",
+      "head": [
+        0.3100000023841858,
+        -0.2823617160320282,
+        0.850059449672699
+      ],
+      "tail": [
+        0.3100000023841858,
+        -0.2823617160320282,
+        0.9530965685844421
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_thigh_ik.r",
+      "parent": "c_root.x",
+      "head": [
+        -0.27900001406669617,
+        0.6509999632835388,
+        1.5499999523162842
+      ],
+      "tail": [
+        -0.3100000023841858,
+        0.4339999854564667,
+        0.8989999294281006
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_leg_ik.r",
+      "parent": "c_hind_thigh_ik.r",
+      "head": [
+        -0.3100000023841858,
+        0.4339999854564667,
+        0.8989999294281006
+      ],
+      "tail": [
+        -0.3100000023841858,
+        0.7439999580383301,
+        0.21699999272823334
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_foot_ik.r",
+      "parent": "c_traj",
+      "head": [
+        -0.3100000023841858,
+        0.7439999580383301,
+        0.21699999272823334
+      ],
+      "tail": [
+        -0.3100000023841858,
+        0.6200000047683716,
+        0.07750000059604645
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_toes_ik.r",
+      "parent": "c_hind_foot_ik.r",
+      "head": [
+        -0.3100000023841858,
+        0.6200000047683716,
+        0.07750000059604645
+      ],
+      "tail": [
+        -0.3100000023841858,
+        0.4959999620914459,
+        0.06199999526143074
+      ],
+      "use_deform": false,
+      "kind": "control"
+    },
+    {
+      "name": "c_hind_leg_pole.r",
+      "parent": "c_hind_foot_ik.r",
+      "head": [
+        -0.3100000023841858,
+        -0.2823617160320282,
+        0.850059449672699
+      ],
+      "tail": [
+        -0.3100000023841858,
+        -0.2823617160320282,
+        0.9530965685844421
+      ],
+      "use_deform": false,
+      "kind": "control"
     }
   ],
   "facial": [
@@ -1630,6 +1950,178 @@
         ]
       },
       {
+        "name": "Front Leg L",
+        "buttons": [
+          {
+            "label": "front_shoulder.l",
+            "bone": "c_front_shoulder.l"
+          },
+          {
+            "label": "front_arm.l",
+            "bone": "c_front_arm.l"
+          },
+          {
+            "label": "front_forearm.l",
+            "bone": "c_front_forearm.l"
+          },
+          {
+            "label": "front_foot.l",
+            "bone": "c_front_foot.l"
+          },
+          {
+            "label": "front_toes.l",
+            "bone": "c_front_toes.l"
+          },
+          {
+            "label": "front_arm_ik.l",
+            "bone": "c_front_arm_ik.l"
+          },
+          {
+            "label": "front_forearm_ik.l",
+            "bone": "c_front_forearm_ik.l"
+          },
+          {
+            "label": "front_foot_ik.l",
+            "bone": "c_front_foot_ik.l"
+          },
+          {
+            "label": "front_toes_ik.l",
+            "bone": "c_front_toes_ik.l"
+          },
+          {
+            "label": "front_leg_pole.l",
+            "bone": "c_front_leg_pole.l"
+          }
+        ]
+      },
+      {
+        "name": "Front Leg R",
+        "buttons": [
+          {
+            "label": "front_shoulder.r",
+            "bone": "c_front_shoulder.r"
+          },
+          {
+            "label": "front_arm.r",
+            "bone": "c_front_arm.r"
+          },
+          {
+            "label": "front_forearm.r",
+            "bone": "c_front_forearm.r"
+          },
+          {
+            "label": "front_foot.r",
+            "bone": "c_front_foot.r"
+          },
+          {
+            "label": "front_toes.r",
+            "bone": "c_front_toes.r"
+          },
+          {
+            "label": "front_arm_ik.r",
+            "bone": "c_front_arm_ik.r"
+          },
+          {
+            "label": "front_forearm_ik.r",
+            "bone": "c_front_forearm_ik.r"
+          },
+          {
+            "label": "front_foot_ik.r",
+            "bone": "c_front_foot_ik.r"
+          },
+          {
+            "label": "front_toes_ik.r",
+            "bone": "c_front_toes_ik.r"
+          },
+          {
+            "label": "front_leg_pole.r",
+            "bone": "c_front_leg_pole.r"
+          }
+        ]
+      },
+      {
+        "name": "Hind Leg L",
+        "buttons": [
+          {
+            "label": "hind_thigh.l",
+            "bone": "c_hind_thigh.l"
+          },
+          {
+            "label": "hind_leg.l",
+            "bone": "c_hind_leg.l"
+          },
+          {
+            "label": "hind_foot.l",
+            "bone": "c_hind_foot.l"
+          },
+          {
+            "label": "hind_toes.l",
+            "bone": "c_hind_toes.l"
+          },
+          {
+            "label": "hind_thigh_ik.l",
+            "bone": "c_hind_thigh_ik.l"
+          },
+          {
+            "label": "hind_leg_ik.l",
+            "bone": "c_hind_leg_ik.l"
+          },
+          {
+            "label": "hind_foot_ik.l",
+            "bone": "c_hind_foot_ik.l"
+          },
+          {
+            "label": "hind_toes_ik.l",
+            "bone": "c_hind_toes_ik.l"
+          },
+          {
+            "label": "hind_leg_pole.l",
+            "bone": "c_hind_leg_pole.l"
+          }
+        ]
+      },
+      {
+        "name": "Hind Leg R",
+        "buttons": [
+          {
+            "label": "hind_thigh.r",
+            "bone": "c_hind_thigh.r"
+          },
+          {
+            "label": "hind_leg.r",
+            "bone": "c_hind_leg.r"
+          },
+          {
+            "label": "hind_foot.r",
+            "bone": "c_hind_foot.r"
+          },
+          {
+            "label": "hind_toes.r",
+            "bone": "c_hind_toes.r"
+          },
+          {
+            "label": "hind_thigh_ik.r",
+            "bone": "c_hind_thigh_ik.r"
+          },
+          {
+            "label": "hind_leg_ik.r",
+            "bone": "c_hind_leg_ik.r"
+          },
+          {
+            "label": "hind_foot_ik.r",
+            "bone": "c_hind_foot_ik.r"
+          },
+          {
+            "label": "hind_toes_ik.r",
+            "bone": "c_hind_toes_ik.r"
+          },
+          {
+            "label": "hind_leg_pole.r",
+            "bone": "c_hind_leg_pole.r"
+          }
+        ]
+      },
+      {
         "name": "Facial",
         "buttons": [
           {
@@ -1690,78 +2182,6 @@
         "name": "Secondary",
         "buttons": [
           {
-            "label": "front_shoulder.l",
-            "bone": "c_front_shoulder.l"
-          },
-          {
-            "label": "front_shoulder.r",
-            "bone": "c_front_shoulder.r"
-          },
-          {
-            "label": "front_arm.l",
-            "bone": "c_front_arm.l"
-          },
-          {
-            "label": "front_arm.r",
-            "bone": "c_front_arm.r"
-          },
-          {
-            "label": "front_forearm.l",
-            "bone": "c_front_forearm.l"
-          },
-          {
-            "label": "front_forearm.r",
-            "bone": "c_front_forearm.r"
-          },
-          {
-            "label": "front_foot.l",
-            "bone": "c_front_foot.l"
-          },
-          {
-            "label": "front_foot.r",
-            "bone": "c_front_foot.r"
-          },
-          {
-            "label": "front_toes.l",
-            "bone": "c_front_toes.l"
-          },
-          {
-            "label": "front_toes.r",
-            "bone": "c_front_toes.r"
-          },
-          {
-            "label": "hind_thigh.l",
-            "bone": "c_hind_thigh.l"
-          },
-          {
-            "label": "hind_thigh.r",
-            "bone": "c_hind_thigh.r"
-          },
-          {
-            "label": "hind_leg.l",
-            "bone": "c_hind_leg.l"
-          },
-          {
-            "label": "hind_leg.r",
-            "bone": "c_hind_leg.r"
-          },
-          {
-            "label": "hind_foot.l",
-            "bone": "c_hind_foot.l"
-          },
-          {
-            "label": "hind_foot.r",
-            "bone": "c_hind_foot.r"
-          },
-          {
-            "label": "hind_toes.l",
-            "bone": "c_hind_toes.l"
-          },
-          {
-            "label": "hind_toes.r",
-            "bone": "c_hind_toes.r"
-          },
-          {
             "label": "tail_01",
             "bone": "c_tail_01.x"
           },
@@ -1801,7 +2221,134 @@
       }
     ]
   },
-  "ik": [],
+  "ik": [
+    {
+      "chain_root": "c_front_arm_ik.l",
+      "chain_bone": "c_front_forearm_ik.l",
+      "target": "c_front_foot_ik.l",
+      "pole": "c_front_leg_pole.l",
+      "chain_count": 2
+    },
+    {
+      "chain_root": "c_front_arm_ik.r",
+      "chain_bone": "c_front_forearm_ik.r",
+      "target": "c_front_foot_ik.r",
+      "pole": "c_front_leg_pole.r",
+      "chain_count": 2
+    },
+    {
+      "chain_root": "c_hind_thigh_ik.l",
+      "chain_bone": "c_hind_leg_ik.l",
+      "target": "c_hind_foot_ik.l",
+      "pole": "c_hind_leg_pole.l",
+      "chain_count": 2
+    },
+    {
+      "chain_root": "c_hind_thigh_ik.r",
+      "chain_bone": "c_hind_leg_ik.r",
+      "target": "c_hind_foot_ik.r",
+      "pole": "c_hind_leg_pole.r",
+      "chain_count": 2
+    }
+  ],
+  "fk_ik_sources": [
+    {
+      "deform": "front_arm.l",
+      "fk": "c_front_arm.l",
+      "ik": "c_front_arm_ik.l",
+      "switch": "c_front_arm_ik.l"
+    },
+    {
+      "deform": "front_forearm.l",
+      "fk": "c_front_forearm.l",
+      "ik": "c_front_forearm_ik.l",
+      "switch": "c_front_arm_ik.l"
+    },
+    {
+      "deform": "front_foot.l",
+      "fk": "c_front_foot.l",
+      "ik": "c_front_foot_ik.l",
+      "switch": "c_front_arm_ik.l"
+    },
+    {
+      "deform": "front_toes.l",
+      "fk": "c_front_toes.l",
+      "ik": "c_front_toes_ik.l",
+      "switch": "c_front_arm_ik.l"
+    },
+    {
+      "deform": "front_arm.r",
+      "fk": "c_front_arm.r",
+      "ik": "c_front_arm_ik.r",
+      "switch": "c_front_arm_ik.r"
+    },
+    {
+      "deform": "front_forearm.r",
+      "fk": "c_front_forearm.r",
+      "ik": "c_front_forearm_ik.r",
+      "switch": "c_front_arm_ik.r"
+    },
+    {
+      "deform": "front_foot.r",
+      "fk": "c_front_foot.r",
+      "ik": "c_front_foot_ik.r",
+      "switch": "c_front_arm_ik.r"
+    },
+    {
+      "deform": "front_toes.r",
+      "fk": "c_front_toes.r",
+      "ik": "c_front_toes_ik.r",
+      "switch": "c_front_arm_ik.r"
+    },
+    {
+      "deform": "hind_thigh.l",
+      "fk": "c_hind_thigh.l",
+      "ik": "c_hind_thigh_ik.l",
+      "switch": "c_hind_thigh_ik.l"
+    },
+    {
+      "deform": "hind_leg.l",
+      "fk": "c_hind_leg.l",
+      "ik": "c_hind_leg_ik.l",
+      "switch": "c_hind_thigh_ik.l"
+    },
+    {
+      "deform": "hind_foot.l",
+      "fk": "c_hind_foot.l",
+      "ik": "c_hind_foot_ik.l",
+      "switch": "c_hind_thigh_ik.l"
+    },
+    {
+      "deform": "hind_toes.l",
+      "fk": "c_hind_toes.l",
+      "ik": "c_hind_toes_ik.l",
+      "switch": "c_hind_thigh_ik.l"
+    },
+    {
+      "deform": "hind_thigh.r",
+      "fk": "c_hind_thigh.r",
+      "ik": "c_hind_thigh_ik.r",
+      "switch": "c_hind_thigh_ik.r"
+    },
+    {
+      "deform": "hind_leg.r",
+      "fk": "c_hind_leg.r",
+      "ik": "c_hind_leg_ik.r",
+      "switch": "c_hind_thigh_ik.r"
+    },
+    {
+      "deform": "hind_foot.r",
+      "fk": "c_hind_foot.r",
+      "ik": "c_hind_foot_ik.r",
+      "switch": "c_hind_thigh_ik.r"
+    },
+    {
+      "deform": "hind_toes.r",
+      "fk": "c_hind_toes.r",
+      "ik": "c_hind_toes_ik.r",
+      "switch": "c_hind_thigh_ik.r"
+    }
+  ],
   "collections": [
     {
       "name": "Main",
@@ -1840,7 +2387,27 @@
         "c_ear_01.l",
         "c_ear_01.r",
         "c_ear_02.l",
-        "c_ear_02.r"
+        "c_ear_02.r",
+        "c_front_arm_ik.l",
+        "c_front_forearm_ik.l",
+        "c_front_foot_ik.l",
+        "c_front_toes_ik.l",
+        "c_front_leg_pole.l",
+        "c_front_arm_ik.r",
+        "c_front_forearm_ik.r",
+        "c_front_foot_ik.r",
+        "c_front_toes_ik.r",
+        "c_front_leg_pole.r",
+        "c_hind_thigh_ik.l",
+        "c_hind_leg_ik.l",
+        "c_hind_foot_ik.l",
+        "c_hind_toes_ik.l",
+        "c_hind_leg_pole.l",
+        "c_hind_thigh_ik.r",
+        "c_hind_leg_ik.r",
+        "c_hind_foot_ik.r",
+        "c_hind_toes_ik.r",
+        "c_hind_leg_pole.r"
       ],
       "visible": true
     },
@@ -1954,7 +2521,17 @@
         "c_hind_foot.l",
         "c_hind_toes.l",
         "c_ear_01.l",
-        "c_ear_02.l"
+        "c_ear_02.l",
+        "c_front_arm_ik.l",
+        "c_front_forearm_ik.l",
+        "c_front_foot_ik.l",
+        "c_front_toes_ik.l",
+        "c_front_leg_pole.l",
+        "c_hind_thigh_ik.l",
+        "c_hind_leg_ik.l",
+        "c_hind_foot_ik.l",
+        "c_hind_toes_ik.l",
+        "c_hind_leg_pole.l"
       ],
       "visible": true
     },
@@ -1982,7 +2559,17 @@
         "c_hind_foot.r",
         "c_hind_toes.r",
         "c_ear_01.r",
-        "c_ear_02.r"
+        "c_ear_02.r",
+        "c_front_arm_ik.r",
+        "c_front_forearm_ik.r",
+        "c_front_foot_ik.r",
+        "c_front_toes_ik.r",
+        "c_front_leg_pole.r",
+        "c_hind_thigh_ik.r",
+        "c_hind_leg_ik.r",
+        "c_hind_foot_ik.r",
+        "c_hind_toes_ik.r",
+        "c_hind_leg_pole.r"
       ],
       "visible": true
     },
