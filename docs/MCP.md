@@ -268,8 +268,10 @@ garment sinks into the body), `transfer-weights`, then `clothing-stress` and
   `max_influences` (4, C0-continuous limit). A garment part with no accepted
   body point at all (flipped normals, far away) takes the closest body point
   and is listed in `fallback` with a warning.
-- An inner surface is one whose normal ray meets the body and then the
-  garment itself (the far side of a sleeve or skirt); `inner` counts them.
+- An inner surface is one whose normal ray meets the skin it sits on (no
+  farther than twice its closest-body distance) and then the garment itself
+  (the far side of a sleeve or skirt); `inner` counts them. A shrug's sleeve
+  facing the torso across a gap is not one.
   Hem rings mix wall and rim normals and may be filled instead.
 - `clothing-stress` needs `cloth_weights` and `bones` too. Generated poses
   bend about each bone's local X axis; pass `poses` (`bone`, `axis`,
@@ -296,7 +298,9 @@ garment sinks into the body), `transfer-weights`, then `clothing-stress` and
   `bone`, `angle_deg`, `new_inside`, `fraction`, `max_depth`, `p99_depth`,
   `crossings`, `new_crossings` and `crossing_fraction`. A pose fails when
   either fraction exceeds `max_fraction`, so a coarse garment whose edge cuts
-  a finger with no vertex inside still fails.
+  a finger with no vertex inside still fails. Touching and coplanar contacts
+  are not crossings: an edge that passes exactly through a vertex or edge of
+  the other mesh (both meshes with a loop on the same plane) can be missed.
 - Clip poses: `glb_path` and `clip` (CLI `--glb`, `--clip`) sample up to
   `max_frames` (24, first and last kept; 0 for every key time) of a skinned
   GLB's clip and pose the meshes by linear blend skinning with the joints'
@@ -309,7 +313,7 @@ garment sinks into the body), `transfer-weights`, then `clothing-stress` and
   `triangles`, `mode`: `cloth` or `rigid`, `over`). Options: `gap_ratio`
   (0.0015), `radius_ratio` (0.02, how far a push fades), `sweeps` (8).
   Coincident vertices (UV seams) move together. The CLI exits 1 when a vertex
-  is left inside. This is projection and smoothing, not a simulation: no
+  is left inside the body or under a lower layer. This is projection and smoothing, not a simulation: no
   self-collision.
 - `cull-hidden` takes `covers` (`positions`, `triangles`, optional
   `weights`, `double_sided`). A single-sided garment hides only from the side

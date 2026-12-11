@@ -831,7 +831,33 @@ pub fn add_glb_animation(
     if bone_of.is_empty() {
         return Err("no GLB node is named like a solved bone".into());
     }
-    let to_gltf = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -std::f32::consts::FRAC_PI_2);
+    // Standard glTF is Y-up; a lampiao_gltf skeleton export keeps the rig's
+    // Z-up numbers. Pick the one whose bone directions match the GLB's rest.
+    let y_up = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -std::f32::consts::FRAC_PI_2);
+    let head_of = |n: usize| Vec3::new(globals[n].m[3], globals[n].m[7], globals[n].m[11]);
+    let (mut as_y, mut as_is, mut pairs) = (0.0f32, 0.0f32, 0usize);
+    for (&n, &b) in &bone_of {
+        let Some(parent_name) = sol.bones[b].parent.as_deref() else {
+            continue;
+        };
+        let Some((&pn, &pb)) = bone_of
+            .iter()
+            .find(|(_, &x)| sol.bones[x].name == parent_name)
+        else {
+            continue;
+        };
+        let node_dir = head_of(n) - head_of(pn);
+        let bone_dir = sol.bones[b].head - sol.bones[pb].head;
+        if node_dir.length() < 1e-6 || bone_dir.length() < 1e-6 {
+            continue;
+        }
+        let node_dir = crate::surface::unit(node_dir);
+        as_y += rot(y_up, crate::surface::unit(bone_dir)).dot(node_dir);
+        as_is += crate::surface::unit(bone_dir).dot(node_dir);
+        pairs += 1;
+    }
+    let z_up_glb = pairs > 0 && as_is > as_y;
+    let to_gltf = if z_up_glb { Quat::IDENTITY } else { y_up };
     let frames = sol.root_translation.len();
     let animated_ancestor = |n: usize| -> Option<usize> {
         let mut p = parent[n];
@@ -906,11 +932,20 @@ pub fn add_glb_animation(
         }
     }
     let channel_count = channels.len();
-    array_mut(&mut doc, "animations")?.push(Json::obj(vec![
+    let animations = array_mut(&mut doc, "animations")?;
+    let replaced = animations
+        .iter()
+        .position(|a| a.get("name").and_then(Json::as_str) == Some(clip));
+    let anim = Json::obj(vec![
         ("name".into(), Json::s(clip)),
         ("samplers".into(), Json::Arr(samplers)),
         ("channels".into(), Json::Arr(channels)),
-    ]));
+    ]);
+    match replaced {
+        // Same name: the new motion replaces the old clip (its buffer data stays unused).
+        Some(i) => animations[i] = anim,
+        None => animations.push(anim),
+    }
     let buffers = array_mut(&mut doc, "buffers")?;
     if buffers.is_empty() {
         buffers.push(Json::obj(vec![]));
@@ -925,6 +960,8 @@ pub fn add_glb_animation(
         ("frames".into(), Json::num(frames as f64)),
         ("channels".into(), Json::num(channel_count as f64)),
         ("animated_nodes".into(), Json::num(bone_of.len() as f64)),
+        ("replaced".into(), Json::Bool(replaced.is_some())),
+        ("glb_up".into(), Json::s(if z_up_glb { "z" } else { "y" })),
         (
             "unmatched_bones".into(),
             Json::Arr(unmatched.iter().map(|s| Json::s(s)).collect()),
@@ -1362,11 +1399,15 @@ mod tests {
         assert!((mid - 45.0).abs() < 1.5, "{mid}");
     }
 
-    fn rig_glb(bones: &[PointBone]) -> Vec<u8> {
-        // An "Armature" node turning Z-up into Y-up (as Blender exports),
-        // with bone nodes in armature space.
+    fn rig_glb(bones: &[PointBone], armature: Quat) -> Vec<u8> {
+        // An "Armature" node (Z-up to Y-up as Blender exports, or identity
+        // for a Z-up GLB), with bone nodes in armature space.
         let mut nodes = vec![format!(
-            r#"{{"name":"Armature","rotation":[-0.70710677,0,0,0.70710677],"children":[{}]}}"#,
+            r#"{{"name":"Armature","rotation":[{},{},{},{}],"children":[{}]}}"#,
+            armature.x,
+            armature.y,
+            armature.z,
+            armature.w,
             bones
                 .iter()
                 .enumerate()
@@ -1420,6 +1461,13 @@ mod tests {
 
     #[test]
     fn the_glb_clip_reproduces_the_solved_world_rotations() {
+        let to_gltf = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -std::f32::consts::FRAC_PI_2);
+        for (armature, up) in [(to_gltf, "y"), (Quat::IDENTITY, "z")] {
+            clip_round_trip(armature, up);
+        }
+    }
+
+    fn clip_round_trip(armature: Quat, up: &str) {
         let bones = ordered(&skeleton()).unwrap();
         let mut frames = Vec::new();
         for f in 0..5 {
@@ -1434,8 +1482,12 @@ mod tests {
             ));
         }
         let sol = solve(&bones, &frames, &BTreeMap::new(), &PoseOptions::default()).unwrap();
-        let glb = rig_glb(&bones);
-        let (out, report) = add_glb_animation(&glb, &sol, "walk").unwrap();
+        let glb = rig_glb(&bones, armature);
+        let (once, _) = add_glb_animation(&glb, &sol, "walk").unwrap();
+        // Writing the same clip again replaces it.
+        let (out, report) = add_glb_animation(&once, &sol, "walk").unwrap();
+        assert_eq!(report.get("replaced").and_then(Json::as_bool), Some(true));
+        assert_eq!(report.get("glb_up").and_then(Json::as_str), Some(up));
         assert_eq!(
             report.get("animated_nodes").and_then(Json::as_f64),
             Some(bones.len() as f64)
@@ -1478,8 +1530,7 @@ mod tests {
                 },
             );
         }
-        let to_gltf = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -std::f32::consts::FRAC_PI_2);
-        let armature = to_gltf;
+        assert_eq!(doc.get("animations").unwrap().as_arr().unwrap().len(), 1);
         let mut world: BTreeMap<String, Quat> = BTreeMap::new();
         for (i, bone) in bones.iter().enumerate() {
             let parent_world = match &bone.parent {
@@ -1488,7 +1539,7 @@ mod tests {
             };
             let w = parent_world.mul(local[&(i + 1)]);
             world.insert(bone.name.clone(), w);
-            let want = to_gltf.mul(sol.world[i][4]).mul(rest_rotation(bone));
+            let want = armature.mul(sol.world[i][4]).mul(rest_rotation(bone));
             let err = qangle(w, want).to_degrees();
             assert!(err < 0.2, "{}: {err}", bone.name);
         }
