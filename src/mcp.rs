@@ -435,6 +435,7 @@ pub fn tools_list() -> Json {
                         ], &["name"]
                     ))),
                     ("looping", prop_bool("Check loop closure and endpoint velocities (default false)")),
+                    ("style", prop_bool("Also return motion-craft notes in `style` (DEAD_HOLD, ABRUPT_START, ABRUPT_STOP, POP, LINEAR_MOTION with a hint each); they never make the audit invalid (default false)")),
                     ("position_tolerance", prop_num("Nonnegative loop position tolerance (default 0.001)")),
                     ("rotation_tolerance", prop_num("Nonnegative loop angle tolerance in radians (default 0.01)")),
                     ("velocity_tolerance", prop_num("Nonnegative seam velocity tolerance, units/s and radians/s (default 0.1)")),
@@ -611,6 +612,34 @@ pub fn tools_list() -> Json {
             ),
         ),
         tool_def(
+            "step_clips",
+            "Re-time clips in a .glb \"on twos\" (every 2) or threes: each key takes the pose of the last hold boundary and the samplers become STEP, so the pose jumps every N frames and holds in between, the stepped look of drawn animation. Key times are kept; nodes in keep_smooth (often the root, so travel stays smooth), CUBICSPLINE samplers and keys sparser than one frame are left as they were and reported.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("out_path", prop_str("Output .glb")),
+                    ("clips", prop_arr("Clips to step (exact name or the part after the last '|')", "string")),
+                    ("every", prop_num("Frames each pose holds, at least 2 (default 2)")),
+                    ("fps", prop_num("Frame rate the holds count in (default: the clip's median key spacing)")),
+                    ("keep_smooth", prop_arr("Node names left smooth", "string")),
+                ],
+                &["glb_path", "out_path", "clips"],
+            ),
+        ),
+        tool_def(
+            "state_machine",
+            "Describe a character's clips as a neutral animation state machine JSON for a game engine (Godot AnimationTree, Unity Animator, or hand-written): states, parameters and transitions. Idle-like clips are the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on their own trigger and return to the default. The GLB is not changed.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("out_path", prop_str("Optional path to write the JSON")),
+                    ("default", prop_str("Default state (clip name); default: the first idle-like clip")),
+                    ("blend", prop_num("Cross-fade between loops in seconds (default 0.2; triggers use half)")),
+                ],
+                &["glb_path"],
+            ),
+        ),
+        tool_def(
             "rezero_yaw",
             "Remove the frame-0 heading (twist about an axis in the parent space of one node, measured against the node's rest rotation, so a quadruped root lying along the spine works) from whole clips in a .glb, rotating that node's rotation and translation, so a clip that starts turned faces forward.",
             schema_obj(
@@ -653,6 +682,9 @@ pub fn tools_list() -> Json {
                     ("profile", prop_str("Export profile: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | vrm_humanoid | mixamo | universal (default: lampiao_gltf)")),
                     ("animations", prop_arr("Optional multi-stage animation sequence to chain & bake (idle, walk, wave, jump, crouch, hero_aim)", "string")),
                     ("target_height", prop_num("Normalized character height in meters (default: 1.75)")),
+                    ("anticipation", prop_num("0..1: one-shots move a little the other way before the action (default 0; not jump/crouch)")),
+                    ("overshoot", prop_num("0..1: one-shots run a little past their end pose and settle (default 0; not jump/crouch)")),
+                    ("follow_through", prop_num("0..1: spine, head, forearms and wing tips trail their parents (default 0)")),
                     ("blender_bin", prop_str("Optional blender executable path (default: 'blender')")),
                 ],
                 &["input_mesh", "out_path"],
@@ -1844,6 +1876,73 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             Ok(doc)
         }
 
+        "state_machine" => {
+            let path = args
+                .get("glb_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'glb_path'")?;
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let clips = crate::glb_anim::clip_summaries(&data)?;
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+            let sm = crate::state_machine::build(
+                &clips,
+                &name,
+                &crate::state_machine::StateMachineOpts {
+                    default: args
+                        .get("default")
+                        .and_then(Json::as_str)
+                        .map(ToString::to_string),
+                    blend: args.get("blend").and_then(Json::as_f64).unwrap_or(0.2),
+                },
+            )?;
+            if let Some(out) = args.get("out_path").and_then(Json::as_str) {
+                std::fs::write(out, crate::json::stringify(&sm))
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(sm)
+        }
+
+        "step_clips" => {
+            let path = args
+                .get("glb_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'glb_path'")?;
+            let out_path = args
+                .get("out_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'out_path'")?;
+            let names = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(Json::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let every = match args.get("every").and_then(Json::as_f64) {
+                None => 2,
+                Some(n) if n >= 2.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) => n as u32,
+                Some(_) => return Err("every must be a whole number of at least 2".into()),
+            };
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let (glb, report) = crate::glb_anim::step_clips(
+                &data,
+                &crate::glb_anim::Stepping {
+                    clips: names("clips"),
+                    every,
+                    fps: args.get("fps").and_then(Json::as_f64),
+                    keep_smooth: names("keep_smooth"),
+                },
+            )?;
+            std::fs::write(out_path, &glb)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            Ok(report)
+        }
+
         "repair_loop" | "rezero_yaw" => {
             let path = args
                 .get("glb_path")
@@ -2132,6 +2231,18 @@ fn run_blender_one_click(args: &Json) -> Result<Json, String> {
         "could not locate 'blender/arp_host' directory relative to current working directory or binary",
     )?;
     let anims_py = format!("{anims:?}");
+    let knob = |k: &str| -> Result<f64, String> {
+        match args.get(k).and_then(|x| x.as_f64()) {
+            None => Ok(0.0),
+            Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
+            Some(_) => Err(format!("{k} must be between 0 and 1")),
+        }
+    };
+    let (anticipation, overshoot, follow_through) = (
+        knob("anticipation")?,
+        knob("overshoot")?,
+        knob("follow_through")?,
+    );
     let py = format!(
         r#"import json, sys
 sys.path.insert(0, {blender_dir:?})
@@ -2140,7 +2251,8 @@ from arp_host import anim_library
 arp_host.register()
 res = anim_library.one_click_auto_rig(
     {input_mesh:?}, {out_path:?}, profile={profile:?},
-    animations={anims_py} or None, target_height={target_height}
+    animations={anims_py} or None, target_height={target_height},
+    anticipation={anticipation:?}, overshoot={overshoot:?}, follow_through={follow_through:?}
 )
 print("ARP_ONE_CLICK_JSON:" + json.dumps(res))
 "#,

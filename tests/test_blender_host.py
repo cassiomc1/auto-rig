@@ -1056,6 +1056,50 @@ def main():
     except Exception as exc:
         check(False, f"wing animation test raised: {exc}")
 
+    # Motion-craft knobs: anticipation moves the other way first, follow-through keeps loops closed.
+    try:
+        from arp_host import anim_library
+
+        def arm_z_keys(rig):
+            act = rig.animation_data.action
+            curves = list(getattr(act, "fcurves", []) or [])
+            if not curves:
+                curves = [fc for layer in act.layers for strip in layer.strips
+                          for bag in strip.channelbags for fc in bag.fcurves]
+            out = {}
+            for fc in curves:
+                out[(fc.data_path, fc.array_index)] = [k.co[1] for k in fc.keyframe_points]
+            return out
+
+        knob_arm = build.create_reference_armature("human", "knob_hero")
+        build.match_to_rig(knob_arm)
+        anim_library.apply_animation_preset(knob_arm, "wave", frame_start=1, duration=24, anticipation=1.0)
+        wave = arm_z_keys(knob_arm)[('pose.bones["c_arm_fk.r"].rotation_euler', 2)]
+        check(max(wave[:4]) > 0.05 and min(wave) < -0.3,
+              f"anticipation swings the waving arm the other way first (first keys {wave[:4]})")
+        knob_arm.animation_data_clear()
+        anim_library.apply_animation_preset(knob_arm, "wave", frame_start=1, duration=24, overshoot=1.0)
+        wave = arm_z_keys(knob_arm)[('pose.bones["c_arm_fk.r"].rotation_euler', 2)]
+        check(max(wave[-5:]) > 0.02 and abs(wave[-1]) < 1e-6,
+              f"overshoot carries the arm past rest and back (last keys {wave[-5:]})")
+        knob_arm.animation_data_clear()
+        anim_library.apply_animation_preset(knob_arm, "jump", frame_start=1, duration=24,
+                                            anticipation=1.0, overshoot=1.0)
+        knee = arm_z_keys(knob_arm)[('pose.bones["c_leg_fk.l"].rotation_euler', 0)]
+        check(min(knee) >= -1e-6, f"knobs never bend the jump's knee backwards (min {min(knee):.4f})")
+        knob_arm.animation_data_clear()
+        anim_library.apply_animation_preset(knob_arm, "idle", frame_start=1, duration=24, follow_through=1.0)
+        seam = max(abs(v[0] - v[-1]) for v in arm_z_keys(knob_arm).values())
+        check(seam < 1e-5, f"follow-through keeps the idle loop closed (seam {seam:.6f})")
+        try:
+            anim_library.apply_animation_preset(knob_arm, "idle", overshoot=2.0)
+            check(False, "overshoot above 1 is refused")
+        except ValueError:
+            check(True, "overshoot above 1 is refused")
+        bpy.data.objects.remove(knob_arm, do_unlink=True)
+    except Exception as exc:
+        check(False, f"motion knob test raised: {exc}")
+
     # Idempotent re-match (spec: deterministic rebuild).
     try:
         build.match_to_rig(arm)

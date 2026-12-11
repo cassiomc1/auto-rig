@@ -80,6 +80,8 @@ args = ["mcp"]
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, bufferView/accessor bounds, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check); with `clips`/`bones`/`min_rot_bones`, also a clip contract (required clips and joints, and moving rotations per clip); `moving_groups` (`[{name, joints}]`) and `quadruped: true` (one group per leg, found from the joint names) require each group to rotate in every required clip. |
 | `repair_loop` | Close loop seams of named clips in a `.glb` (spread the end-to-start difference over the last `fraction`, default 0.12; skips channels with fewer than 3 keys in that window; `translation`: `keep`, `blend` or `keep-travel`, which keeps the travel along the clip's horizontal velocity and closes the vertical bob and sideways drift; `up` sets the up axis, default `[0, 1, 0]`). Writes `out_path`; reports the seam before repair, `channels_seam_over_step` and `channels_not_a_cycle`, with a warning per channel. |
+| `step_clips` | Re-time named clips of a `.glb` on twos (`every`, default 2) or threes: each key takes the pose of the last hold boundary (`fps` counts the frames, default the clip's median key spacing) and the samplers become `STEP`. Key times are kept and a closed loop stays closed (its last key keeps the start pose); nodes in `keep_smooth`, constant channels and `CUBICSPLINE` samplers are left as they were, and keys sparser than one frame are reported. Writes `out_path`; reports `channels_stepped`, `channels_constant`, `poses_held` per clip. |
+| `state_machine` | Describe the clips of a `.glb` as a neutral state machine JSON (`format: arp-clone.state-machine/1`): `states` (clip, kind `idle`/`locomotion`/`flight`/`one_shot`/`loop` and whether the name or the loop seam decided it, `loop`, `duration`), `parameters` (`speed` float, `flying` bool, one trigger per one-shot) and `transitions` (`from`, `to`, `when`: a condition, `trigger:<name>` or `end`; `from: "*"` is any state; `blend` seconds). `default` picks the entry state, `blend` (0.2) the cross-fade. Optional `out_path`. |
 | `rezero_yaw` | Remove the frame-0 heading of `node` (twist about `axis` in its parent space, default `[0, 1, 0]`, measured against the node's rest rotation so a quadruped root lying along the spine works) from named clips; a clip whose node channels are `CUBICSPLINE` is left untouched with a warning. Writes `out_path`. |
 | `list_animations` | List built-in procedural animation presets (`idle`, `walk`, `wave`, `jump`, `crouch`, `hero_aim`, `wing_flap`, `wing_glide`, `wing_fold`, `wing_unfold`, `wing_hover`) for multi-stage motion chaining. |
 | `blender_auto_rig_one_click` | Zero-marker 1-click headless Blender pipeline: import any raw `.glb`/`.fbx`/`.obj`, auto-orient to `-Y`, normalize scale, geometrically place joints, bind with UV-seam-welded diffusion skinning, optionally chain multi-stage animations, and export to any profile. |
@@ -90,7 +92,7 @@ args = ["mcp"]
 | `normalize_rig_pose` | Unfold an asymmetric or dynamically posed humanoid `RigDef` into a canonical A-Pose (`45°`) or T-Pose (`0°`) while preserving exact bone lengths. |
 | `solve_foot_locking` | Anti-foot-sliding IK grounding solver that pins ground-contact foot frames and smoothly blends out on lift-off. |
 | `blender_run_pipeline` | Optional headless Blender bridge: builds a live rig via `blender/arp_host`, binds a mesh (or procedural character), and exports a full skinned `.glb`/`.fbx`. |
-| `audit_animation` | Audit sampled positions/quaternions, loop endpoints, and velocity seams without modifying the clip. |
+| `audit_animation` | Audit sampled positions/quaternions, loop endpoints, and velocity seams without modifying the clip. With `style: true`, also returns `style` notes on motion craft (`DEAD_HOLD`, `ABRUPT_START`, `ABRUPT_STOP`, `POP`, `LINEAR_MOTION`; each with `track`, `channel`, `frame` and a `hint`), which never make it invalid. |
 | `solve_fabrik` | Solve a single fixed-root IK chain with constant segment lengths and explicit convergence reporting. |
 | `bind_geodesic` | Bind weights using Dijkstra distances on supplied surface edges, reporting unseeded components rather than bridging them. |
 | `face_shapes` | Find a head's mouth, chin, jaw hinge and brow with depth rays and return sparse offsets for `jaw_open`, `viseme_aa/ih/ou/ee/oh`, `mouth_smile`, `mouth_pout`, `chin_raise`, `brow_raise/lower`, plus facial bone placements; `found: false` with a reason when there is no face, `mouth_closed` when the lips are one surface. |
@@ -155,7 +157,8 @@ Save as `clip.json`; run `arp-clone audit-animation clip.json` or call
   "looping": true,
   "position_tolerance": 0.001,
   "rotation_tolerance": 0.01,
-  "velocity_tolerance": 0.1
+  "velocity_tolerance": 0.1,
+  "style": true
 }
 ```
 
