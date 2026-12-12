@@ -46,7 +46,11 @@ jobs:
         run: cargo build --locked
       - name: Install Blender 4.5
         run: |
-          curl -fsSL -o /tmp/blender.tar.xz https://download.blender.org/release/Blender4.5/blender-4.5.0-linux-x64.tar.xz
+          archive=Blender4.5/blender-4.5.0-linux-x64.tar.xz
+          sha256=1188b95cc12321c770b631939f7c25a096910b6f884a990bf9c0f62d52b38aec
+          curl -fsSL --retry 2 -o /tmp/blender.tar.xz "https://download.blender.org/release/$archive" ||
+            curl -fsSL --retry 2 -o /tmp/blender.tar.xz "https://ftp.halifax.rwth-aachen.de/blender/release/$archive"
+          echo "$sha256  /tmp/blender.tar.xz" | sha256sum --check
           tar -xf /tmp/blender.tar.xz -C /tmp
           echo "/tmp/blender-4.5.0-linux-x64" >> "$GITHUB_PATH"
       # --python-exit-code 1: an uncaught exception in a test script fails the step (Blender exits 0 otherwise).
