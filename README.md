@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-std--only%20(0%20deps)-f97316?style=flat-square" alt="Rust std-only">
   <img src="https://img.shields.io/badge/blender-4.2%20%E2%80%93%205.x-38bdf8?style=flat-square" alt="Blender 4.2 - 5.x">
-  <img src="https://img.shields.io/badge/MCP-33%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
-  <img src="https://img.shields.io/badge/tests-232%20Rust%20%2B%20291%20Blender-22c55e?style=flat-square" alt="Tests">
+  <img src="https://img.shields.io/badge/MCP-46%20tools%20%C2%B7%2020%20resources-0ea5e9?style=flat-square" alt="Universal MCP Server">
+  <img src="https://github.com/cassiomc1/auto-rig/actions/workflows/ci.yml/badge.svg" alt="Tests">
   <a href="https://polyformproject.org/licenses/noncommercial/1.0.0"><img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-6366f1?style=flat-square" alt="PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -105,6 +105,7 @@ blender/
 tests/
   integration.rs            end-to-end pipeline tests (Rust)
   test_blender_host.py      headless Blender acceptance test for the binding
+  test_mcp_blender.py       end-to-end MCP, Blender and export checks
   test_spring_bake.py       headless spring-bone bake test
   test_blocky_accessory.py  headless blocky_r15 + accessory merge test
   quadruped.rs              procedural dog/horse meshes: detection, fit, gait clip pipeline
@@ -155,7 +156,7 @@ and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mc
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test            # 232 tests: 213 unit + 19 end-to-end integration
+cargo test --locked   # unit and integration tests
 cargo build --release # produces target/release/arp-clone
 ```
 
@@ -182,7 +183,7 @@ data (bundled in `blender/arp_host/data/`, regenerated with
    or Universal (GLB/FBX via Blender's native exporters).
 
 Advanced systems: parameterized spine (1–64 segments via
-`arp-clone preset human --spine-count N` or the binding's spine selector),
+`arp-clone preset human --spine-count N`, nearest bundled count in Blender),
 live Soft IK (driver-driven soft target bones) + stretch drivers,
 Bendy Bones (segments, tangent handles, ease), additive controls
 (`c_*_add`) layered on FK chains, Spline IK curves (e.g. bird neck),
@@ -195,9 +196,15 @@ Check/Fix Rig, custom limbs, data-driven picker layouts (plus user JSON
 override), and export-time visual-key baking with root-motion extraction
 and Fix-Rig/Soft-Link stretch modes.
 
+Run `scripts/package_extension.sh` to build `dist/arp_host.zip` for Blender's **Install from Disk**.
+The script generates the data in a temporary directory. It uses Blender to build and validate
+the extension when available and falls back to `zip` otherwise.
+
 Headless verification of the binding:
 
 ```bash
+cargo build --locked
+python3 tests/test_mcp_blender.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_host.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_spring_bake.py
 ```
@@ -402,7 +409,7 @@ See `docs/SPEC.md` §13 and `docs/IMPLEMENTATION.md`. The Rust core (presets,
 skeleton derivation, Smart solving, skinning math, facial derivation,
 remap, quick rig detection, export profiles, GLB skeleton export) is
 implemented and tested, and the Blender host binding is implemented and
-verified headlessly (104 host checks + 16 spring-bake checks + 16 blocky/accessory checks: reference creation, Match to Rig,
+verified headlessly (reference creation, Match to Rig, quadruped rigs, spring baking, accessories,
 IK/FK drivers, live Soft IK + stretch drivers, custom shapes, picker,
 Smart markers/fingers/Go, heat binding incl. Split Parts/Scale Fix/
 Optimize + head/hips/heel refinements, lampiao GLB and UE FBX

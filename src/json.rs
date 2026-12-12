@@ -129,10 +129,7 @@ impl<'a> Parser<'a> {
                 }
                 loop {
                     self.skip_ws();
-                    let key = match self.value()? {
-                        Json::Str(s) => s,
-                        _ => return Err("object key must be a string".into()),
-                    };
+                    let key = self.string()?;
                     self.skip_ws();
                     self.expect_byte(b':')?;
                     let val = self.value()?;
@@ -186,22 +183,80 @@ impl<'a> Parser<'a> {
             Err(format!("invalid literal at byte {}", self.pos))
         }
     }
+    fn digits(&mut self) -> Result<(), String> {
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(format!("expected digit at byte {start}"));
+        }
+        Ok(())
+    }
+
     fn number(&mut self) -> Result<Json, String> {
         let start = self.pos;
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-            )
-        {
+        if self.peek()? == b'-' {
             self.pos += 1;
+        }
+        if self.peek()? == b'0' {
+            self.pos += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            self.digits()?;
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek()?, b'+' | b'-') {
+                self.pos += 1;
+            }
+            self.digits()?;
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid number encoding".to_string())?;
-        text.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|e| format!("invalid number '{text}': {e}"))
+        let value = text
+            .parse::<f64>()
+            .map_err(|e| format!("invalid number '{text}': {e}"))?;
+        if !value.is_finite() {
+            return Err(format!("number out of range at byte {start}"));
+        }
+        Ok(Json::Num(value))
     }
+
+    fn hex_quad(&mut self) -> Result<u16, String> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
+            .ok_or_else(|| format!("invalid Unicode escape at byte {}", self.pos))?;
+        self.pos += 4;
+        u16::from_str_radix(
+            std::str::from_utf8(digits).map_err(|_| "invalid escape")?,
+            16,
+        )
+        .map_err(|_| "invalid Unicode escape".into())
+    }
+
+    fn unicode_escape(&mut self) -> Result<char, String> {
+        // JSON uses two UTF-16 escapes for characters outside the BMP.
+        let first = self.hex_quad()?;
+        let code = if (0xd800..=0xdbff).contains(&first) {
+            self.expect_byte(b'\\')?;
+            self.expect_byte(b'u')?;
+            let second = self.hex_quad()?;
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err("expected a low surrogate".into());
+            }
+            0x10000 + (u32::from(first - 0xd800) << 10) + u32::from(second - 0xdc00)
+        } else {
+            u32::from(first)
+        };
+        char::from_u32(code).ok_or_else(|| "unpaired Unicode surrogate".into())
+    }
+
     fn string(&mut self) -> Result<String, String> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
@@ -222,19 +277,15 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b'b' => out.push('\u{0008}'),
                         b'f' => out.push('\u{000C}'),
-                        b'u' => {
-                            let hex = self
-                                .bytes
-                                .get(self.pos..self.pos + 4)
-                                .ok_or("bad \\u escape")?;
-                            let hex = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "bad \\u escape".to_string())?;
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                            self.pos += 4;
-                        }
+                        b'u' => out.push(self.unicode_escape()?),
                         _ => return Err(format!("invalid escape at {}", self.pos)),
                     }
+                }
+                0..=0x1f => {
+                    return Err(format!(
+                        "unescaped control character at byte {}",
+                        self.pos - 1
+                    ))
                 }
                 _ => {
                     // Re-decode one UTF-8 char starting at b.
@@ -316,16 +367,7 @@ fn write_compact(value: &Json, out: &mut String) {
 
 fn write_value(value: &Json, indent: usize, out: &mut String) {
     match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Num(n) => {
-            if n.fract() == 0.0 && n.abs() < 1e15 {
-                let _ = write!(out, "{}", *n as i64);
-            } else {
-                let _ = write!(out, "{n}");
-            }
-        }
-        Json::Str(s) => write_string(s, out),
+        Json::Null | Json::Bool(_) | Json::Num(_) | Json::Str(_) => write_compact(value, out),
         Json::Arr(items) => {
             if items.is_empty() {
                 out.push_str("[]");
@@ -386,6 +428,32 @@ fn write_string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_unicode_round_trips_without_losing_action_names() {
+        let v = parse(r#"{"\ud83c\udf0e":"Rig \ud83d\ude80"}"#).unwrap();
+        assert_eq!(v.get("🌎"), Some(&Json::s("Rig 🚀")));
+        for invalid in [
+            r#""\ud800""#,
+            r#""\ud800\u0020""#,
+            r#""\udc00""#,
+            "\"a\nb\"",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_json_and_both_writers_handle_nonfinite_results() {
+        for invalid in ["+1", "01", "1.", ".2", "1e", "1e999"] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(parse("-1.25e+2").unwrap(), Json::num(-125.0));
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(stringify(&Json::num(n)).trim(), "null");
+            assert_eq!(stringify_compact(&Json::num(n)), "null");
+        }
+    }
 
     #[test]
     fn roundtrip() {

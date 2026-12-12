@@ -721,26 +721,7 @@ pub fn parse_tri_mesh(v: &crate::json::Json, label: &str) -> Result<TriMesh, Str
     TriMesh::new(positions, triangles)
 }
 
-/// Parse a finite `[x, y, z]`.
-pub fn parse_point(v: &crate::json::Json, label: &str) -> Result<Vec3, String> {
-    let a = v
-        .as_arr()
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| format!("{label} must be an array of 3 numbers"))?;
-    let mut out = [0.0f32; 3];
-    for (i, x) in a.iter().enumerate() {
-        let n = x
-            .as_f64()
-            .ok_or_else(|| format!("{label}[{i}] must be a number"))?;
-        out[i] = n as f32;
-        if !out[i].is_finite() {
-            return Err(format!(
-                "{label}[{i}] must be finite and representable as f32"
-            ));
-        }
-    }
-    Ok(Vec3::new(out[0], out[1], out[2]))
-}
+pub use crate::mathx::parse_vec3 as parse_point;
 
 /// JSON adapter for the `inside-mesh` tool: winding numbers of query points.
 pub fn inside_mesh_json(args: &crate::json::Json) -> Result<crate::json::Json, String> {

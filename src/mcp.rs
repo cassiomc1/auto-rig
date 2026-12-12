@@ -11,11 +11,10 @@
 use crate::audit;
 use crate::export_profiles;
 use crate::facial;
-use crate::gltf::{
-    sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange, GlbValidationMode,
-};
+use crate::gltf::{validate_glb_bytes, write_skeleton, ActionRange, GlbValidationMode};
 use crate::json::{self, Json};
 use crate::kinematics;
+use crate::mathx::parse_vec3;
 use crate::mathx::Vec3;
 use crate::presets;
 use crate::psk;
@@ -26,7 +25,7 @@ use crate::skeleton;
 use crate::skeletonize;
 use crate::skin;
 use crate::skin_metrics;
-use crate::smart::{self, Marker};
+use crate::smart;
 use crate::spring;
 use std::io::{self, BufRead, Write};
 use std::process::Command;
@@ -45,26 +44,6 @@ fn vec3_json(v: Vec3) -> Json {
         Json::num(v.y as f64),
         Json::num(v.z as f64),
     ])
-}
-
-fn parse_vec3(v: &Json, field: &str) -> Result<Vec3, String> {
-    let arr = v
-        .as_arr()
-        .ok_or_else(|| format!("'{field}' must be an array [x, y, z]"))?;
-    if arr.len() != 3 {
-        return Err(format!("'{field}' must have 3 numeric components"));
-    }
-    Ok(Vec3::new(
-        arr[0]
-            .as_f64()
-            .ok_or_else(|| format!("'{field}[0]' must be a number"))? as f32,
-        arr[1]
-            .as_f64()
-            .ok_or_else(|| format!("'{field}[1]' must be a number"))? as f32,
-        arr[2]
-            .as_f64()
-            .ok_or_else(|| format!("'{field}[2]' must be a number"))? as f32,
-    ))
 }
 
 fn load_rig_from_args(args: &Json) -> Result<RigDef, String> {
@@ -1095,7 +1074,7 @@ pub fn tools_list() -> Json {
                     ("profile", prop_str("Export profile: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal (default: lampiao_gltf)")),
                     ("out_path", prop_str("Output .glb or .fbx file path")),
                     ("input_mesh", prop_str("Optional .glb/.gltf/.fbx/.obj mesh path to import and auto-bind (uses procedural character if omitted)")),
-                    ("spine_count", prop_int("Optional spine count 1..64 for human preset")),
+                    ("spine_count", prop_int("Human spine count 1..64, snapped to the nearest bundled Blender preset. The result reports the actual count")),
                     ("bake", prop_bool("Bake animation during export (default: false)")),
                     ("root_motion", prop_bool("Extract root motion onto armature object (default: false)")),
                     ("blender_bin", prop_str("Optional path to blender binary (default: 'blender' on PATH)")),
@@ -1328,11 +1307,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("character1");
             let rig = if preset == "human" {
-                if let Some(sc) = args.get("spine_count").and_then(|x| x.as_f64()) {
-                    presets::human_with_spine_count(char_name, (sc as usize).clamp(1, 64))
-                } else {
-                    presets::human(char_name)
-                }
+                presets::human_with_spine_count(char_name, spine_count(args)?)
             } else {
                 presets::by_name(preset, char_name)?
             };
@@ -1390,26 +1365,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("markers")
                 .and_then(|x| x.as_arr())
                 .ok_or("missing required array 'markers'")?;
-            let mut markers = Vec::with_capacity(arr.len());
-            for (i, item) in arr.iter().enumerate() {
-                let joint = item
-                    .get("joint")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| format!("markers[{i}] missing 'joint'"))?;
-                let pos = item
-                    .get("position")
-                    .ok_or_else(|| format!("markers[{i}] missing 'position'"))?;
-                let mut m = Marker::new(joint, parse_vec3(pos, "position")?);
-                if let Some(n) = item.get("normal") {
-                    m.normal = parse_vec3(n, "normal")?;
-                }
-                m.depth = item.get("depth").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                m.locked = item
-                    .get("locked")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                markers.push(m);
-            }
+            let mut markers = smart::parse_markers(arr)?;
             if mirror {
                 markers = smart::mirror_markers(&markers);
             }
@@ -1427,10 +1383,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("points")
                 .and_then(|x| x.as_arr())
                 .ok_or("missing required array 'points'")?;
-            let voxel = args
-                .get("voxel_size")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.008) as f32;
+            let voxel = voxel_size(args, 0.008)?;
             let origin = match args.get("origin") {
                 Some(v) => parse_vec3(v, "origin")?,
                 None => Vec3::new(0.0, 0.0, 0.0),
@@ -1590,7 +1543,17 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .and_then(|x| x.as_f64())
                 .ok_or("missing 'len2'")? as f32;
             let softness = args.get("softness").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-            let eff_target = kinematics::soft_ik_adjust(root, target, len1 + len2, softness);
+            if !(len1 > 0.0 && len2 > 0.0 && (len1 + len2).is_finite() && softness.is_finite()) {
+                return Err("IK requires positive finite lengths and finite softness".into());
+            }
+            let mut eff_target = kinematics::soft_ik_adjust(root, target, len1 + len2, softness);
+            // Unequal bones cannot fold closer than their length difference.
+            let delta = eff_target - root;
+            let min_reach = (len1 - len2).abs();
+            let distance = delta.length();
+            if distance > 0.0 && distance < min_reach {
+                eff_target = root + delta * (min_reach / distance);
+            }
             let joint = kinematics::two_bone_ik(root, pole, eff_target, len1, len2)
                 .ok_or("degenerate IK configuration")?;
             Ok(obj(vec![
@@ -1725,10 +1688,6 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
 
         "export_skeleton_glb" => {
             let rig = load_rig_from_args(args)?;
-            let errs = rig.validate();
-            if !errs.is_empty() {
-                return Err(format!("rig invalid: {}", errs.join("; ")));
-            }
             let pname = args
                 .get("profile")
                 .and_then(|x| x.as_str())
@@ -1738,39 +1697,21 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("out_path")
                 .and_then(|x| x.as_str())
                 .ok_or("missing required argument 'out_path'")?;
-            let glb = skeleton_glb(&rig, &profile);
-            std::fs::write(out_path, &glb)
-                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
-            let mut actions = Vec::new();
-            if let Some(arr) = args.get("actions").and_then(|x| x.as_arr()) {
-                for a in arr {
-                    if let Some(aname) = a.get("name").and_then(|x| x.as_str()) {
-                        actions.push(ActionRange {
-                            name: aname.to_string(),
-                            frame_start: a
-                                .get("frame_start")
-                                .and_then(|x| x.as_f64())
-                                .unwrap_or(0.0) as i64,
-                            frame_end: a.get("frame_end").and_then(|x| x.as_f64()).unwrap_or(0.0)
-                                as i64,
-                        });
-                    }
-                }
-            }
-            let file_name = out_path.rsplit('/').next().unwrap_or(out_path);
-            let manifest = sidecar_manifest(&rig, &profile, &actions, file_name);
-            let manifest_path = format!(
-                "{}.manifest.json",
-                out_path.strip_suffix(".glb").unwrap_or(out_path)
-            );
-            std::fs::write(&manifest_path, json::stringify(&manifest))
-                .map_err(|e| format!("cannot write '{manifest_path}': {e}"))?;
+            let actions = match args.get("actions") {
+                None => Vec::new(),
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .map(ActionRange::from_json)
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err("actions must be an array".into()),
+            };
+            let result = write_skeleton(&rig, &profile, &actions, out_path)?;
             Ok(obj(vec![
                 ("glb_path", Json::s(out_path)),
-                ("manifest_path", Json::s(&manifest_path)),
-                ("byte_length", Json::num(glb.len() as f64)),
+                ("manifest_path", Json::Str(result.manifest_path)),
+                ("byte_length", Json::num(result.byte_length as f64)),
                 ("profile", Json::s(&profile.name)),
-                ("manifest", manifest),
+                ("manifest", result.manifest),
             ]))
         }
 
@@ -2159,7 +2100,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             ),
         )])),
 
-        "blender_auto_rig_one_click" => run_blender_one_click(args),
+        "blender_auto_rig_one_click" | "blender_run_pipeline" => run_blender(name, args),
 
         "audit_rig" => {
             let rig = load_rig_from_args(args)?;
@@ -2225,10 +2166,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("points")
                 .and_then(|x| x.as_arr())
                 .ok_or("missing required array 'points'")?;
-            let voxel = args
-                .get("voxel_size")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.06) as f32;
+            let voxel = voxel_size(args, 0.06)?;
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
                 pts.push(parse_vec3(p, &format!("points[{i}]"))?);
@@ -2292,228 +2230,127 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             ]))
         }
 
-        "blender_run_pipeline" => run_blender_pipeline(args),
-
         other => Err(format!("unknown tool '{other}'")),
     }
 }
 
-fn run_blender_one_click(args: &Json) -> Result<Json, String> {
-    let input_mesh = args
-        .get("input_mesh")
-        .and_then(|x| x.as_str())
-        .ok_or("missing required argument 'input_mesh'")?;
-    let out_path = args
-        .get("out_path")
-        .and_then(|x| x.as_str())
-        .ok_or("missing required argument 'out_path'")?;
+fn voxel_size(args: &Json, default: f32) -> Result<f32, String> {
+    match args.get("voxel_size") {
+        None => Ok(default),
+        Some(Json::Num(n)) if (*n as f32).is_finite() && (*n as f32) > 0.0 => Ok(*n as f32),
+        _ => Err("voxel_size must be a positive finite number".into()),
+    }
+}
+
+fn spine_count(args: &Json) -> Result<usize, String> {
+    match args.get("spine_count") {
+        None => Ok(3),
+        Some(Json::Num(n)) if n.fract() == 0.0 && (1.0..=64.0).contains(n) => Ok(*n as usize),
+        _ => Err("spine_count must be an integer between 1 and 64".into()),
+    }
+}
+
+fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
+    let required_string = |key: &str| {
+        args.get(key)
+            .and_then(Json::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| format!("missing required argument '{key}'"))
+    };
+    required_string("out_path")?;
+    for key in ["input_mesh", "blender_bin", "profile", "preset"] {
+        if args.get(key).is_some() {
+            required_string(key)?;
+        }
+    }
     let profile = args
         .get("profile")
-        .and_then(|x| x.as_str())
+        .and_then(Json::as_str)
         .unwrap_or(export_profiles::DEFAULT_PROFILE);
-    let target_height = args
-        .get("target_height")
-        .and_then(|x| x.as_f64())
-        .unwrap_or(1.75);
+    export_profiles::builtin(profile)?;
+    if tool == "blender_run_pipeline" {
+        let preset = args.get("preset").and_then(Json::as_str).unwrap_or("human");
+        presets::by_name(preset, "character1")?;
+        spine_count(args)?;
+        for key in ["bake", "root_motion"] {
+            if args.get(key).is_some_and(|v| v.as_bool().is_none()) {
+                return Err(format!("{key} must be a boolean"));
+            }
+        }
+    } else {
+        required_string("input_mesh")?;
+        if let Some(height) = args.get("target_height") {
+            if !height
+                .as_f64()
+                .is_some_and(|n| (n as f32) > 0.0 && (n as f32).is_finite())
+            {
+                return Err("target_height must be a positive finite number".into());
+            }
+        }
+        if let Some(anims) = args.get("animations") {
+            if !anims
+                .as_arr()
+                .is_some_and(|a| a.iter().all(|v| v.as_str().is_some()))
+            {
+                return Err("animations must be a list of names".into());
+            }
+        }
+        for key in ["anticipation", "overshoot", "follow_through"] {
+            match args.get(key) {
+                None | Some(Json::Null) => {}
+                Some(Json::Num(v)) if (0.0..=1.0).contains(v) => {}
+                _ => return Err(format!("{key} must be a number between 0 and 1")),
+            }
+        }
+    }
+
     let blender_bin = args
         .get("blender_bin")
-        .and_then(|x| x.as_str())
+        .and_then(Json::as_str)
         .unwrap_or("blender");
-    let anims: Vec<String> = args
-        .get("animations")
-        .and_then(|x| x.as_arr())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    export_profiles::builtin(profile)?;
-    let blender_dir = find_blender_addon_dir().ok_or(
-        "could not locate 'blender/arp_host' directory relative to current working directory or binary",
+    let dir = find_blender_addon_dir().ok_or(
+        "could not locate 'blender/arp_host' relative to the working directory or executable",
     )?;
-    let anims_py = format!("{anims:?}");
-    let knob = |k: &str| -> Result<f64, String> {
-        match args.get(k) {
-            None | Some(Json::Null) => Ok(0.0),
-            Some(x) => match x.as_f64() {
-                Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
-                _ => Err(format!("{k} must be a number between 0 and 1")),
-            },
-        }
-    };
-    let (anticipation, overshoot, follow_through) = (
-        knob("anticipation")?,
-        knob("overshoot")?,
-        knob("follow_through")?,
-    );
-    let py = format!(
-        r#"import json, sys
-sys.path.insert(0, {blender_dir:?})
-import arp_host
-from arp_host import anim_library
-arp_host.register()
-res = anim_library.one_click_auto_rig(
-    {input_mesh:?}, {out_path:?}, profile={profile:?},
-    animations={anims_py} or None, target_height={target_height},
-    anticipation={anticipation:?}, overshoot={overshoot:?}, follow_through={follow_through:?}
-)
-print("ARP_ONE_CLICK_JSON:" + json.dumps(res))
-"#,
-    );
     let output = Command::new(blender_bin)
-        .args(["--background", "--factory-startup", "--python-expr", &py])
+        .args([
+            "--background",
+            "--factory-startup",
+            "--python-exit-code",
+            "1",
+            "--python",
+        ])
+        .arg(dir.join("arp_host/mcp_bridge.py"))
+        .args(["--", tool, &json::stringify_compact(args)])
         .output()
         .map_err(|e| format!("failed to launch '{blender_bin}': {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        if let Some(line) = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("ARP_MCP_RESULT:"))
+        {
+            return json::parse(line);
+        }
+    }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(format!("blender one-click failed:\n{stderr}\n{stdout}"));
-    }
-    if let Some(line) = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("ARP_ONE_CLICK_JSON:"))
-    {
-        return json::parse(line);
-    }
     Err(format!(
-        "blender one-click produced no JSON output:\n{stdout}"
+        "{tool} failed ({}):\n{stderr}\n{stdout}",
+        output.status
     ))
 }
 
-fn run_blender_pipeline(args: &Json) -> Result<Json, String> {
-    let preset = args
-        .get("preset")
-        .and_then(|x| x.as_str())
-        .unwrap_or("human");
-    let profile = args
-        .get("profile")
-        .and_then(|x| x.as_str())
-        .unwrap_or(export_profiles::DEFAULT_PROFILE);
-    let out_path = args
-        .get("out_path")
-        .and_then(|x| x.as_str())
-        .ok_or("missing required argument 'out_path'")?;
-    let input_mesh = args
-        .get("input_mesh")
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    let spine_count = args
-        .get("spine_count")
-        .and_then(|x| x.as_f64())
-        .map(|n| (n as usize).clamp(1, 64))
-        .unwrap_or(3);
-    let bake = args.get("bake").and_then(|x| x.as_bool()).unwrap_or(false);
-    let root_motion = args
-        .get("root_motion")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let blender_bin = args
-        .get("blender_bin")
-        .and_then(|x| x.as_str())
-        .unwrap_or("blender");
-
-    // Validate preset & profile upfront.
-    presets::by_name(preset, "character1")?;
-    let prof = export_profiles::builtin(profile)?;
-
-    // Locate the `blender/` directory relative to cwd or executable.
-    let blender_dir = find_blender_addon_dir().ok_or(
-        "could not locate 'blender/arp_host' directory relative to current working directory or binary",
-    )?;
-
-    let py = format!(
-        r#"import os, sys, bpy
-sys.path.insert(0, {blender_dir:?})
-import arp_host
-from arp_host import build, skin_ops, export_ops
-
-bpy.ops.wm.read_factory_settings(use_empty=True)
-preset = {preset:?}
-if preset == "human" and {spine_count} != 3:
-    arm = build.create_reference_armature(f"human_spine{{{spine_count}}}")
-else:
-    arm = build.create_reference_armature(preset)
-build.match_to_rig(arm)
-
-meshes = []
-inp = {input_mesh:?}
-if inp:
-    ext = os.path.splitext(inp)[1].lower()
-    before = set(bpy.data.objects)
-    if ext in (".glb", ".gltf"):
-        bpy.ops.import_scene.gltf(filepath=inp)
-    elif ext == ".fbx":
-        bpy.ops.import_scene.fbx(filepath=inp)
-    elif ext == ".obj":
-        bpy.ops.wm.obj_import(filepath=inp)
-    meshes = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
-else:
-    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.35, location=(0.0, 0.0, 1.0))
-    m = bpy.context.active_object
-    m.name = "character_mesh"
-    meshes = [m]
-
-if meshes:
-    skin_ops.bind_heat(arm, meshes)
-
-export_ops.export_character(
-    arm, meshes, {profile:?}, {rig_type:?}, {out_path:?},
-    bake={bake_py}, root_motion={rm_py}
-)
-print("ARP_MCP_BLENDER_OK")
-"#,
-        blender_dir = blender_dir,
-        preset = preset,
-        spine_count = spine_count,
-        input_mesh = input_mesh,
-        profile = profile,
-        rig_type = prof.rig_type,
-        out_path = out_path,
-        bake_py = if bake { "True" } else { "False" },
-        rm_py = if root_motion { "True" } else { "False" },
-    );
-
-    let output = Command::new(blender_bin)
-        .args(["--background", "--factory-startup", "--python-expr", &py])
-        .output()
-        .map_err(|e| {
-            format!(
-                "failed to launch '{blender_bin}': {e}. Install Blender 4.2+ or pass 'blender_bin'."
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if !output.status.success() || !stdout.contains("ARP_MCP_BLENDER_OK") {
-        return Err(format!(
-            "blender pipeline failed (status {:?}):\nstderr: {}\nstdout: {}",
-            output.status.code(),
-            stderr,
-            stdout
-        ));
-    }
-    Ok(obj(vec![
-        ("status", Json::s("ok")),
-        ("out_path", Json::s(out_path)),
-        ("preset", Json::s(preset)),
-        ("profile", Json::s(profile)),
-    ]))
-}
-
-fn find_blender_addon_dir() -> Option<String> {
+fn find_blender_addon_dir() -> Option<std::path::PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         let candidate = cwd.join("blender");
-        if candidate.join("arp_host").is_dir() {
-            return Some(candidate.to_string_lossy().to_string());
+        if candidate.join("arp_host/mcp_bridge.py").is_file() {
+            return Some(candidate);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
             let candidate = ancestor.join("blender");
-            if candidate.join("arp_host").is_dir() {
-                return Some(candidate.to_string_lossy().to_string());
+            if candidate.join("arp_host/mcp_bridge.py").is_file() {
+                return Some(candidate);
             }
         }
     }
@@ -2530,10 +2367,9 @@ pub fn handle_request(req: &Json) -> Option<Json> {
             return id.map(|i| json_rpc_error(i, -32600, "Invalid Request: missing 'method'"));
         }
     };
-    let params = req
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| Json::obj(vec![]));
+    // Mesh and animation arrays can be large. Borrow them throughout dispatch.
+    let empty = Json::obj(vec![]);
+    let params = req.get("params").unwrap_or(&empty);
 
     // Notifications (no id) must not produce a response.
     let id = id?;
@@ -2589,11 +2425,8 @@ pub fn handle_request(req: &Json) -> Option<Json> {
                 Some(n) => n,
                 None => return Some(json_rpc_error(id, -32602, "missing tool 'name'")),
             };
-            let targs = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| Json::obj(vec![]));
-            json_rpc_result(id, call_tool(tname, &targs))
+            let targs = params.get("arguments").unwrap_or(&empty);
+            json_rpc_result(id, call_tool(tname, targs))
         }
         "resources/list" => json_rpc_result(id, resources_list()),
         "resources/read" => {
@@ -2612,11 +2445,8 @@ pub fn handle_request(req: &Json) -> Option<Json> {
                 Some(n) => n,
                 None => return Some(json_rpc_error(id, -32602, "missing prompt 'name'")),
             };
-            let pargs = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| Json::obj(vec![]));
-            match get_prompt(pname, &pargs) {
+            let pargs = params.get("arguments").unwrap_or(&empty);
+            match get_prompt(pname, pargs) {
                 Ok(res) => json_rpc_result(id, res),
                 Err(e) => json_rpc_error(id, -32602, &e),
             }
@@ -2645,6 +2475,7 @@ pub fn run_stdio() -> io::Result<()> {
             continue;
         }
         // Support optional LSP-style Content-Length framing in addition to NDJSON.
+        let framed;
         let payload = if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
             let len: usize = rest.trim().parse().unwrap_or(0);
             // Consume remaining headers up to blank line.
@@ -2657,12 +2488,14 @@ pub fn run_stdio() -> io::Result<()> {
             }
             let mut buf = vec![0u8; len];
             io::Read::read_exact(&mut reader, &mut buf)?;
-            String::from_utf8_lossy(&buf).to_string()
+            framed = String::from_utf8(buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            framed.as_str()
         } else {
-            trimmed.to_string()
+            trimmed
         };
 
-        let response = match json::parse(&payload) {
+        let response = match json::parse(payload) {
             Ok(req) => handle_request(&req),
             Err(e) => Some(json_rpc_error(
                 Json::Null,
@@ -2691,6 +2524,45 @@ mod tests {
             ("method", Json::s(method)),
             ("params", params),
         ])
+    }
+
+    #[test]
+    fn mcp_rejects_invalid_geometry_before_invoking_the_host() {
+        for (tool, input) in [
+            (
+                "solve_smart_markers",
+                r#"{"markers":[{"joint":"elbow.l","position":[1,2,1e50]}]}"#,
+            ),
+            ("generate_preset", r#"{"preset":"human","spine_count":2.5}"#),
+            ("detect_fingers", r#"{"points":[],"voxel_size":0}"#),
+            (
+                "blender_run_pipeline",
+                r#"{"out_path":"unused.glb","spine_count":65}"#,
+            ),
+            (
+                "blender_run_pipeline",
+                r#"{"out_path":"unused.glb","input_mesh":""}"#,
+            ),
+            (
+                "blender_auto_rig_one_click",
+                r#"{"input_mesh":"mesh.obj","out_path":"unused.glb","target_height":-1}"#,
+            ),
+        ] {
+            assert!(
+                dispatch_tool(tool, &json::parse(input).unwrap()).is_err(),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_ik_target_respects_the_minimum_reach() {
+        let input =
+            json::parse(r#"{"root":[0,0,0],"pole":[0,1,0],"target":[0,0,0.1],"len1":2,"len2":1}"#)
+                .unwrap();
+        let out = dispatch_tool("solve_two_bone_ik", &input).unwrap();
+        assert_eq!(out.get("lower_length"), Some(&Json::num(1.0)));
+        assert_eq!(out.get("upper_length"), Some(&Json::num(2.0)));
     }
 
     #[test]
