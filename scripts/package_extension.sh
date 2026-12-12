@@ -6,18 +6,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/dist}"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+stage="$(mktemp -d "$OUT/.arp-package.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+host="$stage/arp_host"
+mkdir -p "$host/data"
+cp "$ROOT/blender/arp_host/"*.py "$ROOT/blender/arp_host/blender_manifest.toml" "$host/"
+# The hand-authored R15 remap is not part of gen-data.
+cp "$ROOT/blender/arp_host/data/remap_blocky_r15.json" "$host/data/"
 
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release --manifest-path "$ROOT/Cargo.toml"
-"$ROOT/target/release/arp-clone" gen-data "$ROOT/blender/arp_host/data"
+cargo build --release --locked --manifest-path "$ROOT/Cargo.toml"
+"$ROOT/target/release/arp-clone" gen-data "$host/data"
 
 if command -v blender >/dev/null 2>&1; then
   blender --command extension build \
-    --source-dir "$ROOT/blender/arp_host" \
-    --output-filepath "$OUT/arp_host.zip"
+    --source-dir "$host" \
+    --output-filepath "$stage/arp_host.zip"
+  blender --command extension validate "$stage/arp_host.zip"
 else
-  (cd "$ROOT/blender" && zip -r "$OUT/arp_host.zip" arp_host \
-    -x "*/__pycache__/*" "*/__pycache__")
-  echo "blender not on PATH; created plain zip at $OUT/arp_host.zip" >&2
+  # Blender expects the manifest at the root of the archive.
+  (cd "$host" && zip -qr "$stage/arp_host.zip" .)
 fi
+mv -f "$stage/arp_host.zip" "$OUT/arp_host.zip"
 echo "package written to $OUT/arp_host.zip"

@@ -65,6 +65,7 @@ def auto_orient_and_normalize_mesh(mesh_obj, target_height: float = 1.75,
     X/Y with feet at Z=0, remove stale modifiers, and decimate ultra-high-res
     meshes while preserving UVs and PBR textures.
     """
+    bpy.ops.object.select_all(action="DESELECT")
     bpy.context.view_layer.objects.active = mesh_obj
     mesh_obj.select_set(True)
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
@@ -108,7 +109,8 @@ def auto_orient_and_normalize_mesh(mesh_obj, target_height: float = 1.75,
         mesh_obj.modifiers.remove(mod)
 
     raw_verts = len(mesh_obj.data.vertices)
-    if max_verts > 0 and raw_verts > max_verts:
+    # Blender cannot apply a topology-changing modifier to a mesh with morphs.
+    if max_verts > 0 and raw_verts > max_verts and mesh_obj.data.shape_keys is None:
         dec = mesh_obj.modifiers.new("ARP_OptimizeHighRes", "DECIMATE")
         dec.ratio = max(0.01, float(max_verts) / float(raw_verts))
         bpy.ops.object.modifier_apply(modifier=dec.name)
@@ -644,13 +646,9 @@ def chain_animations(arm, presets: list[str], frames_per_clip: int = 45,
     return 1, end
 
 
-def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_gltf",
-                       animations: list[str] | None = None,
-                       target_height: float = 1.75, anticipation: float = 0.0,
-                       overshoot: float = 0.0, follow_through: float = 0.0) -> dict:
-    """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ.
-    The motion-craft knobs go to every chained animation (see `apply_animation_preset`)."""
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+def import_meshes(input_mesh: str) -> list:
+    """Import supported geometry and return only newly created mesh objects."""
+    before = set(bpy.data.objects)
     ext = os.path.splitext(input_mesh)[1].lower()
     if ext in (".glb", ".gltf"):
         bpy.ops.import_scene.gltf(filepath=input_mesh)
@@ -661,10 +659,41 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_g
     else:
         raise ValueError(f"unsupported mesh extension '{ext}'")
 
-    meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+    # The glTF importer can create hidden meshes for bone display shapes.
+    bpy.context.view_layer.update()
+    meshes = [o for o in bpy.context.visible_objects
+              if o not in before and o.type == "MESH" and len(o.data.vertices)]
     if not meshes:
-        raise RuntimeError("no mesh found in input file")
+        raise RuntimeError("no visible mesh with vertices found in input file")
+    return meshes
+
+
+def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_gltf",
+                       animations: list[str] | None = None,
+                       target_height: float = 1.75, anticipation: float = 0.0,
+                       overshoot: float = 0.0, follow_through: float = 0.0) -> dict:
+    """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ.
+    The motion-craft knobs go to every chained animation (see `apply_animation_preset`)."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    meshes = import_meshes(input_mesh)
     mesh = max(meshes, key=lambda o: len(o.data.vertices))
+    # Treat the imported parts as a single character. Preserve the world
+    # placement of clothing and accessories when detaching their old parents.
+    bpy.context.view_layer.update()
+    worlds = {part: part.matrix_world.copy() for part in meshes}
+    bpy.ops.object.select_all(action="DESELECT")
+    for part in meshes:
+        part.parent = None
+        part.matrix_world = worlds[part]
+        if part.data.users > 1:
+            part.data = part.data.copy()
+        part.select_set(True)
+    bpy.context.view_layer.objects.active = mesh
+    bpy.context.view_layer.update()
+    if len(meshes) > 1:
+        vertex_count = sum(len(part.data.vertices) for part in meshes)
+        if "FINISHED" not in bpy.ops.object.join() or len(mesh.data.vertices) != vertex_count:
+            raise RuntimeError("could not combine all input mesh parts")
     for o in list(bpy.data.objects):
         if o != mesh:
             bpy.data.objects.remove(o, do_unlink=True)

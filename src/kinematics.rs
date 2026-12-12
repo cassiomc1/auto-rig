@@ -48,7 +48,7 @@ pub fn soft_ik_adjust(root: Vec3, target: Vec3, max_length: f32, softness: f32) 
         return root;
     }
     let adjusted = soft_ik_distance(distance, max_length, softness);
-    root + delta.normalized() * adjusted
+    root + delta * (adjusted / distance)
 }
 
 /// Analytic two-bone IK joint position.
@@ -59,23 +59,28 @@ pub fn soft_ik_adjust(root: Vec3, target: Vec3, max_length: f32, softness: f32) 
 pub fn two_bone_ik(root: Vec3, pole: Vec3, target: Vec3, len1: f32, len2: f32) -> Option<Vec3> {
     let to_target = target - root;
     let raw_dist = to_target.length();
-    if raw_dist < 1e-8 || len1 <= 0.0 || len2 <= 0.0 {
+    if !raw_dist.is_finite()
+        || raw_dist < 1e-8
+        || !pole.is_finite()
+        || !len1.is_finite()
+        || !len2.is_finite()
+        || len1 <= 0.0
+        || len2 <= 0.0
+    {
         return None;
     }
-    let min_dist = (len1 - len2).abs() + 1e-5;
-    let max_dist = len1 + len2 - 1e-5;
-    let dist = raw_dist.clamp(min_dist, max_dist.max(min_dist));
-    let dir = to_target.normalized();
-    // Distance from root to the foot of the perpendicular along dir.
-    let a = (len1 * len1 - len2 * len2 + dist * dist) / (2.0 * dist);
-    let h_sq = (len1 * len1 - a * a).max(0.0);
-    let h = h_sq.sqrt();
-    let proj = root + dir * a;
-    // Bend direction: pole direction with its along-dir component removed.
-    let to_pole = pole - root;
-    let perp = to_pole - dir * to_pole.dot(dir);
-    let perp_dir = if perp.length() < 1e-6 {
-        // Fallback: any vector orthogonal to dir.
+    // The exact reachable interval also works for tiny chains. Keep the
+    // projection in f64 when the two lengths almost cancel.
+    let (upper, lower) = (f64::from(len1), f64::from(len2));
+    let dist = f64::from(raw_dist).clamp((upper - lower).abs(), upper + lower);
+    let dir = to_target * raw_dist.recip();
+    let a = ((upper - lower) * (upper + lower) + dist * dist) / (2.0 * dist);
+    let height = (upper * upper - a * a).max(0.0).sqrt();
+    // Cross twice to recover the in-plane bend direction without subtracting
+    // nearly equal projections when the pole is close to the target axis.
+    let normal = dir.cross(pole - root);
+    let normal_len = normal.length();
+    let bend = if normal_len < 1e-8 {
         let helper = if dir.z.abs() < 0.9 {
             Vec3::new(0.0, 0.0, 1.0)
         } else {
@@ -83,9 +88,10 @@ pub fn two_bone_ik(root: Vec3, pole: Vec3, target: Vec3, len1: f32, len2: f32) -
         };
         dir.cross(helper).normalized()
     } else {
-        perp.normalized()
+        (normal * normal_len.recip()).cross(dir)
     };
-    Some(proj + perp_dir * h)
+    let joint = root + dir * a as f32 + bend * height as f32;
+    joint.is_finite().then_some(joint)
 }
 
 /// Result of a fixed-root FABRIK solve; `error` is the final endpoint distance.
@@ -709,17 +715,31 @@ mod tests {
         let pole = Vec3::new(0.0, 1.0, 0.4);
         let joint = two_bone_ik(root, pole, target, 0.6, 0.6).unwrap();
         assert!(
-            (joint - root).length() - 0.6 < 1e-4,
+            ((joint - root).length() - 0.6).abs() < 1e-4,
             "len1 {}",
             (joint - root).length()
         );
         assert!(
-            (joint - target).length() - 0.6 < 1e-4,
+            ((joint - target).length() - 0.6).abs() < 1e-4,
             "len2 {}",
             (joint - target).length()
         );
         // Joint bends toward the pole (+Y side).
         assert!(joint.y > 0.1, "joint y={}", joint.y);
+    }
+
+    #[test]
+    fn short_reach_and_nearly_collinear_poles_keep_link_lengths() {
+        let root = Vec3::default();
+        let pole = Vec3::new(0.0, 1e-5, 0.4);
+        for d in [0.00002, 0.8, 1.2] {
+            let target = Vec3::new(0.0, 0.0, d);
+            let adjusted = soft_ik_adjust(root, target, 1.2, 0.0);
+            assert_eq!(adjusted, target);
+            let joint = two_bone_ik(root, pole, adjusted, 0.6, 0.6).unwrap();
+            assert!((joint.length() - 0.6).abs() < 1e-6);
+            assert!(((joint - target).length() - 0.6).abs() < 1e-6);
+        }
     }
 
     #[test]

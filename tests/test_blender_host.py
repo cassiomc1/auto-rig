@@ -595,6 +595,34 @@ def main():
     check(len(skinned) >= 10, f"vertices weighted to {len(skinned)} deform bones (>= 10)")
     check(max_per_vertex <= 4, f"max influences per vertex <= 4 ({max_per_vertex})")
 
+    # Distances below 1 are deliberately different from the nearest vertex index.
+    def point_mesh(name, xs):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata([(x, 0, 0) for x in xs], [], [])
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(obj)
+        return obj
+
+    source = point_mesh("weight_source", [0, 1])
+    target = point_mesh("weight_target", [0.98, 0.01])
+    try:
+        left, right = sorted(deform_names)[:2]
+        source.vertex_groups.new(name=left).add([0], 0.0002, "REPLACE")
+        source.vertex_groups.new(name=right).add([1], 0.6, "REPLACE")
+        mask = target.vertex_groups.new(name="paint_mask")
+        mask.add([0, 1], 0.95, "REPLACE")
+        skin_ops.transfer_weights_nearest(source, target, arm=arm)
+        skin_ops.post_process_weights([target], max_influences=1, arm=arm)
+        check(target.vertex_groups[right].weight(0) == 1.0 and target.vertex_groups[left].weight(1) == 1.0,
+              "nearest transfer follows source indices and normalizes tiny weights")
+        check(all(abs(mask.weight(i) - 0.95) < 1e-6 for i in (0, 1)),
+              "custom paint masks survive transfer and do not consume a bone influence")
+    finally:
+        for obj in (source, target):
+            data = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(data)
+
     # --- Exports --------------------------------------------------------------
     for profile, filename, magic in (
         # Deprecated alias (DuMalEngine is discontinued): still resolves to lampiao_gltf.
@@ -759,6 +787,14 @@ def main():
     check(marker is not None and marker.get("arp_joint") == "elbow.l", "smart marker placed")
     mirrored = build.mirror_markers(arm)
     check(any(m.get("arp_joint") == "elbow.r" for m in mirrored), "smart markers mirrored to .r")
+    right = next(m for m in mirrored if m["arp_joint"] == "elbow.r")
+    right["arp_locked"] = True
+    original = right.location.copy()
+    marker.location.y += 0.1
+    build.mirror_markers(arm)
+    check((right.location - original).length < 1e-6, "mirroring preserves locked markers")
+    marker.location.y -= 0.1
+    right["arp_locked"] = False
     tail_before = arm.data.bones["arm_ref.l"].tail_local.copy()
     build.solve_from_markers(arm)
     tail_after = arm.data.bones["arm_ref.l"].tail_local.copy()
