@@ -642,12 +642,12 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "check_delivery",
-            "Export round trip: read an exported .glb back against its sidecar manifest and animation contract (found next to it as <out>.manifest.json / <out>.animation-contract.json, or named). Checks mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to the manifest's, every promised clip present, and SOCKET_<role>[.L|.R] attachment nodes: naming, joint parent, place and facing (Blender local +Y forward, +Z up).",
+            "Export round trip: read an exported .glb back against its sidecar manifest and animation contract (found next to it as <out>.manifest.json / <out>.animation-contract.json, or named). Checks mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to the manifest's, promised clips, contract event times and speeds, and SOCKET_<role>[.L|.R] attachment nodes: naming, joint parent, place and facing (Blender local +Y forward, +Z up).",
             schema_obj(
                 vec![
                     ("glb_path", prop_str("Exported .glb")),
                     ("manifest", prop_str("Manifest JSON (default: <out>.manifest.json next to the GLB)")),
-                    ("contract", prop_str("Animation contract JSON (default: the manifest's, or <out>.animation-contract.json)")),
+                    ("contract", prop_str("Animation contract JSON. Overrides the path relative to the manifest, or <out>.animation-contract.json when no path is declared")),
                     ("height", prop_num("Expected height in metres (default: the manifest's)")),
                     ("out_path", prop_str("Optional path to write the report")),
                 ],

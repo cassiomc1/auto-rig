@@ -73,14 +73,24 @@ impl Similarity {
         let c = ((r[0][0] + r[1][1] + r[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
         let axis = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
         let n = dot(axis, axis).sqrt();
-        (
-            c.acos().to_degrees(),
-            if n > 1e-12 {
-                scale(axis, 1.0 / n)
-            } else {
-                [0.0, 0.0, 1.0]
-            },
-        )
+        let angle = (0.5 * n).atan2(c).to_degrees();
+        if n > 1e-10 {
+            return (angle, scale(axis, 1.0 / n));
+        }
+        if c < 0.0 {
+            // At 180 degrees the skew part vanishes. R + I = 2 axis axis^T,
+            // so its longest column is a stable representative of the axis.
+            let mut a = [0.0; 3];
+            for (i, row) in r.iter().enumerate() {
+                let mut candidate = *row;
+                candidate[i] += 1.0;
+                if dot(candidate, candidate) > dot(a, a) {
+                    a = candidate;
+                }
+            }
+            return (angle, scale(a, 1.0 / dot(a, a).sqrt()));
+        }
+        (angle, [0.0, 0.0, 1.0])
     }
 }
 
@@ -130,7 +140,6 @@ fn top_eigenvector(mut a: [[f64; 4]; 4]) -> [f64; 4] {
     [v[0][k], v[1][k], v[2][k], v[3][k]]
 }
 
-/// Least-squares similarity taking `src[i]` onto `dst[i]` (weights `w`). `yaw_only` limits the rotation to +Z.
 /// Which rotations a similarity may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotation {
@@ -140,6 +149,7 @@ pub enum Rotation {
     Yaw,
 }
 
+/// Least-squares similarity taking `src[i]` onto `dst[i]` with weights `w`.
 pub fn umeyama(src: &[V], dst: &[V], w: &[f64], rotation: Rotation) -> Similarity {
     let yaw_only = rotation == Rotation::Yaw;
     let wsum: f64 = w.iter().sum::<f64>().max(1e-12);
@@ -291,6 +301,9 @@ pub fn fit(
             }
         }
     }
+    if joints.len() < 3 {
+        return Err("template fit needs at least 3 distinct template joints".into());
+    }
     // landmark pairs
     let mut lm_src = Vec::new();
     let mut lm_dst = Vec::new();
@@ -330,7 +343,10 @@ pub fn fit(
                 b[k] = b[k].max(p[k]);
             }
         }
-        let s = ((b[2] - a[2]) / height).max(1e-6);
+        if b[2] <= a[2] {
+            return Err("template fit needs a positive height or at least 3 landmarks".into());
+        }
+        let s = (b[2] - a[2]) / height;
         let c_t = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]];
         let c_m = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, a[2]];
         Similarity {
@@ -434,21 +450,26 @@ pub fn fit(
 /// voxel?, free?, iterations?}` → `{rig, fit}`. Without `targets` the mesh's curve skeleton is extracted (voxel
 /// default: 3% of the mesh height).
 pub fn fit_json(args: &Json) -> Result<Json, String> {
+    let point = |v: &Json, label: &str| -> Result<V, String> {
+        let coords = v
+            .as_arr()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| format!("{label} must be [x,y,z]"))?;
+        let mut p = [0.0; 3];
+        for (i, coord) in coords.iter().enumerate() {
+            p[i] = coord
+                .as_f64()
+                .filter(|n| (*n as f32).is_finite())
+                .ok_or_else(|| format!("{label}[{i}] must be a finite coordinate"))?;
+        }
+        Ok(p)
+    };
     let pts = |v: &Json, what: &str| -> Result<Vec<V>, String> {
         v.as_arr()
             .ok_or(format!("{what} must be [[x,y,z],...]"))?
             .iter()
-            .map(|p| {
-                let a = p
-                    .as_arr()
-                    .filter(|a| a.len() == 3)
-                    .ok_or(format!("{what}: a point is [x,y,z]"))?;
-                Ok([
-                    a[0].as_f64().unwrap_or(0.0),
-                    a[1].as_f64().unwrap_or(0.0),
-                    a[2].as_f64().unwrap_or(0.0),
-                ])
-            })
+            .enumerate()
+            .map(|(i, p)| point(p, &format!("{what}[{i}]")))
             .collect()
     };
     let points = match args.get("points") {
@@ -470,7 +491,12 @@ pub fn fit_json(args: &Json) -> Result<Json, String> {
                 });
             let voxel = args
                 .get("voxel")
-                .and_then(Json::as_f64)
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|n| (*n as f32).is_finite() && *n > 0.0)
+                        .ok_or("voxel must be a positive, finite number")
+                })
+                .transpose()?
                 .unwrap_or(0.03 * (hi - lo).max(1e-3));
             let surf: Vec<Vec3> = points
                 .iter()
@@ -486,8 +512,7 @@ pub fn fit_json(args: &Json) -> Result<Json, String> {
     let mut landmarks = Vec::new();
     if let Some(l) = args.get("landmarks") {
         for (k, v) in l.as_obj().ok_or("landmarks must be {bone: [x,y,z]}")? {
-            let p = pts(&Json::Arr(vec![v.clone()]), "landmarks")?;
-            landmarks.push((k.clone(), p[0]));
+            landmarks.push((k.clone(), point(v, &format!("landmarks.{k}"))?));
         }
     }
     let opts = FitOpts {
@@ -517,6 +542,31 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn free_half_turn_preserves_the_axis_in_the_report() {
+        let sim = Similarity {
+            r: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            ..Similarity::IDENTITY
+        };
+        let (deg, axis) = sim.angle_axis();
+        assert!((deg - 180.0).abs() < 1e-8);
+        assert!(dist2(axis, scale([1.0, 1.0, 0.0], 0.5_f64.sqrt())) < 1e-12);
+    }
+
+    #[test]
+    fn invalid_points_and_zero_height_do_not_generate_a_rig() {
+        for input in [
+            r#"{"targets":[[0,0,0],[1,0,null],[0,0,2]]}"#,
+            r#"{"targets":[[0,0,0],[1,0,0],[0,1,0]]}"#,
+            r#"{"targets":[[0,0,0],[1,0,0],[0,0,2]],"landmarks":{"head_ref.x":[0,"y",1]}}"#,
+        ] {
+            assert!(
+                fit_json(&crate::json::parse(input).unwrap()).is_err(),
+                "{input}"
+            );
+        }
     }
 
     #[test]

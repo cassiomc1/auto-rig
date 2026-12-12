@@ -300,11 +300,18 @@ The Blender host's export does the same for a character and adds what a game
 needs from it: the mesh `height` and bounds, the axis conventions, and the
 attachment sockets — empties named `SOCKET_<role>` (`SOCKET_hand.R`,
 `SOCKET_weapon_tip`, …) parented to the armature or a bone, local +Y forward
-and +Z up, exported as nodes under their bone. A baked export also writes
-`<out>.animation-contract.json`: the clip's `loop` flag (action property
-`loop`, or a `_loop` name suffix), its `speed_mps` property and its pose
-markers as events in seconds. `check-delivery out.glb` reads the export back
-against both files.
+and +Z up, exported as nodes under their bone. A baked glTF export contains
+one clip named after the source action (`baked` if there is no action).
+The host writes its `loop` flag, `speed_mps` and pose markers to
+`<out>.animation-contract.json`. Marker times are seconds from the start
+of the bake. The action's `loop` property overrides the `_loop` name suffix.
+
+`check-delivery out.glb` checks both sidecars, including event times and
+speeds. A contract named by the manifest must exist. Relative paths resolve
+from the manifest's directory. Use `--contract` to override that path.
+A bare contract name such as `Walk` applies to every matching rig, with
+an exact entry such as `Hero|Walk` taking precedence for that rig.
+An explicit `loop: false` makes a state a one-shot even if it has a speed.
 
 ### Animation auditing, FABRIK, and surface-geodesic binding
 
