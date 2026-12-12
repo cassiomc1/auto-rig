@@ -60,7 +60,7 @@ args = ["mcp"]
 
 ## 3. Capabilities exposed
 
-### Tools (40)
+### Tools (46)
 
 | Tool | Description |
 |---|---|
@@ -77,7 +77,7 @@ args = ["mcp"]
 | `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). |
 | `analyze_quickrig` | Analyze an external skeleton for Quick Rig conversion (mapped bones, limbs, orphans, twist scheme). |
 | `get_export_profile` | Inspect an export profile (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`) and preview bone renames. |
-| `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton + `.manifest.json` sidecar. |
+| `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton and `.manifest.json` sidecar. Each action needs a nonempty `name` and integer frames with `frame_start <= frame_end`. Invalid ranges fail before writing either file. |
 | `validate_glb` | Structurally validate any `.glb` file (header, chunks, JSON, bufferView/accessor bounds, skins, leaked `c_*`/`*_ref`/`mch_*` bones, optional `strict_lampiao` LINEAR check); with `clips`/`bones`/`min_rot_bones`, also a clip contract (required clips and joints, and moving rotations per clip); `moving_groups` (`[{name, joints}]`) and `quadruped: true` (one group per leg, found from the joint names) require each group to rotate in every required clip. |
 | `repair_loop` | Close loop seams of named clips in a `.glb` (spread the end-to-start difference over the last `fraction`, default 0.12; skips channels with fewer than 3 keys in that window; `translation`: `keep`, `blend` or `keep-travel`, which keeps the travel along the clip's horizontal velocity and closes the vertical bob and sideways drift; `up` sets the up axis, default `[0, 1, 0]`). Writes `out_path`; reports the seam before repair, `channels_seam_over_step` and `channels_not_a_cycle`, with a warning per channel. |
 | `step_clips` | Re-time named clips of a `.glb` on twos (`every`, default 2) or threes: each key takes the pose of the last hold boundary (`fps` counts the frames, default the clip's median key spacing) and the samplers become `STEP`. Key times are kept and a closed loop stays closed (its last key keeps the start pose); nodes in `keep_smooth`, constant channels and `CUBICSPLINE` samplers are left as they were, and keys sparser than one frame are reported. Only rotation, translation and scale channels step (morph `weights` are left as they were). Writes `out_path`; reports `channels_stepped`, `channels_constant`, `loops_kept_closed`, `poses_held` per clip. |
@@ -110,6 +110,20 @@ args = ["mcp"]
 | `simulate_spring_chain` | Spring-bone chain with sphere/capsule colliders (static or per-frame), pre-roll, and loop seam blending; returns per-frame positions, contacts, and residual penetration. |
 | `export_skeleton_psk` | Write an Unreal ActorX `.psk` (UE5 mannequin names, ×100) from a rig, with an optional bound mesh and a rest-pose `.psa`. |
 | `validate_psk` | Parse a `.psk`/`.psa` and report chunks, bones, mesh counts, or sequences. |
+
+### Running the Blender tools
+
+Use `blender` on PATH or set `blender_bin` to the executable path. Start the MCP server
+from the repository root or use a binary built inside this checkout so it can find
+`blender/arp_host/mcp_bridge.py`. Installing the CLI alone does not install the Blender host.
+
+`blender_run_pipeline` uses a procedural test mesh only when you omit `input_mesh`.
+Both tools accept GLB, glTF, FBX and OBJ files. An unsupported format or a file without
+visible mesh geometry fails the call. The one-click tool joins all visible mesh parts into
+one character before fitting. Export just the character and its clothing from your scene.
+For human rigs the Blender pipeline selects the nearest bundled spine
+count, choosing the smaller number on ties, and returns the actual `spine_count`. For
+example, requesting 7 returns 6. The Rust `generate_preset` tool supports every count from 1 to 64.
 
 ### Resources (20)
 

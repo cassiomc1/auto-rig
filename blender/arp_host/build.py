@@ -1312,11 +1312,15 @@ def add_marker(arm, joint: str, world_point=None, depth: float = 0.08, locked: b
         center = location - normal * (float(depth) * 0.5)
     else:
         center = point
-    name = f"marker_{joint}"
-    existing = bpy.data.objects.get(name)
-    if existing is not None:
-        bpy.data.objects.remove(existing, do_unlink=True)
-    obj = bpy.data.objects.new(name, None)
+    return _place_marker(arm, joint, center, depth, locked)
+
+
+def _place_marker(arm, joint, center, depth, locked):
+    # Marker names can collide across characters or with unrelated scene objects.
+    obj = next((m for m in list_markers(arm) if m["arp_joint"] == joint), None)
+    if obj is None:
+        obj = bpy.data.objects.new(f"marker_{joint}", None)
+        _marker_collection().objects.link(obj)
     obj.empty_display_type = "SPHERE"
     obj.empty_display_size = 0.035
     obj.hide_render = True
@@ -1325,7 +1329,6 @@ def add_marker(arm, joint: str, world_point=None, depth: float = 0.08, locked: b
     obj["arp_depth"] = float(depth)
     obj["arp_locked"] = bool(locked)
     obj["arp_arm"] = arm.name
-    _marker_collection().objects.link(obj)
     return obj
 
 
@@ -1341,21 +1344,28 @@ def list_markers(arm=None):
 def mirror_markers(arm):
     created = []
     arm_inv = arm.matrix_world.inverted()
-    for marker in list_markers(arm):
-        joint = marker["arp_joint"]
-        if not joint.endswith(".l"):
+    markers = {m["arp_joint"]: m for m in list_markers(arm)}
+    for joint, marker in markers.items():
+        bone, sep, endpoint = joint.partition("#")
+        if not bone.endswith(".l"):
+            continue
+        mirrored_joint = bone[:-2] + ".r" + sep + endpoint
+        existing = markers.get(mirrored_joint)
+        if existing is not None and existing.get("arp_locked", False):
             continue
         local = arm_inv @ marker.location
-        mirrored_joint = joint[:-2] + ".r"
         world = arm.matrix_world @ Vector((-local.x, local.y, local.z))
-        created.append(add_marker(arm, mirrored_joint, world, float(marker.get("arp_depth", 0.08)), bool(marker.get("arp_locked", False))))
+        # The original location already includes the depth adjustment.
+        created.append(_place_marker(arm, mirrored_joint, world, marker.get("arp_depth", 0.08),
+                                     marker.get("arp_locked", False)))
     return created
 
 
 def solve_from_markers(arm) -> int:
     drives = {}
     arm_inv = arm.matrix_world.inverted()
-    for marker in list_markers(arm):
+    # Locked markers take precedence when aliases drive the same endpoint.
+    for marker in sorted(list_markers(arm), key=lambda m: (bool(m.get("arp_locked")), "#" in m["arp_joint"])):
         local = arm_inv @ marker.location
         for bone_name, is_tail in _smart_endpoints(marker["arp_joint"]):
             drives[(bone_name, is_tail)] = local
@@ -1394,7 +1404,7 @@ def _voxel_fingers(points, voxel_size: float, origin: Vector):
     keys = set(cells)
     visited = set()
     components = []
-    for start in keys:
+    for start in sorted(keys):
         if start in visited:
             continue
         queue = deque([start])

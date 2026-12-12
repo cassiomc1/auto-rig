@@ -59,6 +59,77 @@ fn run_json_cli(
 }
 
 #[test]
+fn cli_rejects_invalid_geometry_and_option_typos() {
+    for (command, input) in [
+        ("solve", r#"[{"joint":"elbow.l","position":[1,"x",0]}]"#),
+        ("skeletonize", "[[0,0,1e50]]"),
+        ("foot-lock", "[[0,null,1]]"),
+    ] {
+        let (ok, _, stderr) = run_json_cli(command, input, None).unwrap();
+        assert!(!ok && stderr.contains("must be"), "{command}: {stderr}");
+    }
+    for options in [
+        vec!["preset", "human", "--spine-count", "0"],
+        vec!["preset", "human", "--name", "--out"],
+        vec!["list", "--ouut"],
+        vec!["list", "--out"],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arp-clone"))
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn invalid_action_ranges_leave_existing_export_untouched() {
+    use arp_clone::{json, mcp};
+    let dir = std::env::temp_dir().join(format!("arpc-range-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("hero.GLB");
+    let rig = dir.join("rig.json");
+    std::fs::write(&rig, presets::human("hero").to_json_string()).unwrap();
+    std::fs::write(&path, b"original").unwrap();
+    let export = |range: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_arp-clone"))
+            .arg("export-skeleton")
+            .arg(&rig)
+            .arg("--out")
+            .arg(&path)
+            .arg("--action")
+            .arg(range)
+            .output()
+            .unwrap()
+    };
+    for range in ["Walk:bad:10", ":0:4", "Walk:9:2"] {
+        assert!(!export(range).status.success());
+    }
+    let args = json::Json::obj(vec![
+        ("preset".into(), json::Json::s("human")),
+        ("out_path".into(), json::Json::s(path.to_str().unwrap())),
+        (
+            "actions".into(),
+            json::parse(r#"[{"name":"Walk","frame_start":0.5,"frame_end":10}]"#).unwrap(),
+        ),
+    ]);
+    assert_eq!(
+        mcp::call_tool("export_skeleton_glb", &args).get("isError"),
+        Some(&json::Json::Bool(true))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert!(export("Rig:Walk:-1:10").status.success());
+    let manifest = dir.join("hero.manifest.json");
+    let doc = json::parse(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let action = &doc.get("actions").unwrap().as_arr().unwrap()[0];
+    assert_eq!(action.get("name"), Some(&json::Json::s("Rig:Walk")));
+    for file in [path, rig, manifest] {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn headless_features_cli_success_and_file_output() {
     for (command, input) in [
         ("audit-animation", ANIMATION_INPUT),

@@ -34,31 +34,33 @@ def bind_heat(arm, mesh_objects) -> None:
     bpy.ops.object.parent_set(type="ARMATURE_AUTO", keep_transform=True)
 
 
-def post_process_weights(mesh_objects, max_influences: int = 4, threshold: float = 0.001) -> None:
+def post_process_weights(mesh_objects, max_influences: int = 4, threshold: float = 0.001, *, arm=None) -> None:
     """Clean -> limit -> normalize weights on meshes (pure Python port of
-    the Rust `skin` finalization)."""
+    the Rust `skin` finalization). Masks and other non-deform groups on a
+    bound mesh do not count towards the limit and retain their values."""
     for obj in mesh_objects:
         if obj.type != "MESH":
             continue
         mesh = obj.data
         group_names = [g.name for g in obj.vertex_groups]
+        rig = arm or obj.find_armature()
+        deform = _deform_group_names(rig) if rig else None
         for vertex in mesh.vertices:
             weights = {}
             original_groups = []
             for entry in vertex.groups:
                 name = group_names[entry.group]
+                if deform is not None and name not in deform:
+                    continue
                 original_groups.append(name)
                 weights[name] = weights.get(name, 0.0) + entry.weight
-            # Clean tiny influences.
-            weights = {n: w for n, w in weights.items() if w >= threshold}
-            if not weights:
+            ranked = sorted(((n, w) for n, w in weights.items() if w > 0.0),
+                            key=lambda kv: kv[1], reverse=True)
+            if not ranked:
                 continue
-            # Limit to the strongest influences and normalize.
-            ranked = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)
-            ranked = ranked[: max(1, int(max_influences))]
+            # Match Rust clean(): never discard the last positive influence.
+            ranked = [(n, w) for n, w in ranked[:max(1, int(max_influences))] if w >= threshold] or ranked[:1]
             total = sum(w for _, w in ranked)
-            if total <= 1e-8:
-                continue
             final = {n: w / total for n, w in ranked}
             for name in original_groups:
                 group = obj.vertex_groups.get(name)
@@ -92,7 +94,7 @@ def _scale_mesh_data(mesh_obj, factor: float) -> None:
     mesh_obj.data.update()
 
 
-def transfer_weights_nearest(source_obj, target_obj) -> None:
+def transfer_weights_nearest(source_obj, target_obj, *, arm=None) -> None:
     """Copy weights from the nearest source vertex (KD-tree, local space)."""
     from mathutils.kdtree import KDTree
 
@@ -104,20 +106,24 @@ def transfer_weights_nearest(source_obj, target_obj) -> None:
         tree.insert(vertex.co, vertex.index)
     tree.balance()
     source_groups = [g.name for g in source_obj.vertex_groups]
-    target_group_map = {g.name: g for g in target_obj.vertex_groups}
+    deform = _deform_group_names(arm) if arm else set(source_groups)
+    target_group_map = {g.name: g for g in target_obj.vertex_groups if g.name in deform}
     for gname in source_groups:
+        if gname not in deform:
+            continue
         if gname not in target_group_map:
             target_group_map[gname] = target_obj.vertex_groups.new(name=gname)
-    # Clear existing weights on target before transferring.
+    # Clear only the transferred groups, preserving custom masks.
     all_target_indices = [v.index for v in target_obj.data.vertices]
     for group in target_group_map.values():
         group.remove(all_target_indices)
     per_source = []
     for vertex in source_verts:
-        per_source.append([(source_groups[g.group], g.weight) for g in vertex.groups if g.weight > 0.0])
+        per_source.append([(source_groups[g.group], g.weight) for g in vertex.groups
+                           if g.weight > 0.0 and source_groups[g.group] in deform])
     for vertex in target_obj.data.vertices:
-        _dist, _co, index = tree.find(vertex.co)
-        for gname, weight in per_source[int(index)]:
+        _co, index, _distance = tree.find(vertex.co)
+        for gname, weight in per_source[index]:
             target_group_map[gname].add([vertex.index], weight, "REPLACE")
 
 
@@ -140,17 +146,25 @@ def bind_heat_extended(arm, mesh_objects, split_parts: bool = False,
             ratio = max(0.01, float(optimize_threshold) / len(mesh_obj.data.vertices))
             copy_obj = mesh_obj.copy()
             copy_obj.data = mesh_obj.data.copy()
-            bpy.context.scene.collection.objects.link(copy_obj)
-            bpy.context.view_layer.objects.active = copy_obj
-            if copy_obj.data.shape_keys is not None:
-                copy_obj.shape_key_clear()
-            decimate = copy_obj.modifiers.new("ARP_OptimizeDecimate", "DECIMATE")
-            decimate.ratio = ratio
-            bpy.ops.object.modifier_apply(modifier=decimate.name)
-            _bind_one(arm, [copy_obj], scale_fix=scale_fix)
-            transfer_weights_nearest(copy_obj, mesh_obj)
+            try:
+                bpy.context.scene.collection.objects.link(copy_obj)
+                bpy.context.view_layer.objects.active = copy_obj
+                if copy_obj.data.shape_keys is not None:
+                    copy_obj.shape_key_clear()
+                decimate = copy_obj.modifiers.new("ARP_OptimizeDecimate", "DECIMATE")
+                decimate.ratio = ratio
+                bpy.ops.object.modifier_apply(modifier=decimate.name)
+                _bind_one(arm, [copy_obj], scale_fix=scale_fix)
+                transfer_weights_nearest(copy_obj, mesh_obj, arm=arm)
+            finally:
+                data = copy_obj.data
+                bpy.data.objects.remove(copy_obj, do_unlink=True)
+                if data.users == 0:
+                    bpy.data.meshes.remove(data)
             # Parent + ensure Armature modifier targets `arm` (handles meshes with stale modifiers).
+            world = mesh_obj.matrix_world.copy()
             mesh_obj.parent = arm
+            mesh_obj.matrix_world = world
             arm_mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
             if arm_mods:
                 arm_mods[0].object = arm
@@ -161,7 +175,6 @@ def bind_heat_extended(arm, mesh_objects, split_parts: bool = False,
                 modifier = mesh_obj.modifiers.new("Armature", "ARMATURE")
                 modifier.object = arm
                 modifier.use_deform_preserve_volume = False
-            bpy.data.objects.remove(copy_obj, do_unlink=True)
             results.append(mesh_obj)
             continue
         if split_parts:
@@ -179,7 +192,7 @@ def bind_heat_extended(arm, mesh_objects, split_parts: bool = False,
             continue
         _bind_one(arm, [mesh_obj], scale_fix=scale_fix)
         results.append(mesh_obj)
-    post_process_weights(results, max_influences=4)
+    post_process_weights(results, max_influences=4, arm=arm)
     return results
 
 
@@ -397,8 +410,10 @@ def _solve_capsule_diffusion_weights(
         sums = top_vals.sum(axis=1, keepdims=True)
     top_vals /= sums
 
-    # 5. Write vertex groups cleanly (drop any stale pre-existing rig groups).
-    mesh_obj.vertex_groups.clear()
+    # 5. Replace rig influences without losing masks used by other modifiers.
+    for group in list(mesh_obj.vertex_groups):
+        if group.name in arm.data.bones:
+            mesh_obj.vertex_groups.remove(group)
     vg_list = [mesh_obj.vertex_groups.new(name=name) for name, _, _, _ in bones_seg]
     for i in range(n_verts):
         for slot in range(k):
@@ -445,7 +460,9 @@ def bind_voxel(arm, mesh_objects, voxel_size: float = 0.015,
                 max_influences=max_influences,
             )
 
+            world = mesh_obj.matrix_world.copy()
             mesh_obj.parent = arm
+            mesh_obj.matrix_world = world
             arm_mods = [m for m in mesh_obj.modifiers if m.type == "ARMATURE"]
             if arm_mods:
                 arm_mods[0].object = arm
@@ -462,7 +479,7 @@ def bind_voxel(arm, mesh_objects, voxel_size: float = 0.015,
             if b is not None:
                 b.use_deform = was
 
-    post_process_weights(meshes, max_influences=max_influences)
+    post_process_weights(meshes, max_influences=max_influences, arm=arm)
     return meshes
 
 

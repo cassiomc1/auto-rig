@@ -123,6 +123,9 @@ impl RigDef {
         }
         let mut indices: HashMap<&str, usize> = HashMap::new();
         for (i, b) in self.bones.iter().enumerate() {
+            if b.name.trim().is_empty() {
+                errors.push(format!("reference bone {i} needs a name"));
+            }
             if indices.insert(b.name.as_str(), i).is_some() {
                 errors.push(format!("duplicate reference bone '{}'", b.name));
             }
@@ -290,47 +293,40 @@ impl RigDef {
                 .unwrap_or("")
                 .to_string()
         };
-        let parse_vec3 = |j: Option<&Json>, field: &str, bone_name: &str| -> Result<Vec3, String> {
-            let arr = j
-                .and_then(|x| x.as_arr())
-                .ok_or_else(|| format!("bone '{bone_name}' field '{field}' must be [x,y,z]"))?;
-            if arr.len() != 3 {
-                return Err(format!(
-                    "bone '{bone_name}' field '{field}' must have 3 components"
-                ));
-            }
-            let mut c = [0.0f32; 3];
-            for i in 0..3 {
-                c[i] = arr[i].as_f64().ok_or_else(|| {
-                    format!("bone '{bone_name}' field '{field}' component {i} not a number")
-                })? as f32;
-            }
-            Ok(Vec3::new(c[0], c[1], c[2]))
+        let parse_vec3 = |j: Option<&Json>, field: &str, bone_name: &str| {
+            mathx::parse_vec3(
+                j.unwrap_or(&Json::Null),
+                &format!("bone '{bone_name}' {field}"),
+            )
         };
 
         let mut bones = Vec::new();
-        if let Some(arr) = v.get("bones").and_then(|x| x.as_arr()) {
-            for item in arr {
-                let name = item
-                    .get("name")
+        let items = match v.get("bones") {
+            None => &[][..],
+            Some(Json::Arr(items)) => items.as_slice(),
+            _ => return Err("rig.bones must be an array".into()),
+        };
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .ok_or("bone without name")?
+                .to_string();
+            bones.push(RefBone {
+                head: parse_vec3(item.get("head"), "head", &name)?,
+                tail: parse_vec3(item.get("tail"), "tail", &name)?,
+                parent: match item.get("parent") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Str(parent)) => Some(parent.clone()),
+                    _ => return Err(format!("bone '{name}' parent must be a name or null")),
+                },
+                limb: item
+                    .get("limb")
                     .and_then(|x| x.as_str())
-                    .ok_or("bone without name")?
-                    .to_string();
-                bones.push(RefBone {
-                    head: parse_vec3(item.get("head"), "head", &name)?,
-                    tail: parse_vec3(item.get("tail"), "tail", &name)?,
-                    parent: item
-                        .get("parent")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string()),
-                    limb: item
-                        .get("limb")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    name,
-                });
-            }
+                    .unwrap_or("")
+                    .to_string(),
+                name,
+            });
         }
         let mut limbs = Vec::new();
         if let Some(arr) = v.get("limbs").and_then(|x| x.as_arr()) {
@@ -434,7 +430,10 @@ impl RigDef {
                     u
                 }
             },
-            unit_scale: v.get("unit_scale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            unit_scale: match v.get("unit_scale") {
+                None => 1.0,
+                Some(v) => v.as_f64().ok_or("unit_scale must be a number")? as f32,
+            },
             bones,
             limbs,
             facial,

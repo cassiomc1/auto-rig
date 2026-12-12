@@ -600,7 +600,7 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             copy_sock.parent_bone = sock.parent_bone
 
         # Limit influences on the copies before renaming groups.
-        skin_ops.post_process_weights(export_meshes, max_influences=4)
+        skin_ops.post_process_weights(export_meshes, max_influences=4, arm=export_arm)
 
         # Optional visual-keying bake (and root-motion extraction) on the copy.
         if stretch_mode == "FIX_RIG":

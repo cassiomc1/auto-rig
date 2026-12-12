@@ -20,6 +20,7 @@
 //! Everything is std-only, allocation-bounded, and bit-for-bit deterministic.
 
 use crate::json::Json;
+use crate::mathx::parse_vec3;
 use crate::mathx::{bone_frame, Quat, Vec3};
 use crate::skin::VertexWeights;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -794,26 +795,6 @@ pub struct MetricMesh {
 // ---------------------------------------------------------------------------
 // JSON parsing helpers shared with the MCP layer
 // ---------------------------------------------------------------------------
-
-fn parse_vec3(v: &Json, label: &str) -> Result<Vec3, String> {
-    let a = v
-        .as_arr()
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| format!("{label} must be an array of 3 numbers"))?;
-    let mut out = [0.0f32; 3];
-    for (i, x) in a.iter().enumerate() {
-        let n = x
-            .as_f64()
-            .ok_or_else(|| format!("{label}[{i}] must be a number"))?;
-        out[i] = n as f32;
-        if !out[i].is_finite() {
-            return Err(format!(
-                "{label}[{i}] must be finite and representable as f32"
-            ));
-        }
-    }
-    Ok(Vec3::new(out[0], out[1], out[2]))
-}
 
 /// Parse `{"positions": [[x,y,z],...], "triangles": [[a,b,c],...]}`.
 pub fn parse_mesh(v: &Json) -> Result<MetricMesh, String> {

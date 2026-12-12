@@ -94,6 +94,18 @@ def _apply_pose_as_rest(arm, meshes):
     arm.select_set(False)
 
 
+def _unique_bone_name(base, reserved):
+    # Blender bone names are limited to 63 UTF-8 bytes. Keep the suffix intact.
+    encoded = base.encode("utf-8")
+    index = 0
+    while True:
+        suffix = f".{index:03d}" if index else ""
+        name = encoded[:63 - len(suffix)].decode("utf-8", errors="ignore") + suffix
+        if name not in reserved:
+            return name
+        index += 1
+
+
 def merge_accessory(acc_arm, char_arm, bone: str = None, prefix: str = None, spring: dict = None):
     """Merges the bones of `acc_arm` into `char_arm` as children of `bone` (default: the bone the armature was
     attached to). Renames the bones with `prefix` (default: armature name + '_') and the meshes' vertex groups.
@@ -103,14 +115,25 @@ def merge_accessory(acc_arm, char_arm, bone: str = None, prefix: str = None, spr
         raise ValueError(f"invalid target bone: {bone!r}")
     prefix = prefix if prefix is not None else "".join(c if c.isalnum() else "_" for c in acc_arm.name) + "_"
     meshes = skinned_meshes(acc_arm)
-    names = {b.name: prefix + b.name for b in acc_arm.data.bones}
-    for m in meshes:
-        for vg in m.vertex_groups:
-            if vg.name in names:
-                vg.name = names[vg.name]
+    # Resolve collisions before joining. Otherwise Blender can rename a bone
+    # during the join while the spring settings target an existing body bone.
+    body_names = set(char_arm.data.bones.keys())
+    body_names.update(vg.name for m in skinned_meshes(char_arm) for vg in m.vertex_groups)
+    reserved = body_names | set(acc_arm.data.bones.keys())
+    reserved.update(vg.name for m in meshes for vg in m.vertex_groups)
+    new_names = []
     for b in acc_arm.data.bones:
-        b.name = names[b.name]
-    roots = [prefix + b.name[len(prefix):] for b in acc_arm.data.bones if b.parent is None]
+        old = b.name
+        name = _unique_bone_name(prefix + old, reserved) if prefix or old in body_names else old
+        if old != name:
+            # Blender also renames matching groups on meshes using this armature.
+            b.name = name
+            for m in meshes:
+                if old in m.vertex_groups:
+                    m.vertex_groups[old].name = b.name
+        reserved.add(b.name)
+        new_names.append(b.name)
+    roots = [b.name for b in acc_arm.data.bones if b.parent is None]
     mws = {m: m.matrix_world.copy() for m in meshes}
     acc_arm.animation_data_clear()
     _apply_pose_as_rest(acc_arm, meshes)
@@ -139,7 +162,6 @@ def merge_accessory(acc_arm, char_arm, bone: str = None, prefix: str = None, spr
         m.parent_type = "OBJECT"
         bpy.context.view_layer.update()
         m.matrix_world = mws[m]
-    new_names = list(names.values())
     for n in new_names:
         pb = char_arm.pose.bones[n]
         pb.rotation_mode = "QUATERNION"
