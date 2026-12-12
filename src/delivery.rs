@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+//! Export round trip: reads an exported GLB back and holds it against what the export meant to deliver — the
+//! sidecar manifest the Blender host writes (`<out>.manifest.json`) and the animation contract
+//! (`<out>.animation-contract.json`).
+//!
+//! - **Height** of the meshes (glTF is Y up) within 1% of the manifest's `height` (or `--height`).
+//! - **Ground**: nothing below y = 0 by more than 0.5% of the height (5 mm at least).
+//! - **Skeleton**: the skin joints are exactly the manifest's `joints`.
+//! - **Clips**: every manifest action and contract clip is an animation of the file.
+//! - **Sockets**: nodes named `SOCKET_<role>` (role in lower case `a-z 0-9 _`, an optional `.L`/`.R` side; e.g.
+//!   `SOCKET_hand.R`, `SOCKET_weapon_tip`); each manifest socket must be in the file, at its place and facing its
+//!   way. The convention is Blender's: the empty's local +Y is the forward of what attaches, +Z its up; the glTF
+//!   exporter turns those into local -Z and +Y, which is what is measured here.
+//!
+//! Mesh bounds come from the POSITION accessors' `min`/`max` (required by glTF) through each mesh node's world
+//! transform, so the check reads only the JSON chunk.
+
+use crate::json::Json;
+
+type M4 = [f64; 16]; // column-major
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut o = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
+        }
+    }
+    o
+}
+
+fn apply(m: &M4, p: [f64; 3], w: f64) -> [f64; 3] {
+    [0, 1, 2].map(|r| m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * w)
+}
+
+fn nums(v: Option<&Json>, n: usize) -> Option<Vec<f64>> {
+    let a = v?.as_arr()?;
+    (a.len() == n).then(|| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
+}
+
+fn local(node: &Json) -> M4 {
+    if let Some(m) = nums(node.get("matrix"), 16) {
+        let mut o = [0.0; 16];
+        o.copy_from_slice(&m);
+        return o;
+    }
+    let t = nums(node.get("translation"), 3).unwrap_or(vec![0.0; 3]);
+    let q = nums(node.get("rotation"), 4).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]);
+    let s = nums(node.get("scale"), 3).unwrap_or(vec![1.0; 3]);
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let r = [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y + z * w),
+        2.0 * (x * z - y * w),
+        2.0 * (x * y - z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z + x * w),
+        2.0 * (x * z + y * w),
+        2.0 * (y * z - x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ];
+    [
+        r[0] * s[0],
+        r[1] * s[0],
+        r[2] * s[0],
+        0.0,
+        r[3] * s[1],
+        r[4] * s[1],
+        r[5] * s[1],
+        0.0,
+        r[6] * s[2],
+        r[7] * s[2],
+        r[8] * s[2],
+        0.0,
+        t[0],
+        t[1],
+        t[2],
+        1.0,
+    ]
+}
+
+/// World matrix of every node (nodes outside the scene graph keep their local matrix).
+fn world_matrices(doc: &Json) -> Vec<M4> {
+    let nodes = doc
+        .get("nodes")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let mut parent = vec![None; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for c in n
+            .get("children")
+            .and_then(Json::as_arr)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if let Some(c) = c.as_f64().map(|c| c as usize).filter(|c| *c < nodes.len()) {
+                parent[c] = Some(i);
+            }
+        }
+    }
+    (0..nodes.len())
+        .map(|i| {
+            let mut m = local(&nodes[i]);
+            let mut p = parent[i];
+            let mut guard = 0;
+            while let Some(k) = p {
+                m = mul(&local(&nodes[k]), &m);
+                p = parent[k];
+                guard += 1;
+                if guard > nodes.len() {
+                    break;
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Whether `name` follows `SOCKET_<role>[.L|.R]`.
+pub fn socket_name_ok(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("SOCKET_") else {
+        return false;
+    };
+    let role = rest
+        .strip_suffix(".L")
+        .or_else(|| rest.strip_suffix(".R"))
+        .or_else(|| rest.strip_suffix(".l"))
+        .or_else(|| rest.strip_suffix(".r"))
+        .unwrap_or(rest);
+    !role.is_empty()
+        && role.starts_with(|c: char| c.is_ascii_lowercase())
+        && role
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Blender (Z up) to glTF (Y up): (x, y, z) -> (x, z, -y).
+fn to_gltf(p: [f64; 3]) -> [f64; 3] {
+    [p[0], p[2], -p[1]]
+}
+
+fn vec3(v: Option<&Json>) -> Option<[f64; 3]> {
+    nums(v, 3).map(|v| [v[0], v[1], v[2]])
+}
+
+fn norm(v: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    v.map(|x| x / l)
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// What the export meant to deliver.
+#[derive(Debug, Clone, Default)]
+pub struct Expected {
+    pub manifest: Option<Json>,
+    pub contract: Option<crate::anim_contract::Contract>,
+    pub height: Option<f64>,
+}
+
+/// The expectations of `glb_path`: `manifest` (else `<stem>.manifest.json` when it exists), `contract` (else the
+/// manifest's `animation_contract`, else `<stem>.animation-contract.json` when it exists) and `height`.
+pub fn load_expected(
+    glb_path: &str,
+    manifest: Option<&str>,
+    contract: Option<&str>,
+    height: Option<f64>,
+) -> Result<Expected, String> {
+    let p = std::path::Path::new(glb_path);
+    let stem = p.with_extension("");
+    let read = |f: &std::path::Path| -> Result<Json, String> {
+        let t =
+            std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+        crate::json::parse(&t)
+    };
+    let mpath = manifest.map(std::path::PathBuf::from).or_else(|| {
+        let d = std::path::PathBuf::from(format!("{}.manifest.json", stem.display()));
+        d.exists().then_some(d)
+    });
+    let manifest = mpath.as_deref().map(read).transpose()?;
+    let cpath = contract.map(std::path::PathBuf::from).or_else(|| {
+        let from_manifest = manifest
+            .as_ref()
+            .and_then(|m| m.get("animation_contract"))
+            .and_then(Json::as_str)
+            .map(|f| p.parent().unwrap_or(std::path::Path::new(".")).join(f));
+        let d = std::path::PathBuf::from(format!("{}.animation-contract.json", stem.display()));
+        from_manifest
+            .filter(|f| f.exists())
+            .or_else(|| d.exists().then_some(d))
+    });
+    let contract = cpath
+        .as_deref()
+        .map(|f| read(f).and_then(|v| crate::anim_contract::parse(&v)))
+        .transpose()?;
+    Ok(Expected {
+        manifest,
+        contract,
+        height,
+    })
+}
+
+/// The round-trip report of an exported GLB (see the module docs); `ok` is false on any error.
+pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
+    let doc = crate::glb_anim::glb_json(glb)?;
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let world = world_matrices(&doc);
+    let nodes = doc
+        .get("nodes")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let meshes = doc
+        .get("meshes")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    let accessors = doc
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .cloned()
+        .unwrap_or_default();
+    // mesh bounds
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for (i, n) in nodes.iter().enumerate() {
+        let Some(mesh) = n
+            .get("mesh")
+            .and_then(Json::as_f64)
+            .and_then(|m| meshes.get(m as usize))
+        else {
+            continue;
+        };
+        for prim in mesh
+            .get("primitives")
+            .and_then(Json::as_arr)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            let Some(acc) = prim
+                .get("attributes")
+                .and_then(|a| a.get("POSITION"))
+                .and_then(Json::as_f64)
+                .and_then(|k| accessors.get(k as usize))
+            else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (vec3(acc.get("min")), vec3(acc.get("max"))) else {
+                warnings.push(format!("node {i}: a POSITION accessor has no min/max"));
+                continue;
+            };
+            for k in 0..8 {
+                let c = [
+                    if k & 1 == 0 { a[0] } else { b[0] },
+                    if k & 2 == 0 { a[1] } else { b[1] },
+                    if k & 4 == 0 { a[2] } else { b[2] },
+                ];
+                let p = apply(&world[i], c, 1.0);
+                for d in 0..3 {
+                    lo[d] = lo[d].min(p[d]);
+                    hi[d] = hi[d].max(p[d]);
+                }
+            }
+        }
+    }
+    let has_mesh = lo[0].is_finite();
+    let height = if has_mesh { hi[1] - lo[1] } else { 0.0 };
+    if !has_mesh {
+        errors.push("the GLB has no mesh with POSITION bounds".into());
+    }
+    let manifest_height = want
+        .manifest
+        .as_ref()
+        .and_then(|m| m.get("height"))
+        .and_then(Json::as_f64);
+    let expected_height = want.height.or(manifest_height);
+    if let (Some(h), true) = (expected_height, has_mesh) {
+        if h > 0.0 && ((height - h) / h).abs() > 0.01 {
+            errors.push(format!(
+                "height {height:.4} is {:+.2}% off the expected {h:.4} (1% allowed)",
+                (height / h - 1.0) * 100.0
+            ));
+        }
+    }
+    let ground_tol = (0.005 * height).max(0.005);
+    if has_mesh && lo[1] < -ground_tol {
+        errors.push(format!(
+            "the mesh reaches {:.4} below the ground (y = 0; {ground_tol:.4} allowed)",
+            -lo[1]
+        ));
+    }
+    // skeleton
+    let joints = crate::glb_anim::skin_joint_names(glb).unwrap_or_default();
+    if let Some(want_joints) = want
+        .manifest
+        .as_ref()
+        .and_then(|m| m.get("joints"))
+        .and_then(Json::as_arr)
+    {
+        let want_joints: Vec<&str> = want_joints.iter().filter_map(Json::as_str).collect();
+        let missing: Vec<&str> = want_joints
+            .iter()
+            .copied()
+            .filter(|j| !joints.iter().any(|g| g == j))
+            .collect();
+        let extra: Vec<&str> = joints
+            .iter()
+            .map(String::as_str)
+            .filter(|g| !want_joints.contains(g))
+            .collect();
+        if !missing.is_empty() {
+            errors.push(format!(
+                "joints in the manifest but not in the skin: {missing:?}"
+            ));
+        }
+        if !extra.is_empty() {
+            errors.push(format!("skin joints not in the manifest: {extra:?}"));
+        }
+    }
+    // clips
+    let clips: Vec<String> = crate::glb_anim::clip_summaries(glb)?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let has_clip = |n: &str| {
+        clips
+            .iter()
+            .any(|c| c == n || crate::glb_anim::clip_matches(c, n))
+    };
+    let mut wanted_clips: Vec<String> = Vec::new();
+    if let Some(acts) = want
+        .manifest
+        .as_ref()
+        .and_then(|m| m.get("actions"))
+        .and_then(Json::as_arr)
+    {
+        wanted_clips.extend(
+            acts.iter()
+                .filter_map(|a| a.get("name").and_then(Json::as_str))
+                .map(str::to_string),
+        );
+    }
+    if let Some(c) = &want.contract {
+        wanted_clips.extend(c.clips.iter().map(|t| t.name.clone()));
+    }
+    wanted_clips.sort();
+    wanted_clips.dedup();
+    for n in &wanted_clips {
+        if !has_clip(n) {
+            errors.push(format!(
+                "clip '{n}' is promised but not in the GLB (has {clips:?})"
+            ));
+        }
+    }
+    // sockets
+    let joint_nodes: Vec<usize> = doc
+        .get("skins")
+        .and_then(Json::as_arr)
+        .map(|s| {
+            s.iter()
+                .flat_map(|k| {
+                    k.get("joints")
+                        .and_then(Json::as_arr)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter_map(|j| j.as_f64().map(|j| j as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut parent = vec![None; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for c in n
+            .get("children")
+            .and_then(Json::as_arr)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if let Some(c) = c.as_f64().map(|c| c as usize).filter(|c| *c < nodes.len()) {
+                parent[c] = Some(i);
+            }
+        }
+    }
+    let mut socket_rows = Vec::new();
+    let mut found = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let Some(name) = n.get("name").and_then(Json::as_str) else {
+            continue;
+        };
+        if !name.to_ascii_uppercase().starts_with("SOCKET_") {
+            continue;
+        }
+        found.push(name.to_string());
+        if !socket_name_ok(name) {
+            errors.push(format!(
+                "socket '{name}' does not follow SOCKET_<role>[.L|.R] (lower-case role)"
+            ));
+        }
+        let bone = parent[i].and_then(|p| {
+            joint_nodes.contains(&p).then(|| {
+                nodes[p]
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            })
+        });
+        let at = apply(&world[i], [0.0; 3], 1.0);
+        let fwd = norm(apply(&world[i], [0.0, 0.0, -1.0], 0.0));
+        let up = norm(apply(&world[i], [0.0, 1.0, 0.0], 0.0));
+        let mut row = vec![
+            ("name".to_string(), Json::s(name)),
+            (
+                "bone".to_string(),
+                bone.as_deref().map_or(Json::Null, Json::s),
+            ),
+            (
+                "location".to_string(),
+                Json::Arr(at.iter().map(|x| Json::num(*x)).collect()),
+            ),
+            (
+                "forward".to_string(),
+                Json::Arr(fwd.iter().map(|x| Json::num(*x)).collect()),
+            ),
+            (
+                "up".to_string(),
+                Json::Arr(up.iter().map(|x| Json::num(*x)).collect()),
+            ),
+        ];
+        if bone.is_none() {
+            warnings.push(format!(
+                "socket '{name}' is not parented to a joint: it will not follow the animation"
+            ));
+        }
+        if let Some(ms) = want
+            .manifest
+            .as_ref()
+            .and_then(|m| m.get("sockets"))
+            .and_then(Json::as_arr)
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s.get("name").and_then(Json::as_str) == Some(name))
+            })
+        {
+            let tol = (0.01 * height).max(1e-3);
+            if let Some(l) = vec3(ms.get("location")).map(to_gltf) {
+                let d = ((l[0] - at[0]).powi(2) + (l[1] - at[1]).powi(2) + (l[2] - at[2]).powi(2))
+                    .sqrt();
+                if d > tol {
+                    errors.push(format!(
+                        "socket '{name}' sits {d:.4} from where the manifest puts it"
+                    ));
+                }
+            }
+            for (key, got) in [("forward", fwd), ("up", up)] {
+                if let Some(w) = vec3(ms.get(key)).map(|v| norm(to_gltf(v))) {
+                    let c = dot(w, got);
+                    if c < 0.99 {
+                        errors.push(format!(
+                            "socket '{name}' {key} is {:.1} deg off the manifest",
+                            c.clamp(-1.0, 1.0).acos().to_degrees()
+                        ));
+                    }
+                }
+            }
+            if let Some(b) = ms.get("bone").and_then(Json::as_str) {
+                if bone.as_deref() != Some(b) {
+                    errors.push(format!(
+                        "socket '{name}' follows {bone:?}, the manifest says '{b}'"
+                    ));
+                }
+            }
+            row.push(("in_manifest".to_string(), Json::Bool(true)));
+        } else if want
+            .manifest
+            .as_ref()
+            .and_then(|m| m.get("sockets"))
+            .is_some()
+        {
+            warnings.push(format!("socket '{name}' is not in the manifest"));
+        }
+        socket_rows.push(Json::obj(row));
+    }
+    if let Some(ms) = want
+        .manifest
+        .as_ref()
+        .and_then(|m| m.get("sockets"))
+        .and_then(Json::as_arr)
+    {
+        for s in ms
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Json::as_str))
+        {
+            if !found.iter().any(|f| f == s) {
+                errors.push(format!(
+                    "socket '{s}' is in the manifest but not in the GLB"
+                ));
+            }
+        }
+    }
+    let v3j = |v: [f64; 3]| Json::Arr(v.iter().map(|x| Json::num(*x)).collect());
+    Ok(Json::obj(vec![
+        ("ok".into(), Json::Bool(errors.is_empty())),
+        ("height".into(), Json::num(height)),
+        (
+            "expected_height".into(),
+            expected_height.map_or(Json::Null, Json::num),
+        ),
+        (
+            "bounds".into(),
+            if has_mesh {
+                Json::obj(vec![("min".into(), v3j(lo)), ("max".into(), v3j(hi))])
+            } else {
+                Json::Null
+            },
+        ),
+        ("joints".into(), Json::num(joints.len() as f64)),
+        (
+            "clips".into(),
+            Json::Arr(clips.iter().map(|c| Json::s(c)).collect()),
+        ),
+        ("sockets".into(), Json::Arr(socket_rows)),
+        (
+            "errors".into(),
+            Json::Arr(errors.iter().map(|e| Json::s(e)).collect()),
+        ),
+        (
+            "warnings".into(),
+            Json::Arr(warnings.iter().map(|e| Json::s(e)).collect()),
+        ),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_names_follow_the_convention() {
+        for ok in [
+            "SOCKET_hand.R",
+            "SOCKET_hand.l",
+            "SOCKET_weapon_tip",
+            "SOCKET_seat_driver",
+            "SOCKET_foot2.L",
+        ] {
+            assert!(socket_name_ok(ok), "{ok}");
+        }
+        for bad in [
+            "SOCKET_",
+            "SOCKET_Hand.R",
+            "socket_hand",
+            "SOCKET_hand-r",
+            "SOCKET_.L",
+            "SOCKET_2nd",
+        ] {
+            assert!(!socket_name_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trs_world_matrices_compose_parent_first() {
+        let doc = crate::json::parse(
+            r#"{"nodes": [{"children": [1], "translation": [0, 1, 0], "rotation": [0, 0.7071068, 0, 0.7071068]},
+                          {"translation": [1, 0, 0], "scale": [2, 2, 2]}]}"#,
+        )
+        .unwrap();
+        let w = world_matrices(&doc);
+        // the child's +X offset, turned 90 deg about Y by the parent, lands on -Z
+        let p = apply(&w[1], [0.0; 3], 1.0);
+        assert!(
+            (p[0]).abs() < 1e-6 && (p[1] - 1.0).abs() < 1e-6 && (p[2] + 1.0).abs() < 1e-6,
+            "{p:?}"
+        );
+        let x = apply(&w[1], [1.0, 0.0, 0.0], 0.0);
+        assert!((x[2] + 2.0).abs() < 1e-5, "{x:?}");
+    }
+}

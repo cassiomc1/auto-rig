@@ -7,6 +7,11 @@
 //! behind a `flying` flag, and jump/wave/attack/… are one-shots fired by a trigger of their own that return to the
 //! default when they end. A clip whose name says nothing is a loop when its end matches its start (rotation seam
 //! under 0.5° and translation seam under 1 cm), else a one-shot. Each state says where its kind came from.
+//!
+//! With an animation contract ([`crate::anim_contract`]) its terms come first: a clip with `speed_mps` > 0 is
+//! locomotion whose threshold sits halfway between its speed and the next slower one's, `loop: false` is a one-shot,
+//! `loop: true` keeps the name's kind unless the name says one-shot, and each state carries its `events` and
+//! `speed_mps` (`kind_from: "contract"`). Without one the output is unchanged.
 
 use crate::glb_anim::ClipSummary;
 use crate::json::Json;
@@ -18,6 +23,8 @@ pub struct StateMachineOpts {
     pub default: Option<String>,
     /// Cross-fade between loops, seconds.
     pub blend: f64,
+    /// Terms per clip that override the names and seams.
+    pub contract: Option<crate::anim_contract::Contract>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,7 +113,34 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
     if !(opts.blend.is_finite() && opts.blend >= 0.0) {
         return Err("blend must be a non-negative number of seconds".into());
     }
-    let kinds: Vec<(Kind, &str)> = clips.iter().map(kind_of).collect();
+    let mut kinds: Vec<(Kind, &str)> = clips.iter().map(kind_of).collect();
+    if let Some(contract) = &opts.contract {
+        // locomotion speeds from the contract: each threshold halfway to the next slower clip (0 for the slowest)
+        let mut speeds: Vec<f64> = clips
+            .iter()
+            .filter_map(|c| contract.terms(&c.name).and_then(|t| t.speed_mps))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        speeds.sort_by(f64::total_cmp);
+        speeds.dedup();
+        for (c, k) in clips.iter().zip(kinds.iter_mut()) {
+            let Some(t) = contract.terms(&c.name) else {
+                continue;
+            };
+            if let Some(v) = t.speed_mps.filter(|v| v.is_finite() && *v > 0.0) {
+                let i = speeds.iter().position(|s| *s == v).unwrap_or(0);
+                let below = if i == 0 { 0.0 } else { speeds[i - 1] };
+                *k = (Kind::Move((below + v) * 0.5), "contract");
+            } else if t.looping == Some(false) {
+                *k = (Kind::OneShot, "contract");
+            } else if t.looping == Some(true) {
+                *k = match k.0 {
+                    Kind::OneShot => (Kind::Loop, "contract"),
+                    other => (other, "contract"),
+                };
+            }
+        }
+    }
     // state names: the short clip name, or the full one when two clips share it (`A|Walk`, `B|Walk`)
     let names = unique(
         clips
@@ -167,14 +201,25 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
             Kind::OneShot => "one_shot",
             Kind::Loop => "loop",
         };
-        states.push(Json::obj(vec![
+        let mut state = vec![
             ("name".into(), Json::s(&name)),
             ("clip".into(), Json::s(&c.name)),
             ("kind".into(), Json::s(kind)),
             ("kind_from".into(), Json::s(source)),
             ("loop".into(), Json::Bool(looping)),
             ("duration".into(), Json::num(c.duration)),
-        ]));
+        ];
+        if let Some(t) = opts.contract.as_ref().and_then(|ct| ct.terms(&c.name)) {
+            if let Some(v) = t.speed_mps {
+                state.push(("speed_mps".into(), Json::num(v)));
+            }
+            state.push((
+                "events".into(),
+                crate::anim_contract::events_json(&t.events),
+            ));
+            state.extend(t.extra.iter().cloned());
+        }
+        states.push(Json::obj(state));
         match k {
             Kind::Move(v) => moves.push((*v, name)),
             Kind::Flight => flights.push(name),
@@ -301,6 +346,7 @@ mod tests {
         let opts = StateMachineOpts {
             default: None,
             blend: 0.2,
+            contract: None,
         };
         let sm = build(&clips, "hero.glb", &opts).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(sm.get("default").and_then(Json::as_str), Some("Idle"));
@@ -372,6 +418,7 @@ mod tests {
         let walk = StateMachineOpts {
             default: Some("A|Walk".into()),
             blend: 0.2,
+            contract: None,
         };
         let sm = build(&twins, "x.glb", &walk).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
@@ -383,6 +430,7 @@ mod tests {
         let run = StateMachineOpts {
             default: Some("Run".into()),
             blend: 0.2,
+            contract: None,
         };
         let sm = build(&twins, "x.glb", &run).unwrap_or_else(|e| unreachable!("{e}"));
         let from_run = whens(&sm, "Run");
@@ -394,7 +442,81 @@ mod tests {
         let bad = StateMachineOpts {
             default: Some("Nope".into()),
             blend: 0.2,
+            contract: None,
         };
         assert!(build(&clips, "hero.glb", &bad).is_err());
+    }
+
+    #[test]
+    fn contract_terms_override_names_and_set_speed_thresholds() {
+        let clips = [
+            clip("Armature|Idle", 0.0),
+            clip("Armature|Stroll", 0.0),
+            clip("Armature|Dash", 0.0),
+            clip("Armature|Attack", 0.0),
+            clip("Armature|Spin", 0.0),
+        ];
+        let contract = crate::anim_contract::parse(
+            &crate::json::parse(
+                r#"{"clips": [{"name": "Stroll", "loop": true, "speed_mps": 1.2},
+                    {"name": "Dash", "loop": true, "speed_mps": 6.0},
+                    {"name": "Attack", "loop": true, "events": {"hit": 0.3}},
+                    {"name": "Spin", "loop": false}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = StateMachineOpts {
+            default: None,
+            blend: 0.2,
+            contract: Some(contract),
+        };
+        let sm = build(&clips, "hero.glb", &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(whens(&sm, "Idle").contains(&("Stroll".into(), "speed > 0.6".into())));
+        assert!(whens(&sm, "Stroll").contains(&("Dash".into(), "speed > 3.6".into())));
+        let state = |n: &str| {
+            sm.get("states")
+                .and_then(Json::as_arr)
+                .unwrap()
+                .iter()
+                .find(|s| s.get("name").and_then(Json::as_str) == Some(n))
+                .unwrap()
+                .clone()
+        };
+        // a loop by contract even though the name says one-shot; a one-shot by contract though its seam is closed
+        assert_eq!(
+            state("Attack").get("kind").and_then(Json::as_str),
+            Some("loop")
+        );
+        assert_eq!(
+            state("Attack").get("kind_from").and_then(Json::as_str),
+            Some("contract")
+        );
+        assert_eq!(
+            state("Spin").get("kind").and_then(Json::as_str),
+            Some("one_shot")
+        );
+        let ev = state("Attack")
+            .get("events")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .clone();
+        assert_eq!(ev[0].get("name").and_then(Json::as_str), Some("hit"));
+        assert_eq!(
+            state("Dash").get("speed_mps").and_then(Json::as_f64),
+            Some(6.0)
+        );
+        // without a contract a state has no contract fields
+        let plain = build(
+            &clips,
+            "hero.glb",
+            &StateMachineOpts {
+                default: None,
+                blend: 0.2,
+                contract: None,
+            },
+        )
+        .unwrap();
+        assert!(crate::json::stringify(&plain).find("speed_mps").is_none());
     }
 }
