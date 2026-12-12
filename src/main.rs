@@ -153,8 +153,9 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
     loops whose end does not meet their start are warnings.
   check-delivery: reads an export back against its <out>.manifest.json and <out>.animation-contract.json (found
     next to the GLB, or named): mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to
-    the manifest's, every promised clip present, and SOCKET_<role>[.L|.R] nodes named by the convention, parented
-    to a joint, at the manifest's place and facing its way (Blender local +Y forward, +Z up). Exits 1 on failure.
+    the manifest's, promised clips present, valid contract event times and speeds, and SOCKET_<role>[.L|.R] nodes
+    named by the convention, parented to a joint, at the manifest's place and facing its way (Blender local +Y
+    forward, +Z up). A contract named in the manifest is required unless --contract overrides it. Exits 1 on failure.
 ";
 
 fn fail(msg: &str) -> ! {

@@ -17,7 +17,7 @@
 //! ```
 //! `events` may also be an object of `name: seconds` (or `name: [seconds, …]`).
 
-use crate::glb_anim::{clip_matches, ClipSummary};
+use crate::glb_anim::ClipSummary;
 use crate::json::Json;
 
 pub const FORMAT: &str = "arp-clone.animation-contract/1";
@@ -49,18 +49,21 @@ pub struct Contract {
 }
 
 impl Contract {
-    /// The terms of a clip by its name in the GLB (exact, or the part after the last `|` on either side).
+    /// Exact names take precedence. A bare clip name can match a qualified one,
+    /// but an entry for A|Walk must never supply B|Walk's events.
     pub fn terms(&self, glb_name: &str) -> Option<&ClipTerms> {
-        self.clips
-            .iter()
-            .find(|c| c.name == glb_name)
-            .or_else(|| self.clips.iter().find(|c| clip_matches(glb_name, &c.name)))
-            .or_else(|| {
-                let short = glb_name.rsplit('|').next().unwrap_or(glb_name);
-                self.clips
-                    .iter()
-                    .find(|c| c.name.rsplit('|').next() == Some(short))
-            })
+        self.term_index(glb_name).map(|i| &self.clips[i])
+    }
+
+    fn term_index(&self, name: &str) -> Option<usize> {
+        self.clips.iter().position(|c| c.name == name).or_else(|| {
+            let mut matches = self.clips.iter().enumerate().filter(|(_, c)| {
+                crate::glb_anim::clip_matches(name, &c.name)
+                    || crate::glb_anim::clip_matches(&c.name, name)
+            });
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        })
     }
 }
 
@@ -115,6 +118,9 @@ fn parse_events(v: &Json, clip: &str) -> Result<Vec<Event>, String> {
 }
 
 fn parse_terms(name: &str, v: &Json) -> Result<ClipTerms, String> {
+    if name.trim().is_empty() {
+        return Err("clip names must not be empty".into());
+    }
     let mut t = ClipTerms {
         name: name.to_string(),
         ..ClipTerms::default()
@@ -162,7 +168,14 @@ pub fn parse(v: &Json) -> Result<Contract, String> {
         .get("clips")
         .ok_or("an animation contract needs \"clips\"")?;
     let mut out = Contract {
-        fps: v.get("fps").and_then(Json::as_f64),
+        fps: v
+            .get("fps")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .ok_or("contract fps must be a positive number")
+            })
+            .transpose()?,
         clips: Vec::new(),
     };
     match clips {
@@ -182,6 +195,12 @@ pub fn parse(v: &Json) -> Result<Contract, String> {
         }
         _ => return Err("\"clips\" must be a list or an object".into()),
     }
+    let mut names = std::collections::HashSet::new();
+    for clip in &out.clips {
+        if !names.insert(&clip.name) {
+            return Err(format!("duplicate contract clip '{}'", clip.name));
+        }
+    }
     Ok(out)
 }
 
@@ -200,7 +219,18 @@ pub fn from_extras(extras: &[(String, Json)]) -> Result<Option<Contract>, String
         if picked.is_empty() {
             continue;
         }
-        out.clips.push(parse_terms(name, &Json::Obj(picked))?);
+        let mut terms = parse_terms(name, &Json::Obj(picked))?;
+        for key in [
+            "blend_direction",
+            "root_motion",
+            "interruptible",
+            "cancel_window",
+        ] {
+            if let Some(value) = ex.get(key) {
+                terms.extra.push((key.to_owned(), value.clone()));
+            }
+        }
+        out.clips.push(terms);
     }
     Ok((!out.clips.is_empty()).then_some(out))
 }
@@ -214,29 +244,69 @@ pub const LOOP_TRANSLATION: f64 = 0.01;
 /// a clip the contract does not cover, a length that disagrees with the file by more than a frame and 2%, a loop
 /// flag on a clip whose end does not meet its start, locomotion (`speed_mps` > 0) that does not loop.
 pub fn check(contract: &Contract, clips: &[ClipSummary]) -> Json {
-    let mut errors: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let rows = validate(contract, clips, &mut errors, &mut warnings)
+        .into_iter()
+        .map(|(c, clip)| {
+            Json::obj(vec![
+                ("name".into(), Json::s(&c.name)),
+                ("glb_clip".into(), Json::s(&clip.name)),
+                ("duration".into(), Json::num(clip.duration)),
+                ("loop".into(), c.looping.map_or(Json::Null, Json::Bool)),
+                ("closed_seam".into(), Json::Bool(closed_seam(clip))),
+                (
+                    "speed_mps".into(),
+                    c.speed_mps.map_or(Json::Null, Json::num),
+                ),
+                ("events".into(), events_json(&c.events)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("format".into(), Json::s(FORMAT)),
+        ("ok".into(), Json::Bool(errors.is_empty())),
+        ("clips".into(), Json::Arr(rows)),
+        (
+            "errors".into(),
+            Json::Arr(errors.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "warnings".into(),
+            Json::Arr(warnings.into_iter().map(Json::Str).collect()),
+        ),
+    ])
+}
+
+pub(crate) fn closed_seam(clip: &ClipSummary) -> bool {
+    clip.rotation_seam_deg < LOOP_ROT_DEG && clip.translation_seam < LOOP_TRANSLATION
+}
+
+/// Return all matched pairs in contract order. Delivery only needs the diagnostics.
+pub(crate) fn validate<'a>(
+    contract: &'a Contract,
+    clips: &'a [ClipSummary],
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<(&'a ClipTerms, &'a ClipSummary)> {
     let frame = 1.0 / contract.fps.filter(|f| *f > 0.0).unwrap_or(30.0);
     let mut rows = Vec::new();
-    for c in &contract.clips {
-        let Some(clip) = clips
-            .iter()
-            .find(|s| contract.terms(&s.name).is_some_and(|t| t.name == c.name))
-        else {
+    // Resolve once per GLB clip. A shared short name can cover multiple rigs,
+    // whose actual durations and loop seams can differ.
+    let mut matched = vec![Vec::new(); contract.clips.len()];
+    for clip in clips {
+        if let Some(i) = contract.term_index(&clip.name) {
+            matched[i].push(clip);
+        } else {
+            warnings.push(format!("GLB clip '{}' has no contract entry", clip.name));
+        }
+    }
+    for (c, matches) in contract.clips.iter().zip(matched) {
+        if matches.is_empty() {
             errors.push(format!(
                 "clip '{}' is in the contract but not in the GLB",
                 c.name
             ));
-            continue;
-        };
-        let tol = 1e-3_f64.max(frame * 0.5);
-        for e in &c.events {
-            if !(e.t.is_finite() && e.t >= -tol && e.t <= clip.duration + tol) {
-                errors.push(format!(
-                    "clip '{}': event '{}' at {:.3} s is outside the clip (0..{:.3} s)",
-                    c.name, e.name, e.t, clip.duration
-                ));
-            }
         }
         if let Some(v) = c.speed_mps {
             if !(v.is_finite() && v >= 0.0) {
@@ -251,53 +321,36 @@ pub fn check(contract: &Contract, clips: &[ClipSummary]) -> Json {
                 ));
             }
         }
-        if let Some(l) = c.length_s {
-            if (l - clip.duration).abs() > frame.max(0.02 * clip.duration) {
+        let shared = matches.len() > 1;
+        for clip in matches {
+            let name = if shared { &clip.name } else { &c.name };
+            let tol = 1e-3_f64.max(frame * 0.5);
+            for e in &c.events {
+                if !(e.t.is_finite() && e.t >= -tol && e.t <= clip.duration + tol) {
+                    errors.push(format!(
+                        "clip '{name}': event '{}' at {:.3} s is outside the clip (0..{:.3} s)",
+                        e.name, e.t, clip.duration
+                    ));
+                }
+            }
+            if let Some(l) = c.length_s {
+                if (l - clip.duration).abs() > frame.max(0.02 * clip.duration) {
+                    warnings.push(format!(
+                        "clip '{name}': length_s {l:.3} but the GLB clip lasts {:.3} s",
+                        clip.duration
+                    ));
+                }
+            }
+            if c.looping == Some(true) && !closed_seam(clip) {
                 warnings.push(format!(
-                    "clip '{}': length_s {l:.3} but the GLB clip lasts {:.3} s",
-                    c.name, clip.duration
+                    "clip '{name}': marked loop but its end does not meet its start (rotation seam {:.2} deg, translation seam {:.4}); try repair-loop",
+                    clip.rotation_seam_deg, clip.translation_seam
                 ));
             }
-        }
-        let closed =
-            clip.rotation_seam_deg < LOOP_ROT_DEG && clip.translation_seam < LOOP_TRANSLATION;
-        if c.looping == Some(true) && !closed {
-            warnings.push(format!(
-                "clip '{}': marked loop but its end does not meet its start (rotation seam {:.2} deg, translation seam {:.4}); try repair-loop",
-                c.name, clip.rotation_seam_deg, clip.translation_seam
-            ));
-        }
-        rows.push(Json::obj(vec![
-            ("name".into(), Json::s(&c.name)),
-            ("glb_clip".into(), Json::s(&clip.name)),
-            ("duration".into(), Json::num(clip.duration)),
-            ("loop".into(), c.looping.map_or(Json::Null, Json::Bool)),
-            ("closed_seam".into(), Json::Bool(closed)),
-            (
-                "speed_mps".into(),
-                c.speed_mps.map_or(Json::Null, Json::num),
-            ),
-            ("events".into(), events_json(&c.events)),
-        ]));
-    }
-    for s in clips {
-        if contract.terms(&s.name).is_none() {
-            warnings.push(format!("GLB clip '{}' has no contract entry", s.name));
+            rows.push((c, clip));
         }
     }
-    Json::obj(vec![
-        ("format".into(), Json::s(FORMAT)),
-        ("ok".into(), Json::Bool(errors.is_empty())),
-        ("clips".into(), Json::Arr(rows)),
-        (
-            "errors".into(),
-            Json::Arr(errors.iter().map(|e| Json::s(e)).collect()),
-        ),
-        (
-            "warnings".into(),
-            Json::Arr(warnings.iter().map(|e| Json::s(e)).collect()),
-        ),
-    ])
+    rows
 }
 
 pub fn events_json(events: &[Event]) -> Json {
@@ -390,11 +443,38 @@ mod tests {
     }
 
     #[test]
+    fn short_names_check_every_rig_and_qualified_names_stay_local() {
+        let contract =
+            parse(&crate::json::parse(r#"{"clips":{"Walk":{"events":{"step":0.8}}}}"#).unwrap())
+                .unwrap();
+        let clips = [clip("A|Walk", 1.0, 0.0), clip("B|Walk", 0.5, 0.0)];
+        let report = check(&contract, &clips);
+        assert_eq!(report.get("ok"), Some(&Json::Bool(false)));
+        assert_eq!(report.get("clips").unwrap().as_arr().unwrap().len(), 2);
+        assert!(report.get("errors").unwrap().as_arr().unwrap()[0]
+            .as_str()
+            .unwrap()
+            .contains("B|Walk"));
+        let qualified = parse(&crate::json::parse(r#"{"clips":{"A|Walk":{}}}"#).unwrap()).unwrap();
+        assert!(qualified.terms("Walk").is_some());
+        assert!(qualified.terms("B|Walk").is_none());
+        for input in [
+            r#"{"clips":[{"name":"Walk"},{"name":"Walk"}]}"#,
+            r#"{"fps":0,"clips":[]}"#,
+        ] {
+            assert!(parse(&crate::json::parse(input).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn extras_become_a_contract_only_when_present() {
         let ex = vec![
             (
                 "Run".to_string(),
-                crate::json::parse(r#"{"speed_mps": 4, "loop": 1, "other": 2}"#).unwrap(),
+                crate::json::parse(
+                    r#"{"speed_mps": 4, "loop": 1, "other": 2, "root_motion": true}"#,
+                )
+                .unwrap(),
             ),
             ("Idle".to_string(), Json::Null),
         ];
@@ -402,6 +482,7 @@ mod tests {
         assert_eq!(c.clips.len(), 1);
         assert_eq!(c.clips[0].speed_mps, Some(4.0));
         assert_eq!(c.clips[0].looping, Some(true));
+        assert_eq!(c.clips[0].extra, [("root_motion".into(), Json::Bool(true))]);
         assert!(from_extras(&[("Idle".to_string(), Json::Null)])
             .unwrap()
             .is_none());
