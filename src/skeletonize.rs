@@ -241,7 +241,10 @@ pub fn extract_curve_skeleton(points: &[Vec3], voxel_size: f32) -> CurveSkeleton
         buckets.entry(key).or_default().push(p);
     }
 
-    let keys: Vec<(i32, i32, i32)> = buckets.keys().copied().collect();
+    // The centroid sum and tie-breaking for the root must not depend on the
+    // randomized map order, or repeat template fits can choose different targets.
+    let mut keys: Vec<_> = buckets.keys().copied().collect();
+    keys.sort_unstable();
     let idx_of: HashMap<(i32, i32, i32), usize> =
         keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
     let n = keys.len();
@@ -262,7 +265,12 @@ pub fn extract_curve_skeleton(points: &[Vec3], voxel_size: f32) -> CurveSkeleton
                     if dx == 0 && dy == 0 && dz == 0 {
                         continue;
                     }
-                    if let Some(&j) = idx_of.get(&(x + dx, y + dy, z + dz)) {
+                    let (Some(nx), Some(ny), Some(nz)) =
+                        (x.checked_add(dx), y.checked_add(dy), z.checked_add(dz))
+                    else {
+                        continue;
+                    };
+                    if let Some(&j) = idx_of.get(&(nx, ny, nz)) {
                         adj[i].push(j);
                     }
                 }
@@ -493,6 +501,17 @@ mod tests {
         let cq = classify_creature(&quad);
         assert_eq!(cq.kind, CreatureKind::Quadruped);
         assert_eq!(cq.recommended_preset, "dog");
+    }
+
+    #[test]
+    fn symmetric_skeleton_uses_a_stable_root() {
+        let pts: Vec<_> = (0..10).map(|i| Vec3::new(0.0, 0.0, i as f32)).collect();
+        let skeleton = extract_curve_skeleton(&pts, 1.0);
+        assert!(skeleton.nodes[0].position.z < 4.5);
+        assert_eq!(
+            skeleton.to_json(),
+            extract_curve_skeleton(&pts, 1.0).to_json()
+        );
     }
 
     #[test]
