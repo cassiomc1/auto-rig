@@ -974,6 +974,27 @@ pub struct ClipSummary {
     pub translation_seam: f64,
 }
 
+/// The JSON chunk of a GLB.
+pub fn glb_json(data: &[u8]) -> Result<Json, String> {
+    Ok(parse_glb(data)?.doc)
+}
+
+/// Name and `extras` (or `Null`) of every animation in a GLB, in file order.
+pub fn animation_extras(data: &[u8]) -> Result<Vec<(String, Json)>, String> {
+    let glb = parse_glb(data)?;
+    Ok(arr(&glb.doc, "animations")
+        .iter()
+        .enumerate()
+        .map(|(k, a)| {
+            let name = a
+                .get("name")
+                .and_then(Json::as_str)
+                .map_or_else(|| format!("animation_{k}"), ToString::to_string);
+            (name, a.get("extras").cloned().unwrap_or(Json::Null))
+        })
+        .collect())
+}
+
 /// Name, length and loop seams of every clip in a GLB (channels it cannot read are left out of the seams).
 pub fn clip_summaries(data: &[u8]) -> Result<Vec<ClipSummary>, String> {
     let glb = parse_glb(data)?;

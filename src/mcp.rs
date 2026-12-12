@@ -635,6 +635,33 @@ pub fn tools_list() -> Json {
                     ("out_path", prop_str("Optional path to write the JSON")),
                     ("default", prop_str("Default state (clip name); default: the first idle-like clip")),
                     ("blend", prop_num("Cross-fade between loops in seconds (default 0.2; triggers use half)")),
+                    ("contract", prop_str("Animation contract: an animation-contract.json path, or 'extras' for the GLB's animations[].extras. Its loop/speed_mps terms override the names and seams, and states list their events")),
+                ],
+                &["glb_path"],
+            ),
+        ),
+        tool_def(
+            "check_delivery",
+            "Export round trip: read an exported .glb back against its sidecar manifest and animation contract (found next to it as <out>.manifest.json / <out>.animation-contract.json, or named). Checks mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to the manifest's, every promised clip present, and SOCKET_<role>[.L|.R] attachment nodes: naming, joint parent, place and facing (Blender local +Y forward, +Z up).",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Exported .glb")),
+                    ("manifest", prop_str("Manifest JSON (default: <out>.manifest.json next to the GLB)")),
+                    ("contract", prop_str("Animation contract JSON (default: the manifest's, or <out>.animation-contract.json)")),
+                    ("height", prop_num("Expected height in metres (default: the manifest's)")),
+                    ("out_path", prop_str("Optional path to write the report")),
+                ],
+                &["glb_path"],
+            ),
+        ),
+        tool_def(
+            "anim_contract",
+            "Check an animation contract (per clip: loop flag, authored speed_mps, named events in seconds such as hit, active_start, footstep.L) against the clips in a .glb. Reads animation-contract.json (the Blender host writes it from pose markers and the loop/speed_mps action properties) or the GLB's animations[].extras. Errors: clips missing from the file, events outside their clip; warnings: uncovered clips, lengths that disagree, loops whose end does not meet their start.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("contract", prop_str("animation-contract.json path, or 'extras' (default)")),
+                    ("out_path", prop_str("Optional path to write the report")),
                 ],
                 &["glb_path"],
             ),
@@ -863,6 +890,37 @@ pub fn tools_list() -> Json {
                     ("clip", prop_str("Clip name (default points)")),
                 ],
                 &["bones", "frames"],
+            ),
+        ),
+        tool_def(
+            "fit_template",
+            "Opt-in starting rig: fit a preset's reference bones onto a mesh by similarity alignment (Umeyama least squares inside ICP) against the mesh's curve skeleton, starting from 3+ landmark pairs when given (kept in every step) or the bounding box. Rotation is about +Z unless free. Returns the moved rig JSON and the fit (scale, rotation, translation, RMS before/after, landmark RMS).",
+            schema_obj(
+                vec![
+                    ("points", prop_arr("Mesh surface points [[x,y,z],...], +Z up", "array")),
+                    ("targets", prop_arr("Centreline points to fit to instead of the extracted curve skeleton", "array")),
+                    ("preset", prop_str("human (default), dog, horse or bird")),
+                    ("landmarks", obj(vec![("type", Json::s("object")), ("description", Json::s("Reference bone name -> [x,y,z] (its head; 'name:tail' for its tail), e.g. head_ref.x, hand_ref.l"))])),
+                    ("voxel", prop_num("Curve-skeleton voxel size (default 3% of the mesh height)")),
+                    ("free", prop_bool("Allow any rotation (default: turn about +Z only)")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "pose_sheet",
+            "Extreme-pose sheet for a skinned mesh: poses the rig family's hardest poses (human: arms overhead, elbows and knees fully bent, wrists bent, crouch, legs split; quadruped: front and hind legs folded, sit, neck down, tail curled; bird: wings folded and raised, neck down, knees bent) through linear-blend skinning and reports how much volume each bent joint keeps (loss above 0.15 thins, above 0.3 collapses), edge stretch and whole-mesh volume change. Poses whose bones are missing are listed as skipped. Complements evaluate_skinning.",
+            schema_obj(
+                vec![
+                    ("bones", metric_bones_schema("Deform bones in mesh space (+Z up, -Y forward)")),
+                    ("weights", obj(vec![
+                        ("type", Json::s("array")),
+                        ("description", Json::s("Per-vertex [[bone_name, weight], ...] arrays, aligned with mesh.positions")),
+                    ])),
+                    ("mesh", metric_mesh_schema()),
+                    ("family", prop_str("human, quadruped or bird (default: from the bone names)")),
+                ],
+                &["bones", "weights", "mesh"],
             ),
         ),
         tool_def(
@@ -1886,6 +1944,10 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let name = std::path::Path::new(path)
                 .file_name()
                 .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+            let contract = match args.get("contract").and_then(Json::as_str) {
+                Some(c) => Some(crate::anim_contract::load(c, &data)?),
+                None => None,
+            };
             let sm = crate::state_machine::build(
                 &clips,
                 &name,
@@ -1895,6 +1957,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                         .and_then(Json::as_str)
                         .map(ToString::to_string),
                     blend: args.get("blend").and_then(Json::as_f64).unwrap_or(0.2),
+                    contract,
                 },
             )?;
             if let Some(out) = args.get("out_path").and_then(Json::as_str) {
@@ -1904,6 +1967,44 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             Ok(sm)
         }
 
+        "check_delivery" => {
+            let path = args
+                .get("glb_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'glb_path'")?;
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let want = crate::delivery::load_expected(
+                path,
+                args.get("manifest").and_then(Json::as_str),
+                args.get("contract").and_then(Json::as_str),
+                args.get("height").and_then(Json::as_f64),
+            )?;
+            let report = crate::delivery::check(&data, &want)?;
+            if let Some(out) = args.get("out_path").and_then(Json::as_str) {
+                std::fs::write(out, crate::json::stringify(&report))
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(report)
+        }
+        "anim_contract" => {
+            let path = args
+                .get("glb_path")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'glb_path'")?;
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let spec = args
+                .get("contract")
+                .and_then(Json::as_str)
+                .unwrap_or("extras");
+            let contract = crate::anim_contract::load(spec, &data)?;
+            let report =
+                crate::anim_contract::check(&contract, &crate::glb_anim::clip_summaries(&data)?);
+            if let Some(out) = args.get("out_path").and_then(Json::as_str) {
+                std::fs::write(out, crate::json::stringify(&report))
+                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            }
+            Ok(report)
+        }
         "step_clips" => {
             let path = args
                 .get("glb_path")
@@ -2090,6 +2191,8 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         }
 
         "evaluate_skinning" => skin_metrics::evaluate_skinning_json(args),
+        "pose_sheet" => crate::pose_sheet::sheet_json(args),
+        "fit_template" => crate::template_fit::fit_json(args),
         "simulate_spring_chain" => spring::simulate_spring_chain_json(args),
 
         "classify_creature" => {

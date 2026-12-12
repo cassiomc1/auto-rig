@@ -890,6 +890,22 @@ def main():
     scene.frame_set(1)
     bpy.context.view_layer.update()
 
+    # Animation contract inputs on the source action, and an attachment socket on the right hand.
+    src_action = arm.animation_data.action
+    src_action["loop"] = True
+    src_action["speed_mps"] = 1.25
+    src_action.pose_markers.new("footstep.L").frame = 1
+    src_action.pose_markers.new("hit").frame = 7
+    hand_bone = next((b.name for b in arm.data.bones if b.use_deform and b.name == "hand.r"), None)
+    socket = bpy.data.objects.new("SOCKET_hand.R", None)
+    scene.collection.objects.link(socket)
+    socket.parent = arm
+    if hand_bone:
+        socket.parent_type = "BONE"
+        socket.parent_bone = hand_bone
+    socket.matrix_world = arm.matrix_world @ arm.data.bones[hand_bone].matrix_local if hand_bone else arm.matrix_world
+    bpy.context.view_layer.update()
+
     for label, root_motion, filename in (
         ("bake", False, "character1_bake.glb"),
         ("bake+root-motion", True, "character1_bake_root.glb"),
@@ -907,6 +923,29 @@ def main():
             channels = sum(len(a.get("channels", [])) for a in anims)
             check(len(anims) >= 1 and channels >= 1,
                   f"{label} GLB has animation ({len(anims)} clip(s), {channels} channels)")
+            stem = os.path.splitext(path)[0]
+            contract = json.load(open(stem + ".animation-contract.json", encoding="utf-8"))
+            clip = contract["clips"][0]
+            check(clip.get("loop") is True and clip.get("speed_mps") == 1.25
+                  and [e["name"] for e in clip["events"]] == ["footstep.L", "hit"],
+                  f"{label} animation contract carries loop, speed and pose-marker events")
+            manifest = json.load(open(stem + ".manifest.json", encoding="utf-8"))
+            check([s["name"] for s in manifest.get("sockets", [])] == ["SOCKET_hand.R"]
+                  and manifest.get("height", 0) > 0.5,
+                  f"{label} manifest lists the socket and the mesh height")
+            check(any(n.get("name") == "SOCKET_hand.R" for n in doc.get("nodes", [])),
+                  f"{label} GLB carries the socket node")
+            builds = [p for p in (os.path.join(REPO_ROOT, "target", d, "arp-clone") for d in ("release", "debug"))
+                      if os.path.exists(p)]
+            binary = max(builds, key=os.path.getmtime) if builds else None
+            if binary:
+                res = subprocess.run([binary, "check-delivery", path], capture_output=True, text=True)
+                check(res.returncode == 0, f"arp-clone check-delivery passes the {label} export: "
+                      f"{res.stdout[-600:] if res.returncode else 'ok'}{res.stderr[-300:]}")
+                res = subprocess.run([binary, "anim-contract", path, "--contract",
+                                      stem + ".animation-contract.json"], capture_output=True, text=True)
+                check(res.returncode == 0, f"arp-clone anim-contract accepts the {label} contract: "
+                      f"{res.stdout[-400:] if res.returncode else 'ok'}{res.stderr[-300:]}")
         except Exception as exc:
             check(False, f"{label} export raised: {exc}")
 
