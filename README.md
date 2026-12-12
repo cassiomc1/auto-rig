@@ -135,7 +135,7 @@ Windsurf, OpenAI Codex CLI, Gemini CLI, VS Code, and any generic MCP client:
 }
 ```
 
-It exposes **42 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
+It exposes **46 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `derive_skeleton`, `solve_smart_markers`, `auto_detect_joints`,
 `detect_fingers`, `derive_facial_rig`, `clean_skin_weights`,
 `solve_two_bone_ik`, `auto_map_retarget`, `analyze_quickrig`,
@@ -145,7 +145,8 @@ It exposes **42 tools** (`list_catalog`, `generate_preset`, `validate_rig`,
 `solve_foot_locking`, `audit_animation`, `solve_fabrik`, `bind_geodesic`, `face_shapes`,
 `transfer_weights_surface`, `clothing_stress`, `fit_clothing`, `cull_hidden_faces`, `inside_mesh`, `pose_from_points`,
 `evaluate_skinning`, `simulate_spring_chain`, `export_skeleton_psk`,
-`validate_psk`, `repair_loop`, `rezero_yaw`, `step_clips`, `state_machine`, and optional `blender_run_pipeline`), **20 resources**
+`validate_psk`, `repair_loop`, `rezero_yaw`, `step_clips`, `state_machine`, `anim_contract`, `check_delivery`,
+`pose_sheet`, `fit_template`, and optional `blender_run_pipeline`), **20 resources**
 (`arp://catalog`, `arp://preset/*`, `arp://profile/*`, `arp://remap-preset/*`),
 and **3 workflow prompts**. See [`docs/MCP.md`](docs/MCP.md) and [`mcp.json`](mcp.json).
 
@@ -295,6 +296,16 @@ arp-clone foot-lock positions.json --ground 0.0
 profile, joint names, rest bounds, and animation frame ranges — the exact
 artifact the lampiao bridge (`py/lampiao_blender.py` hook) consumes.
 
+The Blender host's export does the same for a character and adds what a game
+needs from it: the mesh `height` and bounds, the axis conventions, and the
+attachment sockets — empties named `SOCKET_<role>` (`SOCKET_hand.R`,
+`SOCKET_weapon_tip`, …) parented to the armature or a bone, local +Y forward
+and +Z up, exported as nodes under their bone. A baked export also writes
+`<out>.animation-contract.json`: the clip's `loop` flag (action property
+`loop`, or a `_loop` name suffix), its `speed_mps` property and its pose
+markers as events in seconds. `check-delivery out.glb` reads the export back
+against both files.
+
 ### Animation auditing, FABRIK, and surface-geodesic binding
 
 These extensions run in the Rust library, CLI, or MCP without Blender. They
@@ -318,7 +329,11 @@ binding pipeline automatically.
 | `repair-loop x.glb --clips A,B --out y.glb [--fraction 0.12] [--translation keep\|blend\|keep-travel] [--up 0,1,0]` | `repair_loop` | Close loop seams: spread the end-to-start difference over the last fraction of each channel (smoothstep); `keep-travel` closes only the non-travel part of translation seams; warns on seams above the largest key step or 3x it (not a whole cycle); closed loops stay byte-identical; rewrites only BIN floats |
 | `rezero-yaw x.glb --clips A,B --node hips --out y.glb [--axis 0,1,0]` | `rezero_yaw` | Remove the frame-0 heading (twist about an axis in the node's parent space, relative to the node's rest rotation) from rotation and translation of that node; a clip already facing forward stays byte-identical |
 | `step-clips x.glb --clips A,B --out y.glb [--every 2] [--fps F] [--keep-smooth root]` | `step_clips` | Re-time clips on twos (or threes): each key takes the pose of the last hold boundary and the samplers become `STEP`, the held look of drawn animation; key times are kept, a closed loop stays closed, constant channels, morph weights and `--keep-smooth` nodes untouched, keys sparser than one frame reported. Rewrites the JSON chunk (sampler interpolation) and keeps the BIN layout |
-| `state-machine x.glb [--out sm.json] [--default Idle] [--blend 0.2]` | `state_machine` | Neutral animation state machine JSON for a game engine: idle-like clips are the default, walk/run/sprint follow a `speed` parameter, fly/hover/glide/flap a `flying` flag, one-shots (jump, wave, attack, or a clip whose end does not match its start) fire on their own trigger and return to the default. Describes only; the GLB is unchanged, and no engine-native file is written |
+| `state-machine x.glb [--out sm.json] [--default Idle] [--blend 0.2] [--contract c.json\|extras]` | `state_machine` | Neutral animation state machine JSON for a game engine: idle-like clips are the default, walk/run/sprint follow a `speed` parameter, fly/hover/glide/flap a `flying` flag, one-shots (jump, wave, attack, or a clip whose end does not match its start) fire on their own trigger and return to the default. With `--contract` the clip terms come first: `speed_mps` sets the locomotion thresholds (halfway between authored speeds), `loop` decides one-shot vs loop, and each state lists its `events`. Describes only; the GLB is unchanged, and no engine-native file is written |
+| `anim-contract x.glb [--contract animation-contract.json\|extras]` | `anim_contract` | Animation contract check: per clip a `loop` flag, the authored `speed_mps` and named events in seconds (`hit`, `active_start`, `footstep.L`, …), from the sidecar the Blender host writes (pose markers and the action's `loop`/`speed_mps` properties) or from `animations[].extras`. Missing clips and events outside a clip fail; uncovered clips, disagreeing lengths and loops whose end does not meet their start warn |
+| `check-delivery out.glb [--manifest M] [--contract C] [--height H]` | `check_delivery` | Export round trip against `<out>.manifest.json` and `<out>.animation-contract.json`: mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to the manifest's, every promised clip present, and `SOCKET_<role>[.L\|.R]` attachment nodes named by the convention, parented to a joint, at the manifest's place and facing (Blender local +Y forward, +Z up) |
+| `pose-sheet skin.json` | `pose_sheet` | Extreme-pose sheet per rig family (human: arms overhead, elbows/knees fully bent, wrists, crouch, split; quadruped: legs folded, sit, neck down, tail curl; bird: wings folded/raised, neck down, knees): linear-blend skinning, the cone volume each bent joint keeps (loss > 0.15 thins, > 0.3 collapses), edge stretch, whole-mesh volume. Poses with missing bones are skipped, not passed |
+| `fit-template points.json [--preset human] [--landmarks lm.json] [--free]` | `fit_template` | Opt-in starting rig: the preset's reference bones moved, turned (about +Z unless `--free`) and scaled onto the mesh's curve skeleton by ICP with Umeyama similarity steps; 3+ landmark pairs start it and stay in every step. Reports the transform and the RMS before/after |
 
 ```bash
 arp-clone audit-animation clip.json --out audit.json

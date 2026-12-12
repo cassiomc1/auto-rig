@@ -15,8 +15,10 @@
 //! while headless consumers (lampiao, CI) use the
 //! GLB + JSON manifest artifacts directly.
 
+pub mod anim_contract;
 pub mod audit;
 pub mod clothing;
+pub mod delivery;
 pub mod export_profiles;
 pub mod face;
 pub mod facial;
@@ -29,6 +31,7 @@ pub mod mathx;
 pub mod mcp;
 pub mod naming;
 pub mod pose_points;
+pub mod pose_sheet;
 pub mod presets;
 pub mod psk;
 pub mod quadruped;
@@ -43,6 +46,7 @@ pub mod smart;
 pub mod spring;
 pub mod state_machine;
 pub mod surface;
+pub mod template_fit;
 
 pub use export_profiles::ExportProfile;
 pub use rigdef::RigDef;

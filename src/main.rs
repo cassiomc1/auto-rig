@@ -43,7 +43,11 @@ USAGE:
                         [--translation keep|blend|keep-travel] [--up 0,1,0]
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone step-clips <in.glb> --clips A,B --out <out.glb> [--every 2] [--fps F] [--keep-smooth root,...]
-  arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2]
+  arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2] [--contract c.json|extras]
+  arp-clone anim-contract <in.glb> [--contract animation-contract.json|extras] [--out FILE]
+  arp-clone pose-sheet <skin.json> [--out FILE]
+  arp-clone fit-template <points.json> [--preset human] [--landmarks lm.json] [--voxel F] [--free] [--out FILE]
+  arp-clone check-delivery <out.glb> [--manifest M] [--contract C] [--height H] [--out FILE]
   arp-clone validate-psk <file.psk|file.psa> [--out FILE]
   arp-clone profile <profile-name> [--out FILE]
   arp-clone solve <markers.json> --preset <p> [--mirror] [--out FILE]
@@ -109,6 +113,16 @@ JSON INPUTS (new headless tools):
   pose-from-points: {bones:[{name,parent?,head,tail,roll?}], frames:[{point:[x,y,z],...}], map?:{point:bone or
     bone:tail}, fps?:30, up?:z|y, smooth?:0.3, max_step?:0, scale?}. Prints pose-bone rotations (x,y,z,w),
     the root translation and the residual; --glb/--glb-out add the motion to a rig GLB as clip --clip (points).
+  pose-sheet: {mesh:{positions,triangles}, weights:[[[bone,w],...],...], bones:[{name,parent?,head,tail}],
+    family?:human|quadruped|bird}; +Z up, -Y forward. Poses the family's extreme poses through linear-blend
+    skinning and reports, per bent joint, the cone volume it keeps around the joint (loss > 0.15 thins, > 0.3
+    collapses), edge stretch and whole-mesh volume change; poses whose bones are missing are skipped. Exits 1 when a
+    joint collapses or no pose ran.
+  fit-template: [[x,y,z],...] mesh surface points (+Z up), or {points, targets?, landmarks?:{ref_bone: [x,y,z]}}.
+    Opt-in starting rig: moves, turns (about +Z; --free for any rotation) and uniformly scales the preset's
+    reference bones onto the mesh's curve skeleton by ICP with Umeyama similarity steps (landmark pairs, when 3+
+    are given, start it and stay in every step). Prints {rig, fit:{scale, rotation_deg, translation, rms_start,
+    rms, landmark_rms}}.
   audit-animation exits 1 on audit errors; bind-geodesic exits 1 on incomplete coverage.
 
 GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Walk):
@@ -131,7 +145,16 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
   state-machine: writes a neutral JSON animation graph of the clips for a game engine (states, parameters,
     transitions): idle is the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying
     flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on a trigger and
-    return to the default. The GLB is not changed.
+    return to the default. The GLB is not changed. --contract reads clip terms first (loop, speed_mps, events):
+    locomotion thresholds come from the authored speeds and each state lists its events.
+  anim-contract: holds an animation contract (animation-contract.json, written by the Blender host from pose
+    markers and the loop/speed_mps action properties, or the GLB's animations[].extras) against the clips in the
+    file: missing clips and events outside a clip are errors (exit 1); uncovered clips, lengths that disagree, and
+    loops whose end does not meet their start are warnings.
+  check-delivery: reads an export back against its <out>.manifest.json and <out>.animation-contract.json (found
+    next to the GLB, or named): mesh height within 1% (glTF Y up), nothing below the ground, skin joints equal to
+    the manifest's, every promised clip present, and SOCKET_<role>[.L|.R] nodes named by the convention, parented
+    to a joint, at the manifest's place and facing its way (Blender local +Y forward, +Z up). Exits 1 on failure.
 ";
 
 fn fail(msg: &str) -> ! {
@@ -173,7 +196,7 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 31] = [
+const FLAG_LIKE: [&str; 35] = [
     "clips",
     "default",
     "blend",
@@ -205,6 +228,10 @@ const FLAG_LIKE: [&str; 31] = [
     "strip-prefix",
     "angle",
     "ground",
+    "contract",
+    "manifest",
+    "height",
+    "landmarks",
 ];
 
 impl Args {
@@ -496,13 +523,97 @@ fn main() {
             let name = std::path::Path::new(&path)
                 .file_name()
                 .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+            let contract = args
+                .flag("contract")
+                .map(|c| arp_clone::anim_contract::load(c, &data).unwrap_or_else(|e| fail(&e)));
             let opts = arp_clone::state_machine::StateMachineOpts {
                 default: args.flag("default").map(ToString::to_string),
                 blend,
+                contract,
             };
             let sm =
                 arp_clone::state_machine::build(&clips, &name, &opts).unwrap_or_else(|e| fail(&e));
             emit(&arp_clone::json::stringify(&sm), args.flag("out"));
+        }
+        "fit-template" => {
+            let path = args.pos(0, "points.json path");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let mut pairs: Vec<(String, Json)> = match v {
+                Json::Arr(_) => vec![("points".into(), v)],
+                Json::Obj(p) => p,
+                _ => fail("points.json must be [[x,y,z],...] or {points, landmarks?, targets?}"),
+            };
+            let mut set = |k: &str, val: Json| {
+                pairs.retain(|(n, _)| n != k);
+                pairs.push((k.to_string(), val));
+            };
+            if let Some(p) = args.flag("preset") {
+                set("preset", Json::s(p));
+            }
+            if let Some(l) = args.flag("landmarks") {
+                set(
+                    "landmarks",
+                    arp_clone::json::parse(&read_file(l)).unwrap_or_else(|e| fail(&e)),
+                );
+            }
+            if let Some(x) = args.flag("voxel") {
+                set(
+                    "voxel",
+                    Json::num(
+                        x.parse()
+                            .unwrap_or_else(|_| fail("--voxel must be a number")),
+                    ),
+                );
+            }
+            if args.has_switch("free") {
+                set("free", Json::Bool(true));
+            }
+            let out =
+                arp_clone::template_fit::fit_json(&Json::Obj(pairs)).unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&out), args.flag("out"));
+        }
+        "pose-sheet" => {
+            let path = args.pos(0, "input json path");
+            let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let report = arp_clone::pose_sheet::sheet_json(&v).unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&report), args.flag("out"));
+            if report.get("ok") != Some(&Json::Bool(true)) {
+                exit(1);
+            }
+        }
+        "check-delivery" => {
+            let path = args.pos(0, "glb path");
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let height = args.flag("height").map(|h| {
+                h.parse::<f64>()
+                    .unwrap_or_else(|_| fail("--height must be a number (metres)"))
+            });
+            let want = arp_clone::delivery::load_expected(
+                &path,
+                args.flag("manifest"),
+                args.flag("contract"),
+                height,
+            )
+            .unwrap_or_else(|e| fail(&e));
+            let report = arp_clone::delivery::check(&data, &want).unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&report), args.flag("out"));
+            if report.get("ok") != Some(&Json::Bool(true)) {
+                exit(1);
+            }
+        }
+        "anim-contract" => {
+            let path = args.pos(0, "glb path");
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let spec = args.flag("contract").unwrap_or("extras");
+            let contract = arp_clone::anim_contract::load(spec, &data).unwrap_or_else(|e| fail(&e));
+            let clips = arp_clone::glb_anim::clip_summaries(&data).unwrap_or_else(|e| fail(&e));
+            let report = arp_clone::anim_contract::check(&contract, &clips);
+            emit(&arp_clone::json::stringify(&report), args.flag("out"));
+            if report.get("ok") != Some(&Json::Bool(true)) {
+                exit(1);
+            }
         }
         "validate-psk" => {
             let path = args.pos(0, "psk/psa path");
