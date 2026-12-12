@@ -423,21 +423,10 @@ def _extract_root_motion(export_arm, frame_start: int, frame_end: int, strip_sca
             break
     if traj_name is None:
         return None
+    scene.frame_set(frame_start)
     traj = export_arm.pose.bones[traj_name]
     orig_arm_world = export_arm.matrix_world.copy()
-
-    saved_loc = traj.location.copy()
-    saved_rot = traj.rotation_euler.copy()
-    saved_scale = traj.scale.copy()
-    traj.location = (0.0, 0.0, 0.0)
-    traj.rotation_euler = (0.0, 0.0, 0.0)
-    traj.scale = (1.0, 1.0, 1.0)
-    bpy.context.view_layer.update()
-    rest_world = (export_arm.matrix_world @ traj.matrix).copy()
-    traj.location = saved_loc
-    traj.rotation_euler = saved_rot
-    traj.scale = saved_scale
-    bpy.context.view_layer.update()
+    rest_world = orig_arm_world @ traj.bone.matrix_local
 
     deform_names = [
         b.name for b in export_arm.data.bones
@@ -504,11 +493,14 @@ def _extract_root_motion(export_arm, frame_start: int, frame_end: int, strip_sca
 
 def _bake_deform_action(export_arm, frame_start, frame_end, root_motion: bool, stretch_mode: str = "NONE"):
     """Visual-keying bake of deform bones on the export copy."""
-    scene = bpy.context.scene
-    if frame_start is None:
-        frame_start = scene.frame_start
-    if frame_end is None:
-        frame_end = scene.frame_end
+    # Sample the original controls before a deform-only NLA bake replaces the
+    # action and freezes the trajectory at the current frame. Extraction itself
+    # visually bakes every deform bone and creates a new action on the copy.
+    soft_link = stretch_mode == "SOFT_LINK"
+    if root_motion or soft_link:
+        extracted = _extract_root_motion(export_arm, frame_start, frame_end, strip_scale=soft_link)
+        if extracted is not None:
+            return extracted
     host_build.set_mode(export_arm, "POSE")
     for pb in export_arm.pose.bones:
         host_build.set_pose_bone_select(
@@ -525,24 +517,13 @@ def _bake_deform_action(export_arm, frame_start, frame_end, root_motion: bool, s
         "clean_strips": True,
         "bake_types": {"POSE"},
     })
-    try:
-        bpy.ops.nla.bake(**kwargs)
-    except Exception as exc:
-        print(f"[arp_host] bake failed ({exc}); falling back to exporter sampling")
-        host_build.set_mode(export_arm, "OBJECT")
-        return None
+    source = export_arm.animation_data.action if export_arm.animation_data else None
+    result = bpy.ops.nla.bake(**kwargs)
     action = export_arm.animation_data.action if export_arm.animation_data else None
-    soft_link = stretch_mode == "SOFT_LINK"
-    if (root_motion or soft_link) and action is not None:
-        try:
-            extracted = _extract_root_motion(export_arm, int(frame_start), int(frame_end), strip_scale=soft_link)
-            if extracted is not None:
-                action = extracted
-        except Exception as exc:
-            print(f"[arp_host] root-motion extraction failed ({exc}); keeping baked action")
-            host_build.set_mode(export_arm, "OBJECT")
-    else:
-        host_build.set_mode(export_arm, "OBJECT")
+    if "FINISHED" not in result or action is None or action == source:
+        # Renaming or pruning channels on the shared source would edit the user's action.
+        raise RuntimeError("bake did not create a separate deform action")
+    host_build.set_mode(export_arm, "OBJECT")
     return action
 
 
@@ -565,50 +546,63 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
     if profile_name not in PROFILES:
         raise RuntimeError(f"unknown export profile '{profile_name}'")
     fmt = PROFILES[profile_name]["format"]
+    scene = bpy.context.scene
+    bake = bake or root_motion
+    frame_start = scene.frame_start if frame_start is None else int(frame_start)
+    frame_end = scene.frame_end if frame_end is None else int(frame_end)
+    if bake and frame_end < frame_start:
+        raise ValueError("bake end frame precedes start frame")
+    source = arm.animation_data.action if arm.animation_data else None
+    clip_name = source.name if source else "baked"
+    saved_frame = scene.frame_current, scene.frame_subframe
+    active = bpy.context.view_layer.objects.active
+    selected = list(bpy.context.selected_objects)
 
     # --- Duplicate armature + meshes --------------------------------------
     # Copy the object (not just its data) so the pose keeps its constraints, drivers and action: the visual
     # bake below samples the deform bones as the controls drive them.
-    export_arm = arm.copy()
-    export_arm.data = arm.data.copy()
-    export_arm.name = arm.name + "_export"
-    bpy.context.scene.collection.objects.link(export_arm)
+    export_arm = None
     export_meshes = []
-    for mesh_obj in mesh_objects:
-        if mesh_obj.type != "MESH":
-            continue
-        copy_mesh = mesh_obj.copy()
-        copy_mesh.data = mesh_obj.data.copy()
-        bpy.context.scene.collection.objects.link(copy_mesh)
-        copy_mesh.parent = export_arm
-        for modifier in copy_mesh.modifiers:
-            if modifier.type == "ARMATURE":
-                modifier.object = export_arm
-        export_meshes.append(copy_mesh)
-
-    # Everything from here works on copies: undo them (and the socket renames) even if the export fails.
+    mesh_copies = []
     export_sockets = []
     renamed_sockets = []
+    baked_action = None
     try:
+        export_arm = arm.copy()
+        export_arm.data = arm.data.copy()
+        export_arm.name = arm.name + "_export"
+        scene.collection.objects.link(export_arm)
+        for mesh_obj in mesh_objects:
+            if mesh_obj.type != "MESH":
+                continue
+            copy_mesh = mesh_obj.copy()
+            export_meshes.append(copy_mesh)
+            mesh_copies.append(mesh_obj.data.copy())
+            copy_mesh.data = mesh_copies[-1]
+            scene.collection.objects.link(copy_mesh)
+            copy_mesh.parent = export_arm
+            for modifier in copy_mesh.modifiers:
+                if modifier.type == "ARMATURE":
+                    modifier.object = export_arm
+
         # Attachment sockets follow the export copy (bone parents are renamed with the bones below).
-        for sock in socket_empties(arm):
+        sockets_to_copy = socket_empties(arm) if fmt in ("GLB", "GLTF_SEPARATE") else []
+        for sock in sockets_to_copy:
             name = sock.name
             renamed_sockets.append((sock, name))
             sock.name = name + "__arpc_src"     # the exported copy carries the real name
             copy_sock = sock.copy()
+            export_sockets.append(copy_sock)
             copy_sock.name = name
-            bpy.context.scene.collection.objects.link(copy_sock)
+            scene.collection.objects.link(copy_sock)
             copy_sock.parent = export_arm
             copy_sock.parent_type = sock.parent_type
             copy_sock.parent_bone = sock.parent_bone
-            copy_sock.matrix_world = sock.matrix_world.copy()
-            export_sockets.append((sock, copy_sock))
 
         # Limit influences on the copies before renaming groups.
         skin_ops.post_process_weights(export_meshes, max_influences=4)
 
         # Optional visual-keying bake (and root-motion extraction) on the copy.
-        baked_action = None
         if stretch_mode == "FIX_RIG":
             for pb in export_arm.pose.bones:
                 if "arp_stretch_amount" in pb:
@@ -681,7 +675,7 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
                         kp.interpolation = "LINEAR"
 
         # Sockets parented to a bone follow its new name (and keep their world placement).
-        for _sock, copy_sock in export_sockets:
+        for copy_sock in export_sockets:
             if copy_sock.parent_type == "BONE" and copy_sock.parent_bone in rename_map:
                 mw = copy_sock.matrix_world.copy()
                 copy_sock.parent_bone = rename_map[copy_sock.parent_bone]
@@ -704,12 +698,19 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
         export_arm.select_set(True)
         for mesh_obj in export_meshes:
             mesh_obj.select_set(True)
-        for _sock, copy_sock in export_sockets:
+        for copy_sock in export_sockets:
             copy_sock.select_set(True)
         bpy.context.view_layer.objects.active = export_arm
-        bounds = _mesh_bounds(export_meshes)
+        # glTF stores the bind pose. Sample the same pose for the sidecar, independent
+        # of the playhead and of the last frame visited during root-motion extraction.
+        if bake:
+            scene.frame_set(frame_start)
+        pose_position = export_arm.data.pose_position
+        export_arm.data.pose_position = "REST"
+        bpy.context.view_layer.update()
+        bounds = _mesh_bounds(export_meshes) if write_manifest and profile_name == "lampiao_gltf" else None
         sockets = []
-        for sock, copy_sock in export_sockets:
+        for copy_sock in export_sockets:
             m = copy_sock.matrix_world
             sockets.append({
                 "name": copy_sock.name,
@@ -719,16 +720,16 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
                 "up": [round(float(x), 6) for x in m.col[2][:3]],
             })
 
+        export_arm.data.pose_position = pose_position
+        bpy.context.view_layer.update()
+
         if fmt == "PSK":
             # PSK mesh + skeleton; with a bake, the baked action also goes to <name>.psa next to it.
             psk_io.write_psk(filepath, export_arm, export_meshes, unit_scale=100.0)
             if baked_action is not None:
                 psa_path = os.path.splitext(filepath)[0] + ".psa"
-                start = frame_start if frame_start is not None else bpy.context.scene.frame_start
-                end = frame_end if frame_end is not None else bpy.context.scene.frame_end
-                psk_io.write_psa(psa_path, export_arm, [(arm.animation_data.action.name if arm.animation_data and
-                                                         arm.animation_data.action else "baked",
-                                                         baked_action, start, end)], unit_scale=100.0)
+                psk_io.write_psa(psa_path, export_arm, [(clip_name, baked_action, frame_start, frame_end)],
+                                 unit_scale=100.0)
         elif fmt == "FBX":
             kwargs = _filtered_kwargs(bpy.ops.export_scene.fbx, {
                 "filepath": filepath,
@@ -756,34 +757,34 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
                 "export_apply": True,
                 "export_extras": bool(is_lampiao),
                 "export_animations": bool(bake),
-                "export_bake_animation": bool(bake) and baked_action is None,
+                # Only the active bake belongs in this delivery. Blender otherwise
+                # collects compatible actions from the entire file for a single rig.
+                "export_animation_mode": "ACTIVE_ACTIONS",
+                "export_anim_single_armature": False,
+                "export_nla_strips_merged_animation_name": clip_name,
                 "export_force_sampling": bool(is_lampiao),
                 "export_optimize_animation_size": not bool(is_lampiao),
                 "export_anim_slide_to_zero": bool(is_lampiao),
-                "export_nla_strips": True,
                 "export_morph": bool(is_lampiao),
                 "export_morph_normal": bool(is_lampiao),
                 "export_all_influences": False,
                 "export_skins": True,
             })
-            bpy.ops.export_scene.gltf(**kwargs)
+            if "FINISHED" not in bpy.ops.export_scene.gltf(**kwargs):
+                raise RuntimeError("glTF export was cancelled")
 
         # Animation contract of the baked clip: pose markers and loop/speed_mps of the source action.
         contract_path = None
         if baked_action is not None and fmt in ("GLB", "GLTF_SEPARATE"):
-            scene = bpy.context.scene
             fps = scene.render.fps / scene.render.fps_base
-            start = int(frame_start if frame_start is not None else scene.frame_start)
-            end = int(frame_end if frame_end is not None else scene.frame_end)
-            source = arm.animation_data.action if arm.animation_data else None
             contract_path = write_animation_contract(
-                filepath, [clip_terms(source, baked_action.name, start, end, fps)], fps
+                filepath, [clip_terms(source, clip_name, frame_start, frame_end, fps)], fps
             )
 
         # Ecosystem sidecar manifest + optional lampiao bridge hook (SPEC §9.4.2).
         manifest_path = None
         if write_manifest and profile_name == "lampiao_gltf":
-            act_name = baked_action.name if baked_action is not None else None
+            act_name = clip_name if baked_action is not None else None
             extra = {
                 "axes": {"authoring": "Z up, -Y forward (Blender)", "export": "glTF Y up, +Z forward",
                          "socket": "local +Y forward, +Z up"},
@@ -811,11 +812,30 @@ def export_character(arm, mesh_objects, profile_name: str, rig_type: str,
             bpy.ops.object.select_all(action="DESELECT")
         except RuntimeError:
             pass
-        for _sock, copy_sock in export_sockets:
+        for copy_sock in export_sockets:
             bpy.data.objects.remove(copy_sock, do_unlink=True)
         for sock, name in renamed_sockets:
             sock.name = name
         for mesh_obj in export_meshes:
             bpy.data.objects.remove(mesh_obj, do_unlink=True)
-        bpy.data.objects.remove(export_arm, do_unlink=True)
+        # The glTF exporter can leave an extra user on these private copies.
+        for data in mesh_copies:
+            bpy.data.meshes.remove(data, do_unlink=True)
+        if export_arm is not None:
+            # A failed bake can leave its new action on the copy before the
+            # helper returns it. Never remove the action shared with the source.
+            if baked_action is None and export_arm.animation_data:
+                candidate = export_arm.animation_data.action
+                if candidate != source:
+                    baked_action = candidate
+            data = export_arm.data
+            bpy.data.objects.remove(export_arm, do_unlink=True)
+            if data.users == 0:
+                bpy.data.armatures.remove(data)
+        if baked_action is not None and baked_action != source and baked_action.users == 0:
+            bpy.data.actions.remove(baked_action)
+        scene.frame_set(saved_frame[0], subframe=saved_frame[1])
+        for obj in selected:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = active
     return filepath

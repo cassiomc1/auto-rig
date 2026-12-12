@@ -61,7 +61,7 @@ fn kind_of(c: &ClipSummary) -> (Kind, &'static str) {
         (Kind::Flight, "name")
     } else if ONE_SHOT_WORDS.iter().any(|w| has(w)) {
         (Kind::OneShot, "name")
-    } else if c.rotation_seam_deg < 0.5 && c.translation_seam < 0.01 {
+    } else if crate::anim_contract::closed_seam(c) {
         (Kind::Loop, "seam")
     } else {
         (Kind::OneShot, "seam")
@@ -118,7 +118,9 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
         // locomotion speeds from the contract: each threshold halfway to the next slower clip (0 for the slowest)
         let mut speeds: Vec<f64> = clips
             .iter()
-            .filter_map(|c| contract.terms(&c.name).and_then(|t| t.speed_mps))
+            .filter_map(|c| contract.terms(&c.name))
+            .filter(|t| t.looping != Some(false))
+            .filter_map(|t| t.speed_mps)
             .filter(|v| v.is_finite() && *v > 0.0)
             .collect();
         speeds.sort_by(f64::total_cmp);
@@ -127,12 +129,12 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
             let Some(t) = contract.terms(&c.name) else {
                 continue;
             };
-            if let Some(v) = t.speed_mps.filter(|v| v.is_finite() && *v > 0.0) {
+            if t.looping == Some(false) {
+                *k = (Kind::OneShot, "contract");
+            } else if let Some(v) = t.speed_mps.filter(|v| v.is_finite() && *v > 0.0) {
                 let i = speeds.iter().position(|s| *s == v).unwrap_or(0);
                 let below = if i == 0 { 0.0 } else { speeds[i - 1] };
                 *k = (Kind::Move((below + v) * 0.5), "contract");
-            } else if t.looping == Some(false) {
-                *k = (Kind::OneShot, "contract");
             } else if t.looping == Some(true) {
                 *k = match k.0 {
                     Kind::OneShot => (Kind::Loop, "contract"),
@@ -217,7 +219,12 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
                 "events".into(),
                 crate::anim_contract::events_json(&t.events),
             ));
-            state.extend(t.extra.iter().cloned());
+            // A custom property must never shadow a generated state field in JSON.
+            for (key, value) in &t.extra {
+                if !state.iter().any(|(k, _)| k == key) {
+                    state.push((key.clone(), value.clone()));
+                }
+            }
         }
         states.push(Json::obj(state));
         match k {
@@ -461,7 +468,7 @@ mod tests {
                 r#"{"clips": [{"name": "Stroll", "loop": true, "speed_mps": 1.2},
                     {"name": "Dash", "loop": true, "speed_mps": 6.0},
                     {"name": "Attack", "loop": true, "events": {"hit": 0.3}},
-                    {"name": "Spin", "loop": false}]}"#,
+                    {"name": "Spin", "loop": false, "speed_mps": 3, "kind": "loop", "root_motion": true}]}"#,
             )
             .unwrap(),
         )
@@ -495,6 +502,17 @@ mod tests {
         assert_eq!(
             state("Spin").get("kind").and_then(Json::as_str),
             Some("one_shot")
+        );
+        assert!(whens(&sm, "*").contains(&("Spin".into(), "trigger:spin".into())));
+        assert_eq!(state("Spin").get("root_motion"), Some(&Json::Bool(true)));
+        assert_eq!(
+            state("Spin")
+                .as_obj()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k == "kind")
+                .count(),
+            1
         );
         let ev = state("Attack")
             .get("events")

@@ -906,31 +906,55 @@ def main():
     socket.matrix_world = arm.matrix_world @ arm.data.bones[hand_bone].matrix_local if hand_bone else arm.matrix_world
     bpy.context.view_layer.update()
 
+    def export_data():
+        return {(type(x).__name__, x.name) for ids in (bpy.data.actions, bpy.data.meshes, bpy.data.armatures)
+                for x in ids}
+
     for label, root_motion, filename in (
         ("bake", False, "character1_bake.glb"),
         ("bake+root-motion", True, "character1_bake_root.glb"),
     ):
         path = os.path.join(OUT_DIR, filename)
+        scene.frame_set(7)
+        before = export_data()
         try:
             export_ops.export_character(
                 arm, [mesh_obj], "lampiao_gltf", "UNIVERSAL", path,
-                bake=True, root_motion=root_motion, frame_start=1, frame_end=10,
+                bake=not root_motion, root_motion=root_motion, frame_start=1, frame_end=10,
             )
             data = open(path, "rb").read()
             json_len = struct.unpack_from("<I", data, 12)[0]
             doc = json.loads(data[20:20 + json_len])
             anims = doc.get("animations", [])
             channels = sum(len(a.get("channels", [])) for a in anims)
-            check(len(anims) >= 1 and channels >= 1,
+            check(scene.frame_current == 7 and arm.animation_data.action == src_action
+                  and bpy.data.objects.get("SOCKET_hand.R") == socket,
+                  f"{label} restores the playhead, source action and socket")
+            check(before == export_data(), f"{label} leaves no temporary actions, meshes or armatures")
+            check([a.get("name") for a in anims] == [src_action.name] and channels >= 1,
                   f"{label} GLB has animation ({len(anims)} clip(s), {channels} channels)")
+            if root_motion:
+                # The authored 0.5 m trajectory must be on the armature, even when
+                # the playhead was midway through the clip at export time.
+                anim = anims[0]
+                channel = next(c for c in anim["channels"] if c["target"]["path"] == "translation"
+                               and doc["nodes"][c["target"]["node"]]["name"] == arm.name + "_export")
+                acc = doc["accessors"][anim["samplers"][channel["sampler"]]["output"]]
+                view = doc["bufferViews"][acc["bufferView"]]
+                offset = 28 + json_len + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+                last = offset + (acc["count"] - 1) * view.get("byteStride", 12)
+                x0, x1 = (struct.unpack_from("<f", data, at)[0] for at in (offset, last))
+                check(abs(x0) < 1e-5 and abs(x1 - 0.5) < 1e-5,
+                      f"{label} armature translates from {x0:.4f} to {x1:.4f} m")
             stem = os.path.splitext(path)[0]
             contract = json.load(open(stem + ".animation-contract.json", encoding="utf-8"))
             clip = contract["clips"][0]
-            check(clip.get("loop") is True and clip.get("speed_mps") == 1.25
+            check(clip["name"] == src_action.name and clip.get("loop") is True and clip.get("speed_mps") == 1.25
                   and [e["name"] for e in clip["events"]] == ["footstep.L", "hit"],
                   f"{label} animation contract carries loop, speed and pose-marker events")
             manifest = json.load(open(stem + ".manifest.json", encoding="utf-8"))
-            check([s["name"] for s in manifest.get("sockets", [])] == ["SOCKET_hand.R"]
+            check(manifest["actions"] == [{"name": src_action.name, "frame_start": 1, "frame_end": 10}]
+                  and [s["name"] for s in manifest.get("sockets", [])] == ["SOCKET_hand.R"]
                   and manifest.get("height", 0) > 0.5,
                   f"{label} manifest lists the socket and the mesh height")
             check(any(n.get("name") == "SOCKET_hand.R" for n in doc.get("nodes", [])),
@@ -948,6 +972,22 @@ def main():
                       f"{res.stdout[-400:] if res.returncode else 'ok'}{res.stderr[-300:]}")
         except Exception as exc:
             check(False, f"{label} export raised: {exc}")
+
+    # A failed export must also undo the temporary socket rename and data copies.
+    from unittest.mock import patch
+    before = export_data()
+    active = bpy.context.view_layer.objects.active
+    selected = set(bpy.context.selected_objects)
+    with patch.object(export_ops.skin_ops, "post_process_weights", side_effect=RuntimeError("test failure")):
+        try:
+            export_ops.export_character(arm, [mesh_obj], "lampiao_gltf", "UNIVERSAL",
+                                        os.path.join(OUT_DIR, "cancelled.glb"))
+            check(False, "simulated export failure was propagated")
+        except RuntimeError as exc:
+            check(str(exc) == "test failure" and before == export_data()
+                  and arm.animation_data.action == src_action and bpy.data.objects.get("SOCKET_hand.R") == socket
+                  and active == bpy.context.view_layer.objects.active and selected == set(bpy.context.selected_objects),
+                  "failed export restores source data, selection and socket names")
 
     # Unreal PSK/PSA: mesh + skeleton, baked animation next to it; parsed back here and by the Rust CLI.
     try:

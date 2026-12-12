@@ -13,7 +13,7 @@
 //!   exporter turns those into local -Z and +Y, which is what is measured here.
 //!
 //! Mesh bounds come from the POSITION accessors' `min`/`max` (required by glTF) through each mesh node's world
-//! transform, so the check reads only the JSON chunk.
+//! transform. Animation timing and loop seams come from the GLB animation samples.
 
 use crate::json::Json;
 
@@ -79,41 +79,46 @@ fn local(node: &Json) -> M4 {
     ]
 }
 
-/// World matrix of every node (nodes outside the scene graph keep their local matrix).
-fn world_matrices(doc: &Json) -> Vec<M4> {
-    let nodes = doc
-        .get("nodes")
+fn array<'a>(doc: &'a Json, key: &str) -> &'a [Json] {
+    doc.get(key)
         .and_then(Json::as_arr)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[], Vec::as_slice)
+}
+
+fn node_index(v: &Json, count: usize) -> Result<usize, String> {
+    v.as_f64()
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < count as f64)
+        .map(|n| n as usize)
+        .ok_or_else(|| format!("expected a node index in 0..{count}"))
+}
+
+/// Walk each tree once, composing transforms parent first. Retain the same parents for socket checks.
+fn world_matrices(nodes: &[Json]) -> Result<(Vec<M4>, Vec<Option<usize>>), String> {
     let mut parent = vec![None; nodes.len()];
+    let mut children = vec![Vec::new(); nodes.len()];
     for (i, n) in nodes.iter().enumerate() {
-        for c in n
-            .get("children")
-            .and_then(Json::as_arr)
-            .map_or(&[][..], Vec::as_slice)
-        {
-            if let Some(c) = c.as_f64().map(|c| c as usize).filter(|c| *c < nodes.len()) {
-                parent[c] = Some(i);
+        for child in array(n, "children") {
+            let c = node_index(child, nodes.len())?;
+            if parent[c].replace(i).is_some() {
+                return Err(format!("node {c} occurs more than once as a child"));
             }
+            children[i].push(c);
         }
     }
-    (0..nodes.len())
-        .map(|i| {
-            let mut m = local(&nodes[i]);
-            let mut p = parent[i];
-            let mut guard = 0;
-            while let Some(k) = p {
-                m = mul(&local(&nodes[k]), &m);
-                p = parent[k];
-                guard += 1;
-                if guard > nodes.len() {
-                    break;
-                }
-            }
-            m
-        })
-        .collect()
+    let mut world: Vec<_> = nodes.iter().map(local).collect();
+    let mut stack: Vec<_> = (0..nodes.len()).filter(|&i| parent[i].is_none()).collect();
+    let mut visited = 0;
+    while let Some(i) = stack.pop() {
+        visited += 1;
+        for &c in &children[i] {
+            world[c] = mul(&world[i], &world[c]);
+            stack.push(c);
+        }
+    }
+    if visited != nodes.len() {
+        return Err("cycle in the GLB node hierarchy".into());
+    }
+    Ok((world, parent))
 }
 
 /// Whether `name` follows `SOCKET_<role>[.L|.R]`.
@@ -168,29 +173,35 @@ pub fn load_expected(
     contract: Option<&str>,
     height: Option<f64>,
 ) -> Result<Expected, String> {
-    let p = std::path::Path::new(glb_path);
-    let stem = p.with_extension("");
-    let read = |f: &std::path::Path| -> Result<Json, String> {
+    use std::path::{Path, PathBuf};
+    let p = Path::new(glb_path);
+    let read = |f: &Path| -> Result<Json, String> {
         let t =
             std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
-        crate::json::parse(&t)
+        crate::json::parse(&t).map_err(|e| format!("{}: {e}", f.display()))
     };
-    let mpath = manifest.map(std::path::PathBuf::from).or_else(|| {
-        let d = std::path::PathBuf::from(format!("{}.manifest.json", stem.display()));
-        d.exists().then_some(d)
-    });
-    let manifest = mpath.as_deref().map(read).transpose()?;
-    let cpath = contract.map(std::path::PathBuf::from).or_else(|| {
-        let from_manifest = manifest
-            .as_ref()
-            .and_then(|m| m.get("animation_contract"))
-            .and_then(Json::as_str)
-            .map(|f| p.parent().unwrap_or(std::path::Path::new(".")).join(f));
-        let d = std::path::PathBuf::from(format!("{}.animation-contract.json", stem.display()));
-        from_manifest
-            .filter(|f| f.exists())
-            .or_else(|| d.exists().then_some(d))
-    });
+    let mpath = manifest.map_or_else(|| p.with_extension("manifest.json"), PathBuf::from);
+    let manifest = if manifest.is_some() || mpath.exists() {
+        let m = read(&mpath)?;
+        if m.as_obj().is_none() {
+            return Err(format!("{}: expected a manifest object", mpath.display()));
+        }
+        Some(m)
+    } else {
+        None
+    };
+    // A declared contract is required, even when a different sidecar sits next to the GLB.
+    let cpath = if let Some(path) = contract {
+        Some(PathBuf::from(path))
+    } else if let Some(value) = manifest.as_ref().and_then(|m| m.get("animation_contract")) {
+        let path = value
+            .as_str()
+            .ok_or("manifest animation_contract must be a path")?;
+        Some(mpath.with_file_name(path))
+    } else {
+        let path = p.with_extension("animation-contract.json");
+        path.exists().then_some(path)
+    };
     let contract = cpath
         .as_deref()
         .map(|f| read(f).and_then(|v| crate::anim_contract::parse(&v)))
@@ -204,25 +215,14 @@ pub fn load_expected(
 
 /// The round-trip report of an exported GLB (see the module docs); `ok` is false on any error.
 pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
-    let doc = crate::glb_anim::glb_json(glb)?;
+    let (doc, summaries) = crate::glb_anim::document_and_clips(glb)?;
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let world = world_matrices(&doc);
-    let nodes = doc
-        .get("nodes")
-        .and_then(Json::as_arr)
-        .cloned()
-        .unwrap_or_default();
-    let meshes = doc
-        .get("meshes")
-        .and_then(Json::as_arr)
-        .cloned()
-        .unwrap_or_default();
-    let accessors = doc
-        .get("accessors")
-        .and_then(Json::as_arr)
-        .cloned()
-        .unwrap_or_default();
+
+    let nodes = array(&doc, "nodes");
+    let meshes = array(&doc, "meshes");
+    let accessors = array(&doc, "accessors");
+    let (world, parent) = world_matrices(nodes)?;
     // mesh bounds
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for (i, n) in nodes.iter().enumerate() {
@@ -273,10 +273,14 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
         .manifest
         .as_ref()
         .and_then(|m| m.get("height"))
-        .and_then(Json::as_f64);
+        .map(|v| v.as_f64().ok_or("manifest height must be a number"))
+        .transpose()?;
     let expected_height = want.height.or(manifest_height);
-    if let (Some(h), true) = (expected_height, has_mesh) {
-        if h > 0.0 && ((height - h) / h).abs() > 0.01 {
+    if let Some(h) = expected_height {
+        if !h.is_finite() || h <= 0.0 {
+            return Err("expected height must be a finite positive number of metres".into());
+        }
+        if has_mesh && ((height - h) / h).abs() > 0.01 {
             errors.push(format!(
                 "height {height:.4} is {:+.2}% off the expected {h:.4} (1% allowed)",
                 (height / h - 1.0) * 100.0
@@ -291,7 +295,15 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
         ));
     }
     // skeleton
-    let joints = crate::glb_anim::skin_joint_names(glb).unwrap_or_default();
+    let joint_nodes: std::collections::BTreeSet<usize> = array(&doc, "skins")
+        .iter()
+        .flat_map(|skin| array(skin, "joints"))
+        .map(|j| node_index(j, nodes.len()))
+        .collect::<Result<_, _>>()?;
+    let joints: Vec<_> = joint_nodes
+        .iter()
+        .map(|&i| nodes[i].get("name").and_then(Json::as_str).unwrap_or("?"))
+        .collect();
     if let Some(want_joints) = want
         .manifest
         .as_ref()
@@ -302,11 +314,11 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
         let missing: Vec<&str> = want_joints
             .iter()
             .copied()
-            .filter(|j| !joints.iter().any(|g| g == j))
+            .filter(|j| !joints.contains(j))
             .collect();
         let extra: Vec<&str> = joints
             .iter()
-            .map(String::as_str)
+            .copied()
             .filter(|g| !want_joints.contains(g))
             .collect();
         if !missing.is_empty() {
@@ -319,68 +331,24 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
         }
     }
     // clips
-    let clips: Vec<String> = crate::glb_anim::clip_summaries(glb)?
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-    let has_clip = |n: &str| {
-        clips
-            .iter()
-            .any(|c| c == n || crate::glb_anim::clip_matches(c, n))
-    };
-    let mut wanted_clips: Vec<String> = Vec::new();
-    if let Some(acts) = want
-        .manifest
-        .as_ref()
-        .and_then(|m| m.get("actions"))
-        .and_then(Json::as_arr)
-    {
-        wanted_clips.extend(
-            acts.iter()
-                .filter_map(|a| a.get("name").and_then(Json::as_str))
-                .map(str::to_string),
-        );
+    let clips: Vec<&str> = summaries.iter().map(|c| c.name.as_str()).collect();
+    if let Some(contract) = &want.contract {
+        crate::anim_contract::validate(contract, &summaries, &mut errors, &mut warnings);
     }
-    if let Some(c) = &want.contract {
-        wanted_clips.extend(c.clips.iter().map(|t| t.name.clone()));
-    }
-    wanted_clips.sort();
-    wanted_clips.dedup();
-    for n in &wanted_clips {
-        if !has_clip(n) {
-            errors.push(format!(
-                "clip '{n}' is promised but not in the GLB (has {clips:?})"
-            ));
-        }
-    }
-    // sockets
-    let joint_nodes: Vec<usize> = doc
-        .get("skins")
-        .and_then(Json::as_arr)
-        .map(|s| {
-            s.iter()
-                .flat_map(|k| {
-                    k.get("joints")
-                        .and_then(Json::as_arr)
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .filter_map(|j| j.as_f64().map(|j| j as usize))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut parent = vec![None; nodes.len()];
-    for (i, n) in nodes.iter().enumerate() {
-        for c in n
-            .get("children")
-            .and_then(Json::as_arr)
-            .map_or(&[][..], Vec::as_slice)
-        {
-            if let Some(c) = c.as_f64().map(|c| c as usize).filter(|c| *c < nodes.len()) {
-                parent[c] = Some(i);
+    if let Some(manifest) = &want.manifest {
+        for action in array(manifest, "actions") {
+            let name = action
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("manifest action needs a name")?;
+            if !clips.iter().any(|c| crate::glb_anim::clip_matches(c, name)) {
+                errors.push(format!(
+                    "clip '{name}' is promised but not in the GLB (has {clips:?})"
+                ));
             }
         }
     }
+    // sockets
     let mut socket_rows = Vec::new();
     let mut found = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
@@ -536,6 +504,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_manifest_resolves_its_own_contract_and_requires_it() {
+        let dir = std::env::temp_dir().join(format!("arpc-sidecars-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let manifest = dir.join("hero.manifest.json");
+        let contract = dir.join("custom.json");
+        let load = || load_expected("hero.glb", manifest.to_str(), None, None);
+        std::fs::write(&manifest, r#"{"animation_contract":"custom.json"}"#).unwrap();
+        assert!(load().unwrap_err().contains("custom.json"));
+        std::fs::write(&contract, r#"{"clips":{"Walk":{}}}"#).unwrap();
+        assert_eq!(load().unwrap().contract.unwrap().clips[0].name, "Walk");
+        std::fs::remove_file(contract).unwrap();
+        std::fs::remove_file(manifest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_hierarchies_have_no_world_transforms() {
+        for doc in [
+            r#"[{"children":[1]},{"children":[0]}]"#,
+            r#"[{"children":[2]},{"children":[2]},{}]"#,
+            r#"[{"children":[-1]}]"#,
+        ] {
+            let nodes = crate::json::parse(doc).unwrap();
+            assert!(world_matrices(nodes.as_arr().unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn socket_names_follow_the_convention() {
         for ok in [
             "SOCKET_hand.R",
@@ -565,7 +561,7 @@ mod tests {
                           {"translation": [1, 0, 0], "scale": [2, 2, 2]}]}"#,
         )
         .unwrap();
-        let w = world_matrices(&doc);
+        let (w, _) = world_matrices(array(&doc, "nodes")).unwrap();
         // the child's +X offset, turned 90 deg about Y by the parent, lands on -Z
         let p = apply(&w[1], [0.0; 3], 1.0);
         assert!(

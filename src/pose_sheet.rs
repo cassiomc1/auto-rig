@@ -328,27 +328,52 @@ fn step_bone(s: &Step) -> &[&'static str] {
     }
 }
 
-fn descendants(bones: &[MetricBone], root: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_string()];
-    while let Some(n) = stack.pop() {
-        for (i, b) in bones.iter().enumerate() {
-            if b.name == n {
-                out.push(i);
-            }
-            if b.parent.as_deref() == Some(n.as_str()) {
-                stack.push(b.name.clone());
-            }
+/// Build the hierarchy once per sheet. A parent outside the supplied skeleton
+/// is a root, as is common for a deform-only subset.
+fn bone_children(bones: &[MetricBone]) -> Result<Vec<Vec<usize>>, String> {
+    let mut names = HashMap::new();
+    for (i, b) in bones.iter().enumerate() {
+        if names.insert(b.name.as_str(), i).is_some() {
+            return Err(format!("duplicate bone '{}'", b.name));
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    let mut children = vec![Vec::new(); bones.len()];
+    let mut stack = Vec::new();
+    for (i, b) in bones.iter().enumerate() {
+        if let Some(&parent) = b.parent.as_deref().and_then(|p| names.get(p)) {
+            children[parent].push(i);
+        } else {
+            stack.push(i);
+        }
+    }
+    let mut visited = 0;
+    while let Some(i) = stack.pop() {
+        visited += 1;
+        stack.extend(&children[i]);
+    }
+    if visited != bones.len() {
+        return Err("cycle in the pose sheet bone hierarchy".into());
+    }
+    Ok(children)
+}
+
+/// Parallel directions have no unique bend plane. Pick a stable perpendicular
+/// axis so a half turn still works for a bone along any world axis.
+fn turn_axis(cur: Vec3, toward: Vec3) -> Vec3 {
+    let axis = cur.cross(toward);
+    if axis.length() >= crate::mathx::MIN_BONE_LENGTH {
+        axis
+    } else if cur.x.abs() < 0.9 {
+        cur.cross(v(1.0, 0.0, 0.0))
+    } else {
+        cur.cross(v(0.0, 1.0, 0.0))
+    }
 }
 
 /// Per-bone transforms of a pose, or the names it could not find.
 fn pose_transforms(
     bones: &[MetricBone],
+    children: &[Vec<usize>],
     pose: &Pose,
 ) -> Result<(Vec<Affine>, Vec<usize>), Vec<String>> {
     let mut missing = Vec::new();
@@ -374,26 +399,19 @@ fn pose_transforms(
         let rot = match s {
             Step::Bend { toward, deg, .. } => {
                 let cur = m[bi].rot(b.tail - b.head).normalized();
-                let mut axis = cur.cross(toward.normalized());
-                if axis.length() < 1e-4 {
-                    axis = cur.cross(Vec3::new(1.0, 0.0, 0.0));
-                }
-                Affine::about(axis, deg.to_radians(), head)
+                Affine::about(turn_axis(cur, toward.normalized()), deg.to_radians(), head)
             }
             Step::Aim { dir, .. } => {
                 let cur = m[bi].rot(b.tail - b.head).normalized();
                 let want = dir.normalized();
-                let axis = cur.cross(want);
-                let angle = cur.dot(want).clamp(-1.0, 1.0).acos();
-                if axis.length() < 1e-6 {
-                    Affine::ID
-                } else {
-                    Affine::about(axis, angle, head)
-                }
+                let angle = cur.cross(want).length().atan2(cur.dot(want));
+                Affine::about(turn_axis(cur, want), angle, head)
             }
         };
-        for d in descendants(bones, &b.name) {
+        let mut stack = vec![bi];
+        while let Some(d) = stack.pop() {
             m[d] = rot.after(&m[d]);
+            stack.extend(&children[d]);
         }
         joints.push(bi);
     }
@@ -462,13 +480,17 @@ pub fn sheet(
             positions.len()
         ));
     }
+    if triangles.is_empty() || triangles.iter().flatten().any(|&i| i >= positions.len()) {
+        return Err("pose sheet needs triangles with valid vertex indices".into());
+    }
+    let children = bone_children(bones)?;
     let edges = triangle_edges(triangles);
     let rest_volume = cone_volume(positions, triangles, Vec3::new(0.0, 0.0, 0.0));
     let mut rows = Vec::new();
     let (mut worst, mut worst_name) = (0.0_f64, String::new());
     let mut skipped = 0;
     for pose in poses {
-        let (m, joints) = match pose_transforms(bones, pose) {
+        let (m, joints) = match pose_transforms(bones, &children, pose) {
             Ok(x) => x,
             Err(missing) => {
                 skipped += 1;
@@ -720,7 +742,7 @@ mod tests {
                 dir: v(1.0, 0.0, 0.0),
             }],
         };
-        let (m, _) = pose_transforms(&b, &pose).unwrap();
+        let (m, _) = pose_transforms(&b, &bone_children(&b).unwrap(), &pose).unwrap();
         let tip = m[1].apply(b[1].tail);
         assert!((tip - Vec3::new(1.0, 0.0, 1.0)).length() < 1e-4, "{tip:?}");
         assert_eq!(detect_family(&b), "human");
@@ -728,6 +750,24 @@ mod tests {
             assert!(!family_poses(f).unwrap().is_empty());
         }
         assert!(family_poses("fish").is_err());
+    }
+
+    #[test]
+    fn opposite_aim_moves_the_whole_chain_and_cycles_are_rejected() {
+        let (p, t, w, mut bones) = tube(0.2);
+        let pose = Pose {
+            name: "reverse",
+            steps: vec![Step::Aim {
+                bone: vec!["thigh_stretch.l"],
+                dir: v(0.0, 0.0, -1.0),
+            }],
+        };
+        let (m, _) = pose_transforms(&bones, &bone_children(&bones).unwrap(), &pose).unwrap();
+        assert!((m[1].apply(bones[1].tail) - v(0.0, 0.0, -2.0)).length() < 1e-5);
+        bones[0].parent = Some(bones[1].name.clone());
+        assert!(sheet(&p, &t, &w, &bones, &[pose])
+            .unwrap_err()
+            .contains("cycle"));
     }
 
     #[test]
@@ -745,7 +785,8 @@ mod tests {
         let poses = family_poses("human").unwrap();
         let tip = |pose: &str, bone: &str| {
             let p = poses.iter().find(|p| p.name == pose).unwrap();
-            let (m, _) = pose_transforms(&bones, p).expect("the human preset has every pose bone");
+            let (m, _) = pose_transforms(&bones, &bone_children(&bones).unwrap(), p)
+                .expect("the human preset has every pose bone");
             let i = bones.iter().position(|b| b.name == bone).unwrap();
             (bones[i].tail, m[i].apply(bones[i].tail))
         };
@@ -783,7 +824,7 @@ mod tests {
             assert_eq!(detect_family(&bones), family);
             for pose in family_poses(family).unwrap() {
                 assert!(
-                    pose_transforms(&bones, &pose).is_ok(),
+                    pose_transforms(&bones, &bone_children(&bones).unwrap(), &pose).is_ok(),
                     "{family}: {} misses bones",
                     pose.name
                 );

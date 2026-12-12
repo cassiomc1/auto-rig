@@ -997,6 +997,11 @@ pub fn animation_extras(data: &[u8]) -> Result<Vec<(String, Json)>, String> {
 
 /// Name, length and loop seams of every clip in a GLB (channels it cannot read are left out of the seams).
 pub fn clip_summaries(data: &[u8]) -> Result<Vec<ClipSummary>, String> {
+    document_and_clips(data).map(|(_, clips)| clips)
+}
+
+/// Delivery checks need both the hierarchy and the animation summaries.
+pub(crate) fn document_and_clips(data: &[u8]) -> Result<(Json, Vec<ClipSummary>), String> {
     let glb = parse_glb(data)?;
     let mut out = Vec::new();
     for (k, anim) in arr(&glb.doc, "animations").iter().enumerate() {
@@ -1052,7 +1057,7 @@ pub fn clip_summaries(data: &[u8]) -> Result<Vec<ClipSummary>, String> {
             translation_seam: tr,
         });
     }
-    Ok(out)
+    Ok((glb.doc, out))
 }
 
 // ---------------------------------------------------------------- stepped clips ("on twos")
@@ -2001,6 +2006,47 @@ mod tests {
             list[0].rotation_seam_deg
         );
         assert!((list[0].translation_seam - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn delivery_checks_contract_terms_against_the_exported_animation() {
+        let (rot, tr) = ramp(9);
+        let data = patch_json(
+            &glb(&rot, &tr),
+            r#""nodes":[{"name":"root"}]"#,
+            r#""nodes":[{"name":"root"},{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":2}}]}]"#,
+        );
+        let data = patch_json(
+            &data,
+            r#""type":"VEC3""#,
+            r#""type":"VEC3","min":[0,0,0],"max":[1,2,1]"#,
+        );
+        let mut want = crate::delivery::Expected {
+            height: Some(2.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::delivery::check(&data, &want).unwrap().get("ok"),
+            Some(&Json::Bool(true))
+        );
+        want.contract = Some(
+            crate::anim_contract::parse(
+                &crate::json::parse(
+                    r#"{"clips":{"Walk":{"loop":true,"speed_mps":-1,"events":{"step":3}}}}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let report = crate::delivery::check(&data, &want).unwrap();
+        assert_eq!(report.get("ok"), Some(&Json::Bool(false)));
+        let errors = report.get("errors").unwrap().as_arr().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().any(|e| e.as_str().unwrap().contains("step")));
+        assert!(errors
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("speed_mps")));
+        assert_eq!(report.get("warnings").unwrap().as_arr().unwrap().len(), 1);
     }
 
     #[test]
