@@ -172,6 +172,23 @@ def test_accessory(AO, mode):
         check(_deviation(before, after) > 0.05, "rigid: the ponytail follows the head")
 
 
+def test_accessory_name_collision(AO):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    body, ponytail, mesh = _character_with_ponytail()
+    body.data.bones["spine"].name = "hair_r1"
+    mask = mesh.vertex_groups.new(name="hair_r2")
+    mask.add([0], 0.25, "REPLACE")
+    before = _world_verts(mesh)
+    names = AO.merge_accessory(ponytail, body, prefix="hair_", spring={"stiffness": 0.2})
+    bpy.context.view_layer.update()
+    check(names == ["hair_r1.001", "hair_r2.001"], "merge avoids existing body bones and paint masks")
+    check("arpc_spring" not in body.pose.bones["hair_r1"] and body.data.bones["hair_r1"].parent is None,
+          "merge leaves the original body hierarchy and spring settings intact")
+    check(mesh.vertex_groups[names[1]].weight(0) == 1 and mesh.vertex_groups["hair_r2"].weight(0) == 0.25,
+          "merge keeps distinct skin and mask weights")
+    check(_deviation(before, _world_verts(mesh)) < 1e-4, "merge with name collisions preserves the pose")
+
+
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.join(repo_root, "blender"))
@@ -181,6 +198,7 @@ def main():
     test_retarget(RO)
     test_accessory(AO, "rigid")
     test_accessory(AO, "merged")
+    test_accessory_name_collision(AO)
     print(f"\n{len(FAILURES)} failure(s)" if FAILURES else "\nOK")
     sys.exit(1 if FAILURES else 0)
 

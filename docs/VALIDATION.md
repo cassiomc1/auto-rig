@@ -26,17 +26,20 @@ installed; they cannot be completed from this repository alone.
 ```bash
 cargo fmt --check                                              # Rust formatting
 cargo clippy --all-targets -- -D warnings                      # Strict lints (clippy.toml + Cargo.toml)
-cargo test                                                     # Rust core (232 tests: 213 unit + 19 integration)
+cargo test --locked                                            # Rust unit and integration tests
+cargo build --locked                                           # CLI for MCP and Blender checks
+python3 tests/test_mcp_blender.py                              # stdio to Blender, GLB and sidecars
+cargo build --release --locked                                 # CLI for the examples below
 ./target/release/arp-clone audit <rig.json>                    # Pure-Rust Rig Perfection Auditor (G1..G5/G6)
 ./target/release/arp-clone validate-glb <file.glb> --lampiao   # Pure-Rust structural GLB validator
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_blender_host.py     # Blender binding (141 checks locally on 5.3; CI uses 4.5)
+  --python-exit-code 1 --python tests/test_blender_host.py     # Blender binding (CI uses 4.5)
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_spring_bake.py      # spring-bone bake (16 checks)
+  --python-exit-code 1 --python tests/test_spring_bake.py      # spring-bone bake
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_blocky_accessory.py # blocky_r15 + accessory merge (16 checks)
+  --python-exit-code 1 --python tests/test_blocky_accessory.py # blocky_r15 + accessory merge
 blender --background --factory-startup \
-  --python-exit-code 1 --python tests/test_quadruped_host.py   # dog/horse four-leg IK/FK (118 checks)
+  --python-exit-code 1 --python tests/test_quadruped_host.py   # dog/horse four-leg IK/FK
 python3 scripts/validate_glb.py --lampiao <file.glb>           # Python glTF structural validation
 blender --background --factory-startup \
   --python scripts/benchmark_blender.py                        # bind/export timings

@@ -21,6 +21,106 @@ pub struct ActionRange {
     pub frame_end: i64,
 }
 
+impl ActionRange {
+    pub fn from_json(action: &Json) -> Result<Self, String> {
+        let name = action
+            .get("name")
+            .and_then(Json::as_str)
+            .ok_or("missing action name")?;
+        let frame = |key: &str| {
+            action
+                .get(key)
+                .and_then(Json::as_f64)
+                .filter(|v| v.fract() == 0.0 && v.abs() < (1u64 << 53) as f64)
+                .map(|v| v as i64)
+                .ok_or_else(|| format!("action '{name}': {key} must be an integer"))
+        };
+        Ok(Self {
+            name: name.into(),
+            frame_start: frame("frame_start")?,
+            frame_end: frame("frame_end")?,
+        })
+    }
+}
+
+impl std::str::FromStr for ActionRange {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, String> {
+        // Split from the end so namespaced action names can contain colons.
+        let invalid =
+            || format!("invalid --action '{spec}', expected name:start:end with integer frames");
+        let (prefix, end) = spec.rsplit_once(':').ok_or_else(invalid)?;
+        let (name, start) = prefix.rsplit_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            name: name.into(),
+            frame_start: start.parse().map_err(|_| invalid())?,
+            frame_end: end.parse().map_err(|_| invalid())?,
+        })
+    }
+}
+
+/// A GLB and its sidecar, written together by the CLI and MCP exporter.
+pub struct SkeletonExport {
+    pub manifest_path: String,
+    pub manifest: Json,
+    pub byte_length: usize,
+}
+
+pub fn write_skeleton(
+    rig: &RigDef,
+    profile: &ExportProfile,
+    actions: &[ActionRange],
+    out: &str,
+) -> Result<SkeletonExport, String> {
+    let errors = rig.validate();
+    if !errors.is_empty() {
+        return Err(format!("rig invalid: {}", errors.join("; ")));
+    }
+    for action in actions {
+        if action.name.trim().is_empty()
+            || action.frame_start > action.frame_end
+            || [action.frame_start, action.frame_end]
+                .iter()
+                .any(|v| v.unsigned_abs() >= 1u64 << 53)
+        {
+            return Err(format!(
+                "invalid action range '{}': {}..{}",
+                action.name, action.frame_start, action.frame_end
+            ));
+        }
+    }
+    let path = std::path::Path::new(out);
+    let file = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or("missing GLB file name")?;
+    let manifest_path = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+    {
+        path.with_extension("manifest.json")
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        format!("{out}.manifest.json")
+    };
+    let bones = derive_deform_bones(rig);
+    if bones.is_empty() {
+        return Err("skeleton export needs at least one deform bone".into());
+    }
+    let glb = encode_skeleton(rig, profile, &bones);
+    let manifest = manifest_for_bones(rig, profile, actions, file, &bones);
+    std::fs::write(path, &glb).map_err(|e| format!("cannot write '{out}': {e}"))?;
+    std::fs::write(&manifest_path, crate::json::stringify(&manifest))
+        .map_err(|e| format!("cannot write '{manifest_path}': {e}"))?;
+    Ok(SkeletonExport {
+        manifest_path,
+        manifest,
+        byte_length: glb.len(),
+    })
+}
+
 fn vec3_json(p: Vec3) -> Json {
     Json::Arr(vec![
         Json::num(p.x as f64),
@@ -51,15 +151,27 @@ pub fn skeleton_bounds(bones: &[SkeletonBone]) -> (Vec3, Vec3) {
 
 /// Build the glTF JSON document (without buffer payload) for a skeleton.
 pub fn skeleton_gltf_json(rig: &RigDef, profile: &ExportProfile, buffer_length: usize) -> Json {
-    let bones = derive_deform_bones(rig);
+    document_for_bones(rig, profile, buffer_length, &derive_deform_bones(rig))
+}
+
+fn document_for_bones(
+    rig: &RigDef,
+    profile: &ExportProfile,
+    buffer_length: usize,
+    bones: &[SkeletonBone],
+) -> Json {
     let index_of: std::collections::HashMap<&str, usize> = bones
         .iter()
         .enumerate()
         .map(|(i, b)| (b.name.as_str(), i))
         .collect();
 
+    let mut children = vec![Vec::new(); bones.len()];
     let mut world_quats: Vec<Quat> = Vec::with_capacity(bones.len());
-    for b in &bones {
+    for (i, b) in bones.iter().enumerate() {
+        if let Some(parent) = b.parent.as_deref() {
+            children[index_of[parent]].push(Json::num(i as f64));
+        }
         let (x, y, z) = bone_frame(b.head, b.tail, crate::mathx::FORWARD);
         world_quats.push(frame_to_quat(x, y, z));
     }
@@ -103,14 +215,11 @@ pub fn skeleton_gltf_json(rig: &RigDef, profile: &ExportProfile, buffer_length: 
                 Json::Arr(vec![Json::num(1.0), Json::num(1.0), Json::num(1.0)]),
             ),
         ];
-        let children: Vec<Json> = bones
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.parent.as_deref() == Some(b.name.as_str()))
-            .map(|(ci, _)| Json::num(ci as f64))
-            .collect();
-        if !children.is_empty() {
-            node_pairs.push(("children".to_string(), Json::Arr(children)));
+        if !children[i].is_empty() {
+            node_pairs.push((
+                "children".to_string(),
+                Json::Arr(std::mem::take(&mut children[i])),
+            ));
         }
         if b.parent.is_none() {
             roots.push(Json::num(i as f64));
@@ -186,26 +295,26 @@ pub fn skeleton_gltf_json(rig: &RigDef, profile: &ExportProfile, buffer_length: 
 /// Serialize the GLB binary: header + JSON chunk + BIN chunk (inverse bind
 /// matrices, column-major f32).
 pub fn skeleton_glb(rig: &RigDef, profile: &ExportProfile) -> Vec<u8> {
-    let bones = derive_deform_bones(rig);
+    encode_skeleton(rig, profile, &derive_deform_bones(rig))
+}
+
+fn encode_skeleton(rig: &RigDef, profile: &ExportProfile, bones: &[SkeletonBone]) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::with_capacity(bones.len() * 64);
-    for b in &bones {
+    for b in bones {
         let world = bone_world_matrix(b.head, b.tail, 0.0);
         let ibm = world.inverse();
         for v in ibm.to_column_major_array() {
             bin.extend_from_slice(&v.to_le_bytes());
         }
     }
-    let json = skeleton_gltf_json(rig, profile, bin.len());
+    let json = document_for_bones(rig, profile, bin.len(), bones);
     let mut json_bytes = crate::json::stringify(&json).into_bytes();
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
-    let mut bin_padded = bin.clone();
-    while !bin_padded.len().is_multiple_of(4) {
-        bin_padded.push(0);
-    }
+    // Each inverse bind matrix already occupies 64 aligned bytes.
 
-    let total = 12 + 8 + json_bytes.len() + 8 + bin_padded.len();
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
     let mut out: Vec<u8> = Vec::with_capacity(total);
     out.extend_from_slice(b"glTF");
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -213,9 +322,9 @@ pub fn skeleton_glb(rig: &RigDef, profile: &ExportProfile) -> Vec<u8> {
     out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(b"JSON");
     out.extend_from_slice(&json_bytes);
-    out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\x00");
-    out.extend_from_slice(&bin_padded);
+    out.extend_from_slice(&bin);
     out
 }
 
@@ -228,8 +337,23 @@ pub fn sidecar_manifest(
     actions: &[ActionRange],
     glb_file_name: &str,
 ) -> Json {
-    let bones = derive_deform_bones(rig);
-    let (min, max) = skeleton_bounds(&bones);
+    manifest_for_bones(
+        rig,
+        profile,
+        actions,
+        glb_file_name,
+        &derive_deform_bones(rig),
+    )
+}
+
+fn manifest_for_bones(
+    rig: &RigDef,
+    profile: &ExportProfile,
+    actions: &[ActionRange],
+    glb_file_name: &str,
+    bones: &[SkeletonBone],
+) -> Json {
+    let (min, max) = skeleton_bounds(bones);
     Json::obj(vec![
         ("schema".to_string(), Json::s("arpc.manifest")),
         ("version".to_string(), Json::num(1.0)),

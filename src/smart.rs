@@ -7,7 +7,8 @@
 //! Missing markers fall back to the template's anthropometric proportions
 //! (the preset itself), which is the deterministic fallback of SPEC §3.3.
 
-use crate::mathx::{inward_offset, mirror_point, Vec3};
+use crate::json::Json;
+use crate::mathx::{inward_offset, mirror_point, parse_vec3, Vec3};
 use crate::naming::mirror_name;
 use crate::rigdef::RigDef;
 use std::collections::HashMap;
@@ -40,9 +41,10 @@ impl Marker {
         }
     }
     pub fn side(&self) -> char {
-        if self.joint.ends_with(".l") {
+        let bone = self.joint.split('#').next().unwrap_or_default();
+        if bone.ends_with(".l") {
             'l'
-        } else if self.joint.ends_with(".r") {
+        } else if bone.ends_with(".r") {
             'r'
         } else {
             'x'
@@ -58,7 +60,10 @@ impl Marker {
     }
     pub fn mirrored(&self) -> Marker {
         let mut m = self.clone();
-        m.joint = mirror_name(&self.joint);
+        m.joint = match self.joint.split_once('#') {
+            Some((bone, end)) => format!("{}#{end}", mirror_name(bone)),
+            None => mirror_name(&self.joint),
+        };
         m.position = mirror_point(self.position);
         m.normal = mirror_point(self.normal);
         m.mirrored_from = Some(self.joint.clone());
@@ -67,6 +72,42 @@ impl Marker {
         }
         m
     }
+}
+
+/// Read the same marker format in the CLI and MCP bridge.
+pub fn parse_markers(items: &[Json]) -> Result<Vec<Marker>, String> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let joint = item
+                .get("joint")
+                .and_then(Json::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("markers[{i}] needs a joint name"))?;
+            let position = parse_vec3(
+                item.get("position").unwrap_or(&Json::Null),
+                &format!("markers[{i}].position"),
+            )?;
+            let mut m = Marker::new(joint, position);
+            if let Some(normal) = item.get("normal") {
+                m.normal = parse_vec3(normal, &format!("markers[{i}].normal"))?;
+            }
+            if let Some(depth) = item.get("depth") {
+                m.depth = depth
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| format!("markers[{i}].depth must be finite and non-negative"))?;
+            }
+            if let Some(locked) = item.get("locked") {
+                m.locked = locked
+                    .as_bool()
+                    .ok_or_else(|| format!("markers[{i}].locked must be a boolean"))?;
+            }
+            Ok(m)
+        })
+        .collect()
 }
 
 /// Mirror `.l` markers to `.r` (for symmetric models; SPEC §3.1 "Mirror").
@@ -193,62 +234,30 @@ fn endpoints_for_joint(joint: &str) -> Vec<(String, bool)> {
 /// follows bone A's tail when both are driven by the same marker).
 pub fn solve_body(template: &RigDef, markers: &[Marker]) -> RigDef {
     let mut solved = template.clone();
-    // Joint key -> joint center (locked markers win over mirrored ones).
-    let mut centers: HashMap<&str, Vec3> = HashMap::new();
-    for m in markers {
-        centers
-            .entry(m.joint.as_str())
-            .and_modify(|v| {
-                if m.locked {
-                    *v = m.joint_center();
-                }
-            })
-            .or_insert_with(|| m.joint_center());
-    }
-
-    let mut head_drives: HashMap<String, Vec3> = HashMap::new();
-    let mut tail_drives: HashMap<String, Vec3> = HashMap::new();
-    for (joint, center) in &centers {
-        for (bname, is_tail) in endpoints_for_joint(joint) {
-            if is_tail {
-                tail_drives.insert(bname, *center);
-            } else {
-                head_drives.insert(bname, *center);
+    // Resolve collisions at the endpoint (different joint aliases can drive
+    // the same bone). Locked and directly placed markers win over mirrors.
+    let mut drives: HashMap<String, [Option<&Marker>; 2]> = HashMap::new();
+    let priority = |m: &Marker| (m.locked, m.mirrored_from.is_none(), m.joint.contains('#'));
+    for marker in markers {
+        for (bone, tail) in endpoints_for_joint(&marker.joint) {
+            let slot = &mut drives.entry(bone).or_default()[usize::from(tail)];
+            if slot.is_none_or(|old| priority(marker) > priority(old)) {
+                *slot = Some(marker);
             }
         }
     }
-
-    for bone in solved.bones.iter_mut() {
-        if let Some(p) = head_drives.get(bone.name.as_str()) {
-            bone.head = *p;
+    for bone in &mut solved.bones {
+        let [head, tail] = drives.get(&bone.name).copied().unwrap_or_default();
+        let parent_tail = bone
+            .parent
+            .as_ref()
+            .and_then(|name| drives.get(name))
+            .and_then(|p| p[1]);
+        if let Some(m) = head.or(parent_tail) {
+            bone.head = m.joint_center();
         }
-        if let Some(p) = tail_drives.get(bone.name.as_str()) {
-            bone.tail = *p;
-        }
-    }
-    // Keep chained bones connected: if a bone's tail moved but the child
-    // head was not driven directly, pull the child head along.
-    let mut tails: HashMap<String, Vec3> = solved
-        .bones
-        .iter()
-        .map(|b| (b.name.clone(), b.tail))
-        .collect();
-    for b in solved.bones.iter_mut() {
-        if let Some(parent) = &b.parent {
-            if head_drives.contains_key(b.name.as_str()) {
-                continue;
-            }
-            if let Some(&parent_tail) = tails.get(parent.as_str()) {
-                // Only follow if the parent tail was driven by a marker.
-                if tail_drives.values().any(|&v| v == parent_tail)
-                    || head_drives.values().any(|&v| v == parent_tail)
-                {
-                    b.head = parent_tail;
-                }
-            }
-        }
-        if let Some(entry) = tails.get_mut(b.name.as_str()) {
-            *entry = b.tail;
+        if let Some(m) = tail {
+            bone.tail = m.joint_center();
         }
     }
     solved
@@ -289,7 +298,10 @@ pub fn detect_fingers(points: &[Vec3], voxel_size: f32, hand_origin: Vec3) -> Ve
     for p in points {
         cells.entry(cell_of(*p, voxel_size)).or_default().push(*p);
     }
-    let cell_keys: std::collections::HashSet<(i32, i32, i32)> = cells.keys().copied().collect();
+    // Stable traversal breaks ties between equally sized fingers, including
+    // which five components survive when the cloud also contains noise.
+    let mut cell_keys: Vec<_> = cells.keys().copied().collect();
+    cell_keys.sort_unstable();
 
     let mut visited: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
     let mut components: Vec<Vec<(i32, i32, i32)>> = Vec::new();
@@ -308,8 +320,15 @@ pub fn detect_fingers(points: &[Vec3], voxel_size: f32, hand_origin: Vec3) -> Ve
                         if dx == 0 && dy == 0 && dz == 0 {
                             continue;
                         }
-                        let n = (cell.0 + dx, cell.1 + dy, cell.2 + dz);
-                        if cell_keys.contains(&n) && visited.insert(n) {
+                        let (Some(x), Some(y), Some(z)) = (
+                            cell.0.checked_add(dx),
+                            cell.1.checked_add(dy),
+                            cell.2.checked_add(dz),
+                        ) else {
+                            continue;
+                        };
+                        let n = (x, y, z);
+                        if cells.contains_key(&n) && visited.insert(n) {
                             stack.push(n);
                         }
                     }
@@ -710,6 +729,37 @@ mod tests {
         assert_eq!(
             solved.bone("hind_leg_ref.l").unwrap().tail,
             Vec3::new(0.13, 0.3, 0.1)
+        );
+    }
+
+    #[test]
+    fn explicit_endpoints_mirror_and_locked_markers_win_over_aliases() {
+        let rig = crate::presets::human("t");
+        let left = Marker::new("arm_ref.l#tail", Vec3::new(0.42, 0.05, 1.0));
+        let mut right = Marker::new("elbow.r", Vec3::new(-0.39, 0.03, 1.02));
+        right.locked = true;
+        let mut markers = mirror_markers(&[left]);
+        let mirrored = solve_body(&rig, &markers);
+        assert_eq!(
+            mirrored.bone("arm_ref.r").unwrap().tail,
+            Vec3::new(-0.42, 0.05, 1.0)
+        );
+        markers.push(right.clone());
+        let solved = solve_body(&rig, &markers);
+        assert_eq!(solved.bone("arm_ref.r").unwrap().tail, right.position);
+        assert_eq!(solved.bone("forearm_ref.r").unwrap().head, right.position);
+    }
+
+    #[test]
+    fn tied_finger_components_have_stable_membership_and_order() {
+        let points: Vec<_> = (0..6)
+            .rev()
+            .map(|i| Vec3::new(i as f32, 0.0, 0.0))
+            .collect();
+        let fingers = detect_fingers(&points, 0.01, Vec3::default());
+        assert_eq!(
+            fingers.iter().map(|f| f.tip.x).collect::<Vec<_>>(),
+            [0., 1., 2., 3., 4.]
         );
     }
 

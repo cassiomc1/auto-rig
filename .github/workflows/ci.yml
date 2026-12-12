@@ -56,6 +56,8 @@ jobs:
       # --python-exit-code 1: an uncaught exception in a test script fails the step (Blender exits 0 otherwise).
       - name: Headless host acceptance test
         run: blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_host.py
+      - name: Test MCP through Blender and validate exported files
+        run: python3 tests/test_mcp_blender.py
       - name: Headless spring-bone bake test
         run: blender --background --factory-startup --python-exit-code 1 --python tests/test_spring_bake.py
       - name: Headless blocky R15 and accessory test

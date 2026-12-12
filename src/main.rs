@@ -13,9 +13,7 @@
 use arp_clone::audit;
 use arp_clone::export_profiles;
 use arp_clone::facial;
-use arp_clone::gltf::{
-    sidecar_manifest, skeleton_glb, validate_glb_bytes, ActionRange, GlbValidationMode,
-};
+use arp_clone::gltf::{validate_glb_bytes, write_skeleton, ActionRange, GlbValidationMode};
 use arp_clone::json::Json;
 use arp_clone::kinematics;
 use arp_clone::mathx::Vec3;
@@ -26,7 +24,7 @@ use arp_clone::remap;
 use arp_clone::rigdef::{FacialSettings, RigDef};
 use arp_clone::skeleton;
 use arp_clone::skeletonize;
-use arp_clone::smart::{self, Marker};
+use arp_clone::smart;
 use std::process::exit;
 
 const HELP: &str = "\
@@ -176,15 +174,31 @@ fn parse_args(args: &[String]) -> Args {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if let Some(key) = a.strip_prefix("--") {
+        if a == "--" {
+            positional.extend_from_slice(&args[i + 1..]);
+            break;
+        } else if let Some(option) = a.strip_prefix("--") {
+            let (key, inline) = option
+                .split_once('=')
+                .map_or((option, None), |(k, v)| (k, Some(v)));
             if FLAG_LIKE.contains(&key) {
-                let value = args.get(i + 1).cloned().unwrap_or_default();
-                flags.push((key.to_string(), value));
-                i += 2;
-            } else {
+                let value = inline
+                    .or_else(|| {
+                        i += 1;
+                        args.get(i)
+                            .map(String::as_str)
+                            .filter(|s| !s.starts_with("--"))
+                    })
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| fail(&format!("--{key} requires a value")));
+                flags.push((key.to_string(), value.to_owned()));
+            } else if matches!(key, "lampiao" | "quadruped" | "mirror" | "free") && inline.is_none()
+            {
                 switches.push(key.to_string());
-                i += 1;
+            } else {
+                fail(&format!("unknown option '--{option}'"));
             }
+            i += 1;
         } else {
             positional.push(a.clone());
             i += 1;
@@ -242,6 +256,21 @@ impl Args {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+    fn number(&self, key: &str, default: f32) -> f32 {
+        self.flag(key).map_or(default, |s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| fail(&format!("--{key} must be a finite number")))
+        })
+    }
+    fn voxel(&self, default: f32) -> f32 {
+        let value = self.number("voxel", default);
+        if value <= 0.0 {
+            fail("--voxel must be positive");
+        }
+        value
+    }
     fn flags_all(&self, key: &str) -> Vec<&str> {
         self.flags
             .iter()
@@ -294,7 +323,7 @@ fn parse_flag_vec3(flag: &str, v: &str) -> [f64; 3] {
                 .unwrap_or_else(|_| fail(&format!("--{flag} must be x,y,z")))
         })
         .collect();
-    if p.len() != 3 {
+    if p.len() != 3 || !p.iter().all(|v| v.is_finite()) {
         fail(&format!("--{flag} must be x,y,z"));
     }
     [p[0], p[1], p[2]]
@@ -352,17 +381,7 @@ fn read_file(path: &str) -> String {
 }
 
 fn parse_vec3(v: &Json, what: &str) -> Vec3 {
-    let arr = v
-        .as_arr()
-        .unwrap_or_else(|| fail(&format!("{what} must be [x,y,z]")));
-    if arr.len() != 3 {
-        fail(&format!("{what} must have 3 components"));
-    }
-    Vec3::new(
-        arr[0].as_f64().unwrap_or(0.0) as f32,
-        arr[1].as_f64().unwrap_or(0.0) as f32,
-        arr[2].as_f64().unwrap_or(0.0) as f32,
-    )
+    arp_clone::mathx::parse_vec3(v, what).unwrap_or_else(|e| fail(&e))
 }
 
 fn main() {
@@ -768,6 +787,9 @@ fn main() {
                         let count: usize = n
                             .parse()
                             .unwrap_or_else(|_| fail("--spine-count must be a number (1..=64)"));
+                        if !(1..=64).contains(&count) {
+                            fail("--spine-count must be between 1 and 64");
+                        }
                         presets::human_with_spine_count(name, count)
                     }
                     None => presets::human(name),
@@ -814,28 +836,7 @@ fn main() {
                 .and_then(|x| x.as_arr())
                 .or_else(|| v.as_arr())
                 .unwrap_or_else(|| fail("markers.json must be an array or {\"markers\": [...]}"));
-            let mut markers: Vec<Marker> = Vec::new();
-            for item in arr {
-                let joint = item.get("joint").and_then(|x| x.as_str()).unwrap_or("");
-                if joint.is_empty() {
-                    fail("marker without 'joint'");
-                }
-                let mut m = Marker::new(
-                    joint,
-                    item.get("position")
-                        .map(|p| parse_vec3(p, "marker position"))
-                        .unwrap_or_else(|| fail("marker without 'position'")),
-                );
-                if let Some(n) = item.get("normal") {
-                    m.normal = parse_vec3(n, "marker normal");
-                }
-                m.depth = item.get("depth").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                m.locked = item
-                    .get("locked")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                markers.push(m);
-            }
+            let mut markers = smart::parse_markers(arr).unwrap_or_else(|e| fail(&e));
             if args.has_switch("mirror") {
                 markers = smart::mirror_markers(&markers);
             }
@@ -849,24 +850,15 @@ fn main() {
         }
         "fingers" => {
             let path = args.pos(0, "points.json path");
-            let voxel: f32 = args
-                .flag("voxel")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.008);
-            let origin = args
-                .flag("origin")
-                .map(|s| {
-                    let parts: Vec<&str> = s.split(',').collect();
-                    if parts.len() != 3 {
-                        fail("--origin must be x,y,z");
-                    }
-                    Vec3::new(
-                        parts[0].parse().unwrap_or(0.0),
-                        parts[1].parse().unwrap_or(0.0),
-                        parts[2].parse().unwrap_or(0.0),
-                    )
-                })
-                .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            let voxel = args.voxel(0.008);
+            let origin = args.flag("origin").map_or_else(Vec3::default, |s| {
+                let [x, y, z] = parse_flag_vec3("origin", s).map(|v| v as f32);
+                let p = Vec3::new(x, y, z);
+                if !p.is_finite() {
+                    fail("--origin must have finite coordinates");
+                }
+                p
+            });
             let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let arr = v
                 .as_arr()
@@ -926,33 +918,16 @@ fn main() {
                 .flag("out")
                 .unwrap_or_else(|| fail("missing --out <file.glb>"));
             let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
-            if !rig.validate().is_empty() {
-                fail("rig.json is invalid");
-            }
-            let glb = skeleton_glb(&rig, &profile);
-            if let Err(e) = std::fs::write(out_path, &glb) {
-                fail(&format!("cannot write {out_path}: {e}"));
-            }
-            let mut actions = Vec::new();
-            for a in args.flags_all("action") {
-                let parts: Vec<&str> = a.split(':').collect();
-                if parts.len() != 3 {
-                    fail("--action must be name:start:end");
-                }
-                actions.push(ActionRange {
-                    name: parts[0].to_string(),
-                    frame_start: parts[1].parse().unwrap_or(0),
-                    frame_end: parts[2].parse().unwrap_or(0),
-                });
-            }
-            let file_name = out_path.rsplit('/').next().unwrap_or(out_path).to_string();
-            let manifest = sidecar_manifest(&rig, &profile, &actions, &file_name);
-            let manifest_path = format!(
-                "{}.manifest.json",
-                out_path.strip_suffix(".glb").unwrap_or(out_path)
-            );
-            emit(&arp_clone::json::stringify(&manifest), Some(&manifest_path));
-            eprintln!("wrote {out_path} ({} bytes)", glb.len());
+            let actions = args
+                .flags_all("action")
+                .into_iter()
+                .map(str::parse::<ActionRange>)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|e| fail(&e));
+            let result =
+                write_skeleton(&rig, &profile, &actions, out_path).unwrap_or_else(|e| fail(&e));
+            eprintln!("wrote {}", result.manifest_path);
+            eprintln!("wrote {out_path} ({} bytes)", result.byte_length);
         }
         "skeleton" => {
             let path = args.pos(0, "rig.json path");
@@ -1086,10 +1061,7 @@ fn main() {
         }
         "skeletonize" => {
             let path = args.pos(0, "points.json path");
-            let voxel: f32 = args
-                .flag("voxel")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.06);
+            let voxel = args.voxel(0.06);
             let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let arr = v
                 .as_arr()
@@ -1103,20 +1075,14 @@ fn main() {
         }
         "normalize-pose" => {
             let path = args.pos(0, "rig.json path");
-            let angle: f32 = args
-                .flag("angle")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(45.0);
+            let angle = args.number("angle", 45.0);
             let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let res = skeletonize::normalize_to_a_pose(&rig, angle);
             emit(&res.rig.to_json_string(), args.flag("out"));
         }
         "foot-lock" => {
             let path = args.pos(0, "positions.json path");
-            let ground_z: f32 = args
-                .flag("ground")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
+            let ground_z = args.number("ground", 0.0);
             let v = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let arr = v
                 .as_arr()
