@@ -9,13 +9,17 @@ auto-place joints -> bind -> preview/chain animations -> export), implemented
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import shutil
+import struct
+import subprocess
 
 import bpy
 from mathutils import Vector
 
-from . import build, export_ops, skin_ops
+from . import build, export_ops, face_ops, skin_ops
 
 ANIMATION_PRESETS = (
     "idle",
@@ -668,12 +672,79 @@ def import_meshes(input_mesh: str) -> list:
     return meshes
 
 
+def _core_binary(core_bin: str | None) -> str:
+    """The Rust `arp-clone` core: the given path, $ARPC_BIN, this checkout's release build, or PATH."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (core_bin, os.environ.get("ARPC_BIN"),
+                 os.path.join(here, "..", "..", "target", "release", "arp-clone"),
+                 shutil.which("arp-clone")):
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    raise RuntimeError("split_clips needs the arp-clone core: build it (cargo build --release) or set ARPC_BIN")
+
+
+def _glb_clip_names(path: str) -> list[str]:
+    with open(path, "rb") as fh:
+        head = fh.read(20)
+        if len(head) < 20 or head[:4] != b"glTF":
+            return []
+        doc = json.loads(fh.read(struct.unpack_from("<I", head, 12)[0]))
+    return [a.get("name", "") for a in doc.get("animations", [])]
+
+
+def split_baked_clips(out_path: str, names: list[str], frames_per_clip: int, fps: float,
+                      core_bin: str | None = None) -> list[dict]:
+    """Cut the one baked strip of a one-click export into one clip per preset (`arp-clone split-clip`), then
+    rewrite the animation contract and the manifest next to the GLB to list those clips."""
+    found = _glb_clip_names(out_path)
+    if len(found) != 1:
+        raise RuntimeError(f"split_clips expects one baked clip in the export, found {len(found)}")
+    tmp = out_path + ".split.glb"
+    run = subprocess.run([_core_binary(core_bin), "split-clip", out_path, "--clip", found[0],
+                          "--names", ",".join(names), "--keys", str(frames_per_clip), "--out", tmp],
+                         capture_output=True, text=True)
+    if run.returncode:
+        raise RuntimeError(f"split-clip failed: {run.stderr.strip() or run.stdout.strip()}")
+    os.replace(tmp, out_path)
+    clips = []
+    for k, name in enumerate(names):
+        first = 1 + k * frames_per_clip
+        clips.append({
+            "name": name,
+            "frame_range": [first, first + frames_per_clip - 1],
+            "length_s": round((frames_per_clip - 1) / fps, 6),
+            "loop": name in CYCLIC_PRESETS,
+            "events": [],
+        })
+    stem = os.path.splitext(out_path)[0]
+    contract = f"{stem}.animation-contract.json"
+    if os.path.isfile(contract):
+        export_ops.write_animation_contract(out_path, clips, fps)
+    manifest = f"{stem}.manifest.json"
+    if os.path.isfile(manifest):
+        with open(manifest, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["actions"] = [{"name": c["name"], "frame_start": c["frame_range"][0],
+                            "frame_end": c["frame_range"][1]} for c in clips]
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+    return clips
+
+
 def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_gltf",
                        animations: list[str] | None = None,
                        target_height: float = 1.75, anticipation: float = 0.0,
-                       overshoot: float = 0.0, follow_through: float = 0.0) -> dict:
+                       overshoot: float = 0.0, follow_through: float = 0.0,
+                       split_clips: bool = False, prepare_face: bool = False,
+                       core_bin: str | None = None) -> dict:
     """End-to-end zero-marker 1-click auto-rig pipeline for any raw GLB/FBX/OBJ.
-    The motion-craft knobs go to every chained animation (see `apply_animation_preset`)."""
+    The motion-craft knobs go to every chained animation (see `apply_animation_preset`).
+
+    `prepare_face` runs Prepare Face before skinning (so a cut mouth is skinned too): it fills the mouth and brow
+    shape keys from the head's geometry instead of leaving them empty; a face it cannot find changes nothing and
+    is reported under `face`. `split_clips` exports one glTF clip per chained preset, named after it, instead of
+    one strip (needs the arp-clone core)."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     meshes = import_meshes(input_mesh)
     mesh = max(meshes, key=lambda o: len(o.data.vertices))
@@ -704,6 +775,13 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_g
     build.match_to_rig(arm)
     build.apply_bendy(arm)
     build.auto_eyelids(arm)
+    face = None
+    if prepare_face:
+        try:
+            changed, lines = face_ops.prepare_face(mesh, open_closed_mouth=True)
+            face = {"changed": changed, "report": lines}
+        except Exception as err:  # a face the detector cannot handle must not stop the rig
+            face = {"changed": False, "report": [f"Prepare Face failed: {err}"]}
     skin_ops.bind_voxel(arm, [mesh], max_influences=4)
     build.ensure_facial_shape_keys(mesh)
 
@@ -722,6 +800,15 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_g
         bake=bake, frame_start=f_start, frame_end=f_end,
         add_ik_bones=(profile == "ue5_mannequin"),
     )
+    clips = None
+    if split_clips and bake and len(animations) > 1:
+        fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+        clips = split_baked_clips(out_path, list(animations), 45, fps, core_bin)
+    empty = []
+    keys = mesh.data.shape_keys
+    if keys is not None:
+        basis = keys.reference_key
+        empty = [kb.name for kb in keys.key_blocks if kb != basis and face_ops._key_is_empty(kb, basis)]
     return {
         "out_path": out_path,
         "profile": profile,
@@ -729,5 +816,8 @@ def one_click_auto_rig(input_mesh: str, out_path: str, profile: str = "lampiao_g
         "check_rig_issues": len(build.check_rig(arm)),
         "animations": animations or [],
         "frames": [f_start, f_end] if bake else None,
+        "clips": clips,
+        "face": face,
+        "empty_shape_keys": empty,
         **norm_info,
     }
