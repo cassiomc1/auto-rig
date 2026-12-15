@@ -51,6 +51,8 @@ def main():
             animations=args.get("animations"), target_height=args.get("target_height", 1.75),
             anticipation=args.get("anticipation") or 0.0, overshoot=args.get("overshoot") or 0.0,
             follow_through=args.get("follow_through") or 0.0,
+            split_clips=bool(args.get("split_clips", False)), prepare_face=bool(args.get("prepare_face", False)),
+            core_bin=args.get("core_bin"),
         )
     else:
         raise ValueError(f"Unknown Blender tool '{tool}'")

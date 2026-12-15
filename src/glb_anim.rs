@@ -1880,6 +1880,228 @@ pub fn sample_clip(data: &[u8], clip: &str, max_frames: usize) -> Result<ClipFra
     })
 }
 
+// ---------------------------------------------------------------- split one baked strip into clips
+
+/// Options for [`split_clip`].
+#[derive(Debug, Clone)]
+pub struct ClipSplit {
+    /// The clip to cut (exact name or the part after the last `|`).
+    pub clip: String,
+    /// One name per new clip, in time order.
+    pub names: Vec<String>,
+    /// Keys per new clip, counted on the channel with the most keys; `None` splits that channel into equal parts.
+    pub keys: Option<usize>,
+}
+
+/// One sampler of the clip, read: key times, samples, interpolation and the channel path.
+struct SplitChannel {
+    node: Option<usize>,
+    path: String,
+    interp: String,
+    times: Vec<f64>,
+    values: Vec<Vec<f64>>,
+}
+
+/// Cut one clip that holds several motions back to back (a one-click bake of idle + wave + jump) into named clips,
+/// each starting at time 0. Boundaries are counted in keys on the channel with the most keys; a channel with fewer
+/// keys (an exporter writes a constant channel as two keys) is sampled at each clip's first and last time, so every
+/// new clip covers its whole range. The new samplers are appended to the BIN chunk; the old clip's data stays
+/// there unreferenced. `CUBICSPLINE` samplers are refused.
+pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), String> {
+    let n = opts.names.len();
+    if n < 2 {
+        return Err("name at least two clips to split into".into());
+    }
+    let unique: std::collections::BTreeSet<&str> = opts.names.iter().map(String::as_str).collect();
+    if unique.len() != n || opts.names.iter().any(|x| x.trim().is_empty()) {
+        return Err("clip names must be unique and not empty".into());
+    }
+    let glb = parse_glb(data)?;
+    let anims = arr(&glb.doc, "animations");
+    let found = find_clips(&glb.doc, std::slice::from_ref(&opts.clip))?;
+    let anim = found.first().map(|f| f.1).ok_or("clip not found")?;
+    let ai = anims.iter().position(|a| std::ptr::eq(a, anim)).ok_or("clip lost while reading the GLB")?;
+    for (k, other) in anims.iter().enumerate() {
+        let name = other.get("name").and_then(Json::as_str).unwrap_or("");
+        if k != ai && opts.names.iter().any(|x| clip_matches(name, x)) {
+            return Err(format!("the GLB already has a clip named '{name}'"));
+        }
+    }
+    let samplers = arr(anim, "samplers");
+    let mut chans: Vec<SplitChannel> = Vec::new();
+    for ch in arr(anim, "channels") {
+        let target = ch.get("target");
+        let path = target.and_then(|t| t.get("path")).and_then(Json::as_str).unwrap_or("").to_string();
+        let sampler = index(ch.get("sampler")).and_then(|i| samplers.get(i)).ok_or("channel without a sampler")?;
+        let interp = sampler.get("interpolation").and_then(Json::as_str).unwrap_or("LINEAR").to_string();
+        if interp == "CUBICSPLINE" {
+            return Err(format!("{}.{path} is CUBICSPLINE: bake it to LINEAR first", node_name(&glb.doc, index(target.and_then(|t| t.get("node"))))));
+        }
+        let (Some(input), Some(output)) = (index(sampler.get("input")), index(sampler.get("output"))) else {
+            return Err("sampler without input or output".into());
+        };
+        let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?).into_iter().map(|v| v[0]).collect();
+        if times.is_empty() {
+            return Err(format!("{path}: a sampler without keys"));
+        }
+        let values = if path == "weights" {
+            let flat = read(data, &float_accessor(&glb, output, 1)?);
+            let per = flat.len() / times.len();
+            if per == 0 || per * times.len() != flat.len() {
+                return Err("weights: samples do not divide by the key count".into());
+            }
+            flat.chunks(per).map(|c| c.iter().map(|v| v[0]).collect()).collect()
+        } else {
+            read(data, &float_accessor(&glb, output, comps_for(&path))?)
+        };
+        if values.len() != times.len() {
+            return Err(format!("{path}: {} samples for {} key times", values.len(), times.len()));
+        }
+        chans.push(SplitChannel { node: index(target.and_then(|t| t.get("node"))), path, interp, times, values });
+    }
+    let longest = chans.iter().map(|c| c.times.len()).max().ok_or("the clip has no channels")?;
+    let base = chans.iter().find(|c| c.times.len() == longest).map(|c| c.times.clone()).ok_or("no channel")?;
+    let per = match opts.keys {
+        Some(k) if k >= 2 && k * n <= longest => k,
+        Some(k) => return Err(format!("{n} clips of {k} keys do not fit in {longest} keys")),
+        None if longest.is_multiple_of(n) && longest / n >= 2 => longest / n,
+        None => return Err(format!("{longest} keys do not split into {n} equal clips: pass keys")),
+    };
+    // (first, last) time of each new clip
+    let ranges: Vec<(f64, f64)> = (0..n).map(|j| (base[j * per], base[j * per + per - 1])).collect();
+
+    let mut doc = glb.doc.clone();
+    let mut bin: Vec<u8> = data[glb.bin_start..glb.bin_start + glb.bin_len].to_vec();
+    let mut views = arr(&doc, "bufferViews").to_vec();
+    let mut accessors = arr(&doc, "accessors").to_vec();
+    let mut push = |values: &[f64], ty: &str, count: usize, bounds: Option<(f64, f64)>| -> usize {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let off = bin.len();
+        for v in values {
+            bin.extend_from_slice(&(*v as f32).to_le_bytes());
+        }
+        views.push(Json::obj(vec![
+            ("buffer".into(), Json::num(0.0)),
+            ("byteOffset".into(), Json::num(off as f64)),
+            ("byteLength".into(), Json::num((values.len() * 4) as f64)),
+        ]));
+        let mut acc = vec![
+            ("bufferView".into(), Json::num((views.len() - 1) as f64)),
+            ("componentType".into(), Json::num(5126.0)),
+            ("count".into(), Json::num(count as f64)),
+            ("type".into(), Json::s(ty)),
+        ];
+        if let Some((lo, hi)) = bounds {
+            acc.push(("min".into(), Json::Arr(vec![Json::num(f64::from(lo as f32))])));
+            acc.push(("max".into(), Json::Arr(vec![Json::num(f64::from(hi as f32))])));
+        }
+        accessors.push(Json::obj(acc));
+        accessors.len() - 1
+    };
+    let mut new_anims = Vec::new();
+    let mut report = Vec::new();
+    for (j, (t0, t1)) in ranges.iter().copied().enumerate() {
+        let mut new_samplers = Vec::new();
+        let mut new_channels = Vec::new();
+        for c in &chans {
+            let eps = 1e-6;
+            let mut keys: Vec<(f64, Vec<f64>)> = c
+                .times
+                .iter()
+                .zip(&c.values)
+                .filter(|(t, _)| **t >= t0 - eps && **t <= t1 + eps)
+                .map(|(t, v)| (*t, v.clone()))
+                .collect();
+            if keys.first().is_none_or(|k| k.0 > t0 + eps) {
+                keys.insert(0, (t0, value_at(&c.times, &c.values, t0, &c.path, &c.interp)));
+            }
+            if keys.last().is_none_or(|k| k.0 < t1 - eps) {
+                keys.push((t1, value_at(&c.times, &c.values, t1, &c.path, &c.interp)));
+            }
+            let times: Vec<f64> = keys.iter().map(|k| k.0 - t0).collect();
+            let flat: Vec<f64> = keys.iter().flat_map(|k| k.1.clone()).collect();
+            let ty = match (c.path.as_str(), comps_for(&c.path)) {
+                ("weights", _) | (_, 1) => "SCALAR",
+                (_, 3) => "VEC3",
+                _ => "VEC4",
+            };
+            let count = if c.path == "weights" { flat.len() } else { keys.len() };
+            let input = push(&times, "SCALAR", times.len(), Some((0.0, times.last().copied().unwrap_or(0.0))));
+            let output = push(&flat, ty, count, None);
+            new_samplers.push(Json::obj(vec![
+                ("input".into(), Json::num(input as f64)),
+                ("output".into(), Json::num(output as f64)),
+                ("interpolation".into(), Json::s(&c.interp)),
+            ]));
+            let mut target = vec![("path".into(), Json::s(&c.path))];
+            if let Some(node) = c.node {
+                target.insert(0, ("node".into(), Json::num(node as f64)));
+            }
+            new_channels.push(Json::obj(vec![
+                ("sampler".into(), Json::num((new_samplers.len() - 1) as f64)),
+                ("target".into(), Json::obj(target)),
+            ]));
+        }
+        let name = &opts.names[j];
+        new_anims.push(Json::obj(vec![
+            ("name".into(), Json::s(name)),
+            ("channels".into(), Json::Arr(new_channels)),
+            ("samplers".into(), Json::Arr(new_samplers)),
+        ]));
+        report.push(Json::obj(vec![
+            ("name".into(), Json::s(name)),
+            ("from_s".into(), Json::num(t0)),
+            ("length_s".into(), Json::num(t1 - t0)),
+            ("keys".into(), Json::num(per as f64)),
+        ]));
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let mut all = anims.to_vec();
+    all.splice(ai..=ai, new_anims);
+    let set = |doc: &mut Json, key: &str, v: Json| {
+        if let Json::Obj(pairs) = doc {
+            match pairs.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = v,
+                None => pairs.push((key.into(), v)),
+            }
+        }
+    };
+    set(&mut doc, "animations", Json::Arr(all));
+    set(&mut doc, "bufferViews", Json::Arr(views));
+    set(&mut doc, "accessors", Json::Arr(accessors));
+    if let Some(b0) = field_mut(&mut doc, "buffers").and_then(|b| item_mut(b, 0)) {
+        if let Some(len) = field_mut(b0, "byteLength") {
+            *len = Json::num(bin.len() as f64);
+        }
+    }
+    let mut j = crate::json::stringify_compact(&doc).into_bytes();
+    while !j.len().is_multiple_of(4) {
+        j.push(b' ');
+    }
+    let total = 12 + 8 + j.len() + 8 + bin.len();
+    let total32 = u32::try_from(total).map_err(|_| "GLB larger than 4 GiB".to_string())?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&total32.to_le_bytes());
+    out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&j);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\x00");
+    out.extend_from_slice(&bin);
+    let rep = Json::obj(vec![
+        ("clip".into(), Json::s(&opts.clip)),
+        ("clips".into(), Json::Arr(report)),
+        ("channels".into(), Json::num(chans.len() as f64)),
+    ]);
+    Ok((out, rep))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2714,4 +2936,32 @@ mod tests {
             .map_or(0, Vec::len);
         assert_eq!(warnings, 1);
     }
+    #[test]
+    fn split_clip_cuts_a_baked_strip_into_named_clips() {
+        // 12 keys: three motions of four keys each; translation x counts the key
+        let rot: Vec<[f32; 4]> = (0..12).map(|i| yaw(i as f32 * 10.0)).collect();
+        let tr: Vec<[f32; 3]> = (0..12).map(|i| [i as f32, 0.0, 0.0]).collect();
+        let data = glb(&rot, &tr);
+        let opts = ClipSplit { clip: "Walk".into(), names: vec!["idle".into(), "wave".into(), "jump".into()], keys: None };
+        let (out, report) = split_clip(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
+        let list = clip_summaries(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["idle", "wave", "jump"]);
+        let doc = glb_json(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        let wave = &arr(&doc, "animations")[1];
+        let g = parse_glb(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        let s0 = &arr(wave, "samplers")[1];
+        let times = read(&out, &float_accessor(&g, index(s0.get("input")).unwrap_or(0), 1).unwrap_or_else(|e| unreachable!("{e}")));
+        let xs = read(&out, &float_accessor(&g, index(s0.get("output")).unwrap_or(0), 3).unwrap_or_else(|e| unreachable!("{e}")));
+        assert_eq!(times.len(), 4);
+        assert!(times[0][0].abs() < 1e-9 && (times[3][0] - 0.75).abs() < 1e-6, "{times:?}");
+        assert!((xs[0][0] - 4.0).abs() < 1e-6 && (xs[3][0] - 7.0).abs() < 1e-6, "{xs:?}");
+        assert_eq!(arr(&report, "clips").len(), 3);
+        // unequal split without keys, repeated names
+        let bad = ClipSplit { names: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()], ..opts.clone() };
+        assert!(split_clip(&data, &bad).is_err());
+        let dup = ClipSplit { names: vec!["a".into(), "a".into()], ..opts };
+        assert!(split_clip(&data, &dup).is_err());
+    }
+
 }
