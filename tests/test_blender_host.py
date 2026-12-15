@@ -743,6 +743,25 @@ def main():
     check("blink_l" in created_keys
           and "blink_l" in mesh_obj.data.shape_keys.key_blocks,
           "facial shape keys created (blink_l)")
+    # A key the mesh already plays (an imported blink at weight 1) must not leak into new, empty keys.
+    from arp_host import face_ops
+    probe = bpy.data.objects.new("key_probe", mesh_obj.data.copy())
+    bpy.context.collection.objects.link(probe)
+    if probe.data.shape_keys is None or "own_blink" not in probe.data.shape_keys.key_blocks:
+        probe.shape_key_add(name="Basis", from_mix=False)
+        own = probe.shape_key_add(name="own_blink", from_mix=False)
+        for point in own.data:
+            point.co.z += 0.05
+        own.value = 1.0
+    for kb in list(probe.data.shape_keys.key_blocks)[1:]:
+        if kb.name != "own_blink":
+            probe.shape_key_remove(kb)
+    build.ensure_facial_shape_keys(probe)
+    leaked = [kb.name for kb in probe.data.shape_keys.key_blocks
+              if kb.name not in ("Basis", "own_blink")
+              and not face_ops._key_is_empty(kb, probe.data.shape_keys.reference_key)]
+    check(not leaked, f"new facial keys start at Basis, not the active mix (leaked: {leaked[:3]})")
+    bpy.data.objects.remove(probe, do_unlink=True)
     groups = build.load_picker_layout(arm)
     arm_group = next((g for g in groups if g["name"] == "Arm L"), None)
     check(arm_group is not None and any(b["bone"] == "c_hand_ik.l" for b in arm_group["buttons"]),

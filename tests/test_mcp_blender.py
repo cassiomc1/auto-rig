@@ -40,6 +40,30 @@ class BlenderBridge(unittest.TestCase):
             self.assertAlmostEqual(report["height"], 1.7, places=3)
             self.assertEqual(len(report["actions"]), 1)
 
+    def test_one_click_split_clips_and_face(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / "body.glb"
+            response = call("blender_run_pipeline", out_path=str(body))
+            self.assertFalse(response["isError"], response)
+            output = Path(tmp) / "clips.glb"
+            response = call("blender_auto_rig_one_click", input_mesh=str(body), out_path=str(output),
+                            animations=["idle", "wave", "jump"], split_clips=True, prepare_face=True)
+            self.assertFalse(response["isError"], response)
+            result = json.loads(response["content"][0]["text"])
+            self.assertEqual([c["name"] for c in result["clips"]], ["idle", "wave", "jump"])
+            self.assertIn("report", result["face"])
+            data = output.read_bytes()
+            gltf = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+            self.assertEqual([a["name"] for a in gltf["animations"]], ["idle", "wave", "jump"])
+            for clip in ("idle", "wave", "jump"):
+                check = subprocess.run([CLI, "validate-glb", output, "--clips", clip, "--min-rot-bones", "1"],
+                                       capture_output=True, text=True)
+                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            manifest = json.loads(output.with_suffix(".manifest.json").read_text())
+            self.assertEqual([a["name"] for a in manifest["actions"]], ["idle", "wave", "jump"])
+            check = subprocess.run([CLI, "check-delivery", output], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_failed_import_does_not_export_a_placeholder(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "unexpected.glb"
