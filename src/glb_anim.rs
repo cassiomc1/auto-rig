@@ -1920,7 +1920,10 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
     let anims = arr(&glb.doc, "animations");
     let found = find_clips(&glb.doc, std::slice::from_ref(&opts.clip))?;
     let anim = found.first().map(|f| f.1).ok_or("clip not found")?;
-    let ai = anims.iter().position(|a| std::ptr::eq(a, anim)).ok_or("clip lost while reading the GLB")?;
+    let ai = anims
+        .iter()
+        .position(|a| std::ptr::eq(a, anim))
+        .ok_or("clip lost while reading the GLB")?;
     for (k, other) in anims.iter().enumerate() {
         let name = other.get("name").and_then(Json::as_str).unwrap_or("");
         if k != ai && opts.names.iter().any(|x| clip_matches(name, x)) {
@@ -1931,16 +1934,34 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
     let mut chans: Vec<SplitChannel> = Vec::new();
     for ch in arr(anim, "channels") {
         let target = ch.get("target");
-        let path = target.and_then(|t| t.get("path")).and_then(Json::as_str).unwrap_or("").to_string();
-        let sampler = index(ch.get("sampler")).and_then(|i| samplers.get(i)).ok_or("channel without a sampler")?;
-        let interp = sampler.get("interpolation").and_then(Json::as_str).unwrap_or("LINEAR").to_string();
+        let path = target
+            .and_then(|t| t.get("path"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        let sampler = index(ch.get("sampler"))
+            .and_then(|i| samplers.get(i))
+            .ok_or("channel without a sampler")?;
+        let interp = sampler
+            .get("interpolation")
+            .and_then(Json::as_str)
+            .unwrap_or("LINEAR")
+            .to_string();
         if interp == "CUBICSPLINE" {
-            return Err(format!("{}.{path} is CUBICSPLINE: bake it to LINEAR first", node_name(&glb.doc, index(target.and_then(|t| t.get("node"))))));
+            return Err(format!(
+                "{}.{path} is CUBICSPLINE: bake it to LINEAR first",
+                node_name(&glb.doc, index(target.and_then(|t| t.get("node"))))
+            ));
         }
-        let (Some(input), Some(output)) = (index(sampler.get("input")), index(sampler.get("output"))) else {
+        let (Some(input), Some(output)) =
+            (index(sampler.get("input")), index(sampler.get("output")))
+        else {
             return Err("sampler without input or output".into());
         };
-        let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?).into_iter().map(|v| v[0]).collect();
+        let times: Vec<f64> = read(data, &float_accessor(&glb, input, 1)?)
+            .into_iter()
+            .map(|v| v[0])
+            .collect();
         if times.is_empty() {
             return Err(format!("{path}: a sampler without keys"));
         }
@@ -1950,25 +1971,55 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
             if per == 0 || per * times.len() != flat.len() {
                 return Err("weights: samples do not divide by the key count".into());
             }
-            flat.chunks(per).map(|c| c.iter().map(|v| v[0]).collect()).collect()
+            flat.chunks(per)
+                .map(|c| c.iter().map(|v| v[0]).collect())
+                .collect()
         } else {
             read(data, &float_accessor(&glb, output, comps_for(&path))?)
         };
         if values.len() != times.len() {
-            return Err(format!("{path}: {} samples for {} key times", values.len(), times.len()));
+            return Err(format!(
+                "{path}: {} samples for {} key times",
+                values.len(),
+                times.len()
+            ));
         }
-        chans.push(SplitChannel { node: index(target.and_then(|t| t.get("node"))), path, interp, times, values });
+        chans.push(SplitChannel {
+            node: index(target.and_then(|t| t.get("node"))),
+            path,
+            interp,
+            times,
+            values,
+        });
     }
-    let longest = chans.iter().map(|c| c.times.len()).max().ok_or("the clip has no channels")?;
-    let base = chans.iter().find(|c| c.times.len() == longest).map(|c| c.times.clone()).ok_or("no channel")?;
+    let longest = chans
+        .iter()
+        .map(|c| c.times.len())
+        .max()
+        .ok_or("the clip has no channels")?;
+    let base = chans
+        .iter()
+        .find(|c| c.times.len() == longest)
+        .map(|c| c.times.clone())
+        .ok_or("no channel")?;
     let per = match opts.keys {
         Some(k) if k >= 2 && k * n <= longest => k,
-        Some(k) => return Err(format!("{n} clips of {k} keys do not fit in {longest} keys")),
+        Some(k) => {
+            return Err(format!(
+                "{n} clips of {k} keys do not fit in {longest} keys"
+            ))
+        }
         None if longest.is_multiple_of(n) && longest / n >= 2 => longest / n,
-        None => return Err(format!("{longest} keys do not split into {n} equal clips: pass keys")),
+        None => {
+            return Err(format!(
+                "{longest} keys do not split into {n} equal clips: pass keys"
+            ))
+        }
     };
     // (first, last) time of each new clip
-    let ranges: Vec<(f64, f64)> = (0..n).map(|j| (base[j * per], base[j * per + per - 1])).collect();
+    let ranges: Vec<(f64, f64)> = (0..n)
+        .map(|j| (base[j * per], base[j * per + per - 1]))
+        .collect();
 
     let mut doc = glb.doc.clone();
     let mut bin: Vec<u8> = data[glb.bin_start..glb.bin_start + glb.bin_len].to_vec();
@@ -1994,8 +2045,14 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
             ("type".into(), Json::s(ty)),
         ];
         if let Some((lo, hi)) = bounds {
-            acc.push(("min".into(), Json::Arr(vec![Json::num(f64::from(lo as f32))])));
-            acc.push(("max".into(), Json::Arr(vec![Json::num(f64::from(hi as f32))])));
+            acc.push((
+                "min".into(),
+                Json::Arr(vec![Json::num(f64::from(lo as f32))]),
+            ));
+            acc.push((
+                "max".into(),
+                Json::Arr(vec![Json::num(f64::from(hi as f32))]),
+            ));
         }
         accessors.push(Json::obj(acc));
         accessors.len() - 1
@@ -2015,7 +2072,10 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
                 .map(|(t, v)| (*t, v.clone()))
                 .collect();
             if keys.first().is_none_or(|k| k.0 > t0 + eps) {
-                keys.insert(0, (t0, value_at(&c.times, &c.values, t0, &c.path, &c.interp)));
+                keys.insert(
+                    0,
+                    (t0, value_at(&c.times, &c.values, t0, &c.path, &c.interp)),
+                );
             }
             if keys.last().is_none_or(|k| k.0 < t1 - eps) {
                 keys.push((t1, value_at(&c.times, &c.values, t1, &c.path, &c.interp)));
@@ -2027,8 +2087,17 @@ pub fn split_clip(data: &[u8], opts: &ClipSplit) -> Result<(Vec<u8>, Json), Stri
                 (_, 3) => "VEC3",
                 _ => "VEC4",
             };
-            let count = if c.path == "weights" { flat.len() } else { keys.len() };
-            let input = push(&times, "SCALAR", times.len(), Some((0.0, times.last().copied().unwrap_or(0.0))));
+            let count = if c.path == "weights" {
+                flat.len()
+            } else {
+                keys.len()
+            };
+            let input = push(
+                &times,
+                "SCALAR",
+                times.len(),
+                Some((0.0, times.last().copied().unwrap_or(0.0))),
+            );
             let output = push(&flat, ty, count, None);
             new_samplers.push(Json::obj(vec![
                 ("input".into(), Json::num(input as f64)),
@@ -2942,7 +3011,11 @@ mod tests {
         let rot: Vec<[f32; 4]> = (0..12).map(|i| yaw(i as f32 * 10.0)).collect();
         let tr: Vec<[f32; 3]> = (0..12).map(|i| [i as f32, 0.0, 0.0]).collect();
         let data = glb(&rot, &tr);
-        let opts = ClipSplit { clip: "Walk".into(), names: vec!["idle".into(), "wave".into(), "jump".into()], keys: None };
+        let opts = ClipSplit {
+            clip: "Walk".into(),
+            names: vec!["idle".into(), "wave".into(), "jump".into()],
+            keys: None,
+        };
         let (out, report) = split_clip(&data, &opts).unwrap_or_else(|e| unreachable!("{e}"));
         let list = clip_summaries(&out).unwrap_or_else(|e| unreachable!("{e}"));
         let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
@@ -2951,17 +3024,36 @@ mod tests {
         let wave = &arr(&doc, "animations")[1];
         let g = parse_glb(&out).unwrap_or_else(|e| unreachable!("{e}"));
         let s0 = &arr(wave, "samplers")[1];
-        let times = read(&out, &float_accessor(&g, index(s0.get("input")).unwrap_or(0), 1).unwrap_or_else(|e| unreachable!("{e}")));
-        let xs = read(&out, &float_accessor(&g, index(s0.get("output")).unwrap_or(0), 3).unwrap_or_else(|e| unreachable!("{e}")));
+        let times = read(
+            &out,
+            &float_accessor(&g, index(s0.get("input")).unwrap_or(0), 1)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        let xs = read(
+            &out,
+            &float_accessor(&g, index(s0.get("output")).unwrap_or(0), 3)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
         assert_eq!(times.len(), 4);
-        assert!(times[0][0].abs() < 1e-9 && (times[3][0] - 0.75).abs() < 1e-6, "{times:?}");
-        assert!((xs[0][0] - 4.0).abs() < 1e-6 && (xs[3][0] - 7.0).abs() < 1e-6, "{xs:?}");
+        assert!(
+            times[0][0].abs() < 1e-9 && (times[3][0] - 0.75).abs() < 1e-6,
+            "{times:?}"
+        );
+        assert!(
+            (xs[0][0] - 4.0).abs() < 1e-6 && (xs[3][0] - 7.0).abs() < 1e-6,
+            "{xs:?}"
+        );
         assert_eq!(arr(&report, "clips").len(), 3);
         // unequal split without keys, repeated names
-        let bad = ClipSplit { names: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()], ..opts.clone() };
+        let bad = ClipSplit {
+            names: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+            ..opts.clone()
+        };
         assert!(split_clip(&data, &bad).is_err());
-        let dup = ClipSplit { names: vec!["a".into(), "a".into()], ..opts };
+        let dup = ClipSplit {
+            names: vec!["a".into(), "a".into()],
+            ..opts
+        };
         assert!(split_clip(&data, &dup).is_err());
     }
-
 }
