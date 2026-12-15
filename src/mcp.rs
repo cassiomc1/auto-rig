@@ -2009,7 +2009,11 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let names: Vec<String> = args
                 .get("names")
                 .and_then(Json::as_arr)
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             let keys = match args.get("keys").and_then(Json::as_f64) {
                 None => None,
@@ -2019,9 +2023,14 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
             let (glb, report) = crate::glb_anim::split_clip(
                 &data,
-                &crate::glb_anim::ClipSplit { clip: clip.to_string(), names, keys },
+                &crate::glb_anim::ClipSplit {
+                    clip: clip.to_string(),
+                    names,
+                    keys,
+                },
             )?;
-            std::fs::write(out_path, &glb).map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            std::fs::write(out_path, &glb)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
             Ok(report)
         }
 
