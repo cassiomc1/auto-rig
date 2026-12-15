@@ -41,6 +41,7 @@ USAGE:
                         [--translation keep|blend|keep-travel] [--up 0,1,0]
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone step-clips <in.glb> --clips A,B --out <out.glb> [--every 2] [--fps F] [--keep-smooth root,...]
+  arp-clone split-clip <in.glb> --clip NAME --names idle,wave,jump --out <out.glb> [--keys N]
   arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2] [--contract c.json|extras]
   arp-clone anim-contract <in.glb> [--contract animation-contract.json|extras] [--out FILE]
   arp-clone pose-sheet <skin.json> [--out FILE]
@@ -140,6 +141,9 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
     --fps counts the frames (default: the clip's median key spacing); --keep-smooth leaves those nodes' channels
     as they were (the root, so travel stays smooth). A closed loop stays closed. Keys sparser than one frame are
     reported and left smooth.
+  split-clip: cuts one clip that holds several motions back to back (a one-click bake) into named clips that
+    each start at 0 s: --keys per clip on the channel with the most keys (default: equal parts). Channels with
+    fewer keys are sampled at each clip's ends. New samplers are appended to the BIN chunk.
   state-machine: writes a neutral JSON animation graph of the clips for a game engine (states, parameters,
     transitions): idle is the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying
     flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on a trigger and
@@ -211,8 +215,10 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 35] = [
+const FLAG_LIKE: [&str; 37] = [
     "clips",
+    "names",
+    "keys",
     "default",
     "blend",
     "every",
@@ -525,6 +531,34 @@ fn main() {
             };
             let (glb, report) =
                 arp_clone::glb_anim::step_clips(&data, &opts).unwrap_or_else(|e| fail(&e));
+            if let Err(e) = std::fs::write(&out_path, glb) {
+                fail(&format!("cannot write {out_path}: {e}"));
+            }
+            eprintln!("wrote {out_path}");
+            print!("{}", arp_clone::json::stringify(&report));
+        }
+        "split-clip" => {
+            let path = args.pos(0, "glb path");
+            let out_path = args
+                .flag("out")
+                .unwrap_or_else(|| fail("--out <split.glb> is required"))
+                .to_string();
+            let data =
+                std::fs::read(&path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+            let keys = args.flag("keys").map(|v| {
+                v.parse::<usize>()
+                    .unwrap_or_else(|_| fail("--keys must be a whole number"))
+            });
+            let opts = arp_clone::glb_anim::ClipSplit {
+                clip: args
+                    .flag("clip")
+                    .unwrap_or_else(|| fail("--clip <name> is required"))
+                    .to_string(),
+                names: csv(args.flag("names")),
+                keys,
+            };
+            let (glb, report) =
+                arp_clone::glb_anim::split_clip(&data, &opts).unwrap_or_else(|e| fail(&e));
             if let Err(e) = std::fs::write(&out_path, glb) {
                 fail(&format!("cannot write {out_path}: {e}"));
             }

@@ -606,6 +606,20 @@ pub fn tools_list() -> Json {
             ),
         ),
         tool_def(
+            "split_clip",
+            "Cut one clip of a .glb that holds several motions back to back (a one-click bake of idle, wave and jump) into named clips that each start at 0 s. Boundaries count keys on the channel with the most keys (keys per clip, default equal parts); channels with fewer keys are sampled at each clip's ends. CUBICSPLINE samplers are refused.",
+            schema_obj(
+                vec![
+                    ("glb_path", prop_str("Input .glb")),
+                    ("out_path", prop_str("Output .glb")),
+                    ("clip", prop_str("Clip to cut (exact name or the part after the last '|')")),
+                    ("names", prop_arr("One name per new clip, in time order", "string")),
+                    ("keys", prop_num("Keys per new clip (default: equal parts)")),
+                ],
+                &["glb_path", "out_path", "clip", "names"],
+            ),
+        ),
+        tool_def(
             "state_machine",
             "Describe a character's clips as a neutral animation state machine JSON for a game engine (Godot AnimationTree, Unity Animator, or hand-written): states, parameters and transitions. Idle-like clips are the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on their own trigger and return to the default. The GLB is not changed.",
             schema_obj(
@@ -691,6 +705,8 @@ pub fn tools_list() -> Json {
                     ("anticipation", prop_num("0..1: one-shots move a little the other way before the action (default 0; not jump/crouch)")),
                     ("overshoot", prop_num("0..1: one-shots run a little past their end pose and settle (default 0; not jump/crouch)")),
                     ("follow_through", prop_num("0..1: spine, head, forearms and wing tips trail their parents (default 0)")),
+                    ("split_clips", prop_bool("Export one clip per chained animation, named after it, instead of one strip (default false)")),
+                    ("prepare_face", prop_bool("Run Prepare Face before skinning: fill the mouth and brow shape keys from the head geometry instead of leaving them empty (default false)")),
                     ("blender_bin", prop_str("Optional blender executable path (default: 'blender')")),
                 ],
                 &["input_mesh", "out_path"],
@@ -1985,6 +2001,39 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             Ok(report)
         }
 
+        "split_clip" => {
+            let get = |k: &str| args.get(k).and_then(Json::as_str);
+            let path = get("glb_path").ok_or("missing required argument 'glb_path'")?;
+            let out_path = get("out_path").ok_or("missing required argument 'out_path'")?;
+            let clip = get("clip").ok_or("missing required argument 'clip'")?;
+            let names: Vec<String> = args
+                .get("names")
+                .and_then(Json::as_arr)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let keys = match args.get("keys").and_then(Json::as_f64) {
+                None => None,
+                Some(n) if n >= 2.0 && n.fract() == 0.0 && n <= 1e9 => Some(n as usize),
+                Some(_) => return Err("keys must be a whole number of at least 2".into()),
+            };
+            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let (glb, report) = crate::glb_anim::split_clip(
+                &data,
+                &crate::glb_anim::ClipSplit {
+                    clip: clip.to_string(),
+                    names,
+                    keys,
+                },
+            )?;
+            std::fs::write(out_path, &glb)
+                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            Ok(report)
+        }
+
         "repair_loop" | "rezero_yaw" => {
             let path = args
                 .get("glb_path")
@@ -2295,6 +2344,11 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
                 return Err("animations must be a list of names".into());
             }
         }
+        for key in ["split_clips", "prepare_face"] {
+            if args.get(key).is_some_and(|v| v.as_bool().is_none()) {
+                return Err(format!("{key} must be a boolean"));
+            }
+        }
         for key in ["anticipation", "overshoot", "follow_through"] {
             match args.get(key) {
                 None | Some(Json::Null) => {}
@@ -2320,7 +2374,7 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
             "--python",
         ])
         .arg(dir.join("arp_host/mcp_bridge.py"))
-        .args(["--", tool, &json::stringify_compact(args)])
+        .args(["--", tool, &json::stringify_compact(&with_core_bin(args))])
         .output()
         .map_err(|e| format!("failed to launch '{blender_bin}': {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2337,6 +2391,17 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
         "{tool} failed ({}):\n{stderr}\n{stdout}",
         output.status
     ))
+}
+
+/// The Blender host calls back into this core (`split_clips`): hand it this executable's path.
+fn with_core_bin(args: &Json) -> Json {
+    let mut out = args.clone();
+    if let (Json::Obj(pairs), Ok(exe)) = (&mut out, std::env::current_exe()) {
+        if !pairs.iter().any(|(k, _)| k == "core_bin") {
+            pairs.push(("core_bin".into(), Json::s(&exe.to_string_lossy())));
+        }
+    }
+    out
 }
 
 fn find_blender_addon_dir() -> Option<std::path::PathBuf> {

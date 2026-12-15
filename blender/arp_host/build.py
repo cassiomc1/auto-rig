@@ -1060,7 +1060,7 @@ def ensure_facial_shape_keys(mesh_obj, names=None, preset: str = "human"):
     existing = {kb.name for kb in mesh_obj.data.shape_keys.key_blocks}
     for name in names:
         if name not in existing:
-            mesh_obj.shape_key_add(name=name)
+            mesh_obj.shape_key_add(name=name, from_mix=False)  # an active key must not leak into a new one
             created.append(name)
     return created
 
@@ -1966,7 +1966,7 @@ def add_corrective_shape_key(mesh_obj, arm, name: str, bone_a: str, bone_b: str,
         mesh_obj.shape_key_add(name="Basis")
     key_block = mesh_obj.data.shape_keys.key_blocks.get(name)
     if key_block is None:
-        key_block = mesh_obj.shape_key_add(name=name)
+        key_block = mesh_obj.shape_key_add(name=name, from_mix=False)
     import math as _math
     threshold = _math.radians(float(threshold_degrees))
     driver = key_block.driver_add("value").driver
