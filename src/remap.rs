@@ -65,7 +65,7 @@ pub fn replace_namespace(bones: &[String], from: &str, to: &str) -> Vec<String> 
 /// Built-in retarget bone-map presets (SPEC §7: Mixamo, Rokoko, XSens, UE5, Unity, CC4).
 /// Maps external source bone names onto `arp-clone` deform bone names.
 pub fn builtin_preset(name: &str) -> Result<Vec<BoneMapEntry>, String> {
-    let pairs: &[(&str, &str)] = match name {
+    let body: &[(&str, &str)] = match name {
         "mixamo" => &[
             ("mixamorig:Hips", "root.x"),
             ("mixamorig:Spine", "spine_01.x"),
@@ -216,14 +216,94 @@ pub fn builtin_preset(name: &str) -> Result<Vec<BoneMapEntry>, String> {
             ))
         }
     };
-    Ok(pairs
+    let mut out: Vec<BoneMapEntry> = body
         .iter()
         .map(|(s, t)| BoneMapEntry {
             source: (*s).to_string(),
             target: (*t).to_string(),
             heuristic: false,
         })
-        .collect())
+        .collect();
+    out.extend(
+        preset_fingers(name)
+            .into_iter()
+            .map(|(source, target)| BoneMapEntry {
+                source,
+                target,
+                heuristic: false,
+            }),
+    );
+    Ok(out)
+}
+
+/// The arp-clone finger chains, in the order of the target names `thumb1.l` .. `pinky3.r`.
+const FINGERS: [&str; 5] = ["thumb", "index", "middle", "ring", "pinky"];
+
+/// Finger bones of a preset's convention: three segments per finger and side, onto `<finger><1..3>.<side>`.
+/// Rokoko and XSens bodies carry no finger chains here.
+fn preset_fingers(name: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (side, long, short) in [('l', "Left", "L"), ('r', "Right", "R")] {
+        for finger in FINGERS {
+            for seg in 1..=3usize {
+                let cap = |w: &str| format!("{}{}", w[..1].to_uppercase(), &w[1..]);
+                let source = match name {
+                    "mixamo" => format!("mixamorig:{long}Hand{}{seg}", cap(finger)),
+                    "ue5_mannequin" => format!("{finger}_{seg:02}_{side}"),
+                    "unity_humanoid" => {
+                        let f = if finger == "pinky" {
+                            "Little".to_string()
+                        } else {
+                            cap(finger)
+                        };
+                        format!(
+                            "{long}{f}{}",
+                            ["Proximal", "Intermediate", "Distal"][seg - 1]
+                        )
+                    }
+                    "cc4" => {
+                        let f = if finger == "middle" {
+                            "Mid".to_string()
+                        } else {
+                            cap(finger)
+                        };
+                        format!("CC_Base_{short}_{f}{seg}")
+                    }
+                    _ => return Vec::new(),
+                };
+                out.push((source, format!("{finger}{seg}.{side}")));
+            }
+        }
+    }
+    out
+}
+
+/// A finger segment in any common convention, as `<finger><1..3>` (`index_01`, `handindex1`, `indexproximal`,
+/// `littledistal`, `mid2`): the name is already normalized (lowercase, no `_`, side stripped).
+fn finger_canon(n: &str) -> Option<String> {
+    let n = n.strip_prefix("hand").unwrap_or(n);
+    let (finger, rest) = [
+        ("thumb", "thumb"),
+        ("index", "index"),
+        ("middle", "middle"),
+        ("mid", "middle"),
+        ("ring", "ring"),
+        ("pinky", "pinky"),
+        ("pinkie", "pinky"),
+        ("little", "pinky"),
+    ]
+    .iter()
+    .find_map(|(word, f)| n.strip_prefix(word).map(|r| (*f, r)))?;
+    let seg = match rest {
+        "proximal" => 1,
+        "intermediate" | "medial" => 2,
+        "distal" => 3,
+        digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits.parse::<u32>().ok()?
+        }
+        _ => return None,
+    };
+    Some(format!("{finger}{seg}"))
 }
 
 pub fn preset_to_json(name: &str) -> Result<Json, String> {
@@ -366,7 +446,8 @@ fn canonical_key(name: &str) -> String {
             }
         })
         .unwrap_or(norm.as_str());
-    let canon = synonym_of(stripped).unwrap_or(stripped);
+    let canon = finger_canon(stripped)
+        .unwrap_or_else(|| synonym_of(stripped).unwrap_or(stripped).to_string());
     format!("{canon}.{side}")
 }
 
@@ -577,6 +658,106 @@ mod tests {
         let (map, unmapped) = auto_map(&sources, &targets);
         assert!(unmapped.is_empty(), "unexpected unmapped: {unmapped:?}");
         assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn auto_map_matches_fingers_in_every_convention() {
+        let targets: Vec<String> =
+            crate::skeleton::derive_deform_bones(&crate::presets::human("t"))
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+        for (src, want) in [
+            ("index_01_l", "index1.l"),
+            ("thumb_03_r", "thumb3.r"),
+            ("pinky_02_l", "pinky2.l"),
+            ("mixamorig:LeftHandMiddle2", "middle2.l"),
+            ("mixamorig:RightHandThumb1", "thumb1.r"),
+            ("LeftIndexProximal", "index1.l"),
+            ("RightLittleDistal", "pinky3.r"),
+            ("LeftThumbIntermediate", "thumb2.l"),
+            ("CC_Base_L_Mid1", "middle1.l"),
+            ("CC_Base_R_Ring3", "ring3.r"),
+        ] {
+            let (m, un) = auto_map(&[src.to_string()], &targets);
+            assert!(un.is_empty(), "{src} unmapped");
+            assert_eq!(m[0].target, want, "{src}");
+        }
+        // a fourth segment or a metacarpal has no arp-clone bone: left unmapped, not forced onto another finger
+        let (_, un) = auto_map(
+            &[
+                "mixamorig:LeftHandIndex4".into(),
+                "index_metacarpal_l".into(),
+            ],
+            &targets,
+        );
+        assert_eq!(un.len(), 2);
+    }
+
+    #[test]
+    fn finger_presets_cover_both_hands_and_match_auto_map() {
+        let targets: Vec<String> =
+            crate::skeleton::derive_deform_bones(&crate::presets::human("t"))
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+        for name in ["mixamo", "ue5_mannequin", "unity_humanoid", "cc4"] {
+            let fingers: Vec<BoneMapEntry> = builtin_preset(name)
+                .unwrap()
+                .into_iter()
+                .filter(|e| FINGERS.iter().any(|f| e.target.starts_with(f)))
+                .collect();
+            assert_eq!(fingers.len(), 30, "{name}");
+            for e in &fingers {
+                assert!(
+                    targets.contains(&e.target),
+                    "{name}: {} is not a deform bone",
+                    e.target
+                );
+                let (m, _) = auto_map(std::slice::from_ref(&e.source), &targets);
+                assert_eq!(
+                    m.first().map(|x| x.target.as_str()),
+                    Some(e.target.as_str()),
+                    "{name}: {}",
+                    e.source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finger_presets_match_the_export_profile_names() {
+        // the remap presets read back what the export profiles write
+        for (preset, export) in [
+            (
+                "ue5_mannequin",
+                crate::naming::ue_mannequin_name as fn(&str, char) -> Option<String>,
+            ),
+            ("unity_humanoid", crate::naming::unity_humanoid_name),
+            ("mixamo", crate::naming::mixamo_name),
+        ] {
+            for e in builtin_preset(preset).unwrap() {
+                let Some((base, side)) = e.target.split_once('.') else {
+                    continue;
+                };
+                if !FINGERS.iter().any(|f| base.starts_with(f)) {
+                    continue;
+                }
+                let side = side.chars().next().unwrap();
+                let written = export(base, side);
+                assert!(
+                    written.is_some(),
+                    "{preset}: no export name for {}",
+                    e.target
+                );
+                assert_eq!(
+                    Some(strip_namespace(&e.source)),
+                    written.map(|w| strip_namespace(&w)),
+                    "{preset}: {}",
+                    e.target
+                );
+            }
+        }
     }
 
     #[test]
