@@ -166,7 +166,9 @@ fn classify_module_error(module: &'static str, msg: String) -> ToolError {
             "Ensure the output directory exists and is writable.",
         );
     }
-    if lower.starts_with("missing ") || lower.contains("missing required") {
+    // "missing 'bones'" names an argument; "missing action name" is a fault in the input file, which keeps the
+    // module's code below
+    if lower.starts_with("missing '") || lower.contains("missing required") {
         return ToolError::new(
             "mcp.missing_argument",
             msg,
@@ -264,7 +266,12 @@ fn load_rig_from_args(args: &Json) -> Result<RigDef, ToolError> {
         return res.map_err(|e| classify_module_error("rig", e));
     }
     if let Some(path) = args.get("rig_path").and_then(|x| x.as_str()) {
-        let content = read_text(path)?;
+        let content = read_text(path).map_err(|mut e| {
+            e.message = e
+                .message
+                .replacen("cannot read '", "cannot read rig_path '", 1);
+            e
+        })?;
         return RigDef::from_json_str(&content).map_err(|e| classify_module_error("rig", e));
     }
     if let Some(preset) = args.get("preset").and_then(|x| x.as_str()) {
@@ -3700,5 +3707,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&mmd_out).unwrap(), diagram);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_errors_keep_their_module_code_unless_an_argument_is_named() {
+        assert_eq!(
+            classify_module_error("glb", "missing action name".into()).code,
+            "glb.invalid_input"
+        );
+        assert_eq!(
+            classify_module_error(
+                "clothing",
+                "missing 'bones' (or give 'glb_path' and 'clip')".into()
+            )
+            .code,
+            "mcp.missing_argument"
+        );
+        let err = load_rig_from_args(&obj(vec![("rig_path", Json::s("/nonexistent/rig.json"))]))
+            .unwrap_err();
+        assert_eq!(err.code, "io.file_not_found");
+        assert!(
+            err.message
+                .starts_with("cannot read rig_path '/nonexistent/rig.json'"),
+            "{}",
+            err.message
+        );
     }
 }
