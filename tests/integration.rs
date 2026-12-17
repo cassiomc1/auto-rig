@@ -1136,3 +1136,58 @@ fn state_machine_cli_mermaid_and_mcp_structured_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn export_skeleton_cli_writes_a_real_psk_for_a_psk_target() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let dir = std::env::temp_dir().join(format!("arpc_psk_cli_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rig = dir.join("human.json");
+    let psk = dir.join("hero.psk");
+    let ok = Command::new(bin)
+        .args(["preset", "human", "--out", rig.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    let out = Command::new(bin)
+        .args([
+            "export-skeleton",
+            rig.to_str().unwrap(),
+            "--profile",
+            "unreal_psk",
+            "--out",
+            psk.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&psk).unwrap();
+    assert_eq!(&bytes[..8], b"ACTRHEAD", "a .psk target must not be a GLB");
+    let check = Command::new(bin)
+        .args(["validate-psk", psk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let with_clip = Command::new(bin)
+        .args([
+            "export-skeleton",
+            rig.to_str().unwrap(),
+            "--out",
+            psk.to_str().unwrap(),
+            "--action",
+            "Walk:0:24",
+        ])
+        .output()
+        .unwrap();
+    assert!(!with_clip.status.success(), "clips cannot go in a PSK");
+    let _ = std::fs::remove_dir_all(&dir);
+}
