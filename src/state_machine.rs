@@ -15,6 +15,8 @@
 
 use crate::glb_anim::ClipSummary;
 use crate::json::Json;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// Options for [`build`].
 #[derive(Debug, Clone)]
@@ -310,6 +312,214 @@ pub fn build(clips: &[ClipSummary], glb: &str, opts: &StateMachineOpts) -> Resul
     ]))
 }
 
+const MERMAID_RESERVED: [&str; 12] = [
+    "state",
+    "note",
+    "end",
+    "as",
+    "direction",
+    "classdef",
+    "class",
+    "style",
+    "linkstyle",
+    "click",
+    "accdescr",
+    "acctitle",
+];
+
+fn sanitize_mermaid_id(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    let base = if trimmed.is_empty() {
+        "state".to_string()
+    } else if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("s_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if MERMAID_RESERVED
+        .iter()
+        .any(|kw| base.eq_ignore_ascii_case(kw))
+    {
+        format!("s_{base}")
+    } else {
+        base
+    }
+}
+
+fn allocate_id(used: &mut Vec<String>, candidate: &str) -> String {
+    let base = sanitize_mermaid_id(candidate);
+    let mut id = base.clone();
+    let mut suffix = 2usize;
+    while used.iter().any(|existing| existing == &id) {
+        id = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used.push(id.clone());
+    id
+}
+
+fn sanitize_label(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '"' => '\'',
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if rounded == 0.0 {
+        return "0".into();
+    }
+    let s = format!("{rounded:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn format_transition_label(when: &str, blend: Option<f64>) -> String {
+    let cond = match when {
+        "end" => "on_end".to_string(),
+        other => sanitize_label(other),
+    };
+    match blend.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(b) if !cond.is_empty() => format!("{cond} (blend {}s)", fmt_num(b)),
+        Some(b) => format!("blend {}s", fmt_num(b)),
+        None => cond,
+    }
+}
+
+/// Renders a state machine JSON (produced by [`build`]) as a valid Mermaid `stateDiagram-v2`.
+pub fn to_mermaid(sm: &Json) -> String {
+    let states = sm
+        .get("states")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let transitions = sm
+        .get("transitions")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut used_ids: Vec<String> = Vec::with_capacity(states.len() + 1);
+    let mut ids: HashMap<String, String> = HashMap::with_capacity(states.len());
+    for state in states {
+        if let Some(name) = state.get("name").and_then(Json::as_str) {
+            let id = allocate_id(&mut used_ids, name);
+            ids.insert(name.to_string(), id);
+        }
+    }
+
+    let has_wildcard = transitions
+        .iter()
+        .any(|t| t.get("from").and_then(Json::as_str) == Some("*"));
+    let any_id = if has_wildcard {
+        Some(allocate_id(&mut used_ids, "Any"))
+    } else {
+        None
+    };
+
+    let mut out = String::from("stateDiagram-v2\n");
+    if let Some(default_name) = sm.get("default").and_then(Json::as_str) {
+        let default_id = ids
+            .get(default_name)
+            .cloned()
+            .unwrap_or_else(|| sanitize_mermaid_id(default_name));
+        let _ = writeln!(out, "    [*] --> {default_id}");
+    }
+
+    for state in states {
+        let Some(name) = state.get("name").and_then(Json::as_str) else {
+            continue;
+        };
+        let id = ids
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| sanitize_mermaid_id(name));
+        let clip = state.get("clip").and_then(Json::as_str).unwrap_or(name);
+        let kind = state.get("kind").and_then(Json::as_str).unwrap_or("loop");
+        let looping = state.get("loop").and_then(Json::as_bool).unwrap_or(true);
+        let mut meta = vec![kind.to_string()];
+        let mode = if looping { "loop" } else { "one-shot" };
+        if kind != mode && !(kind == "one_shot" && !looping) {
+            meta.push(mode.to_string());
+        }
+        if let Some(speed) = state
+            .get("speed_mps")
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            meta.push(format!("{} m/s", fmt_num(speed)));
+        }
+        let label = format!("{} [{}]", sanitize_label(clip), meta.join(", "));
+        let _ = writeln!(out, "    state \"{label}\" as {id}");
+
+        if let Some(events) = state.get("events").and_then(Json::as_arr) {
+            let entries: Vec<String> = events
+                .iter()
+                .filter_map(|e| {
+                    let ev_name = e.get("name").and_then(Json::as_str)?;
+                    let t = e.get("t").and_then(Json::as_f64)?;
+                    Some(format!("{} @ {}s", sanitize_label(ev_name), fmt_num(t)))
+                })
+                .collect();
+            if !entries.is_empty() {
+                let _ = writeln!(out, "    note right of {id}");
+                for entry in entries {
+                    let _ = writeln!(out, "        {entry}");
+                }
+                let _ = writeln!(out, "    end note");
+            }
+        }
+    }
+
+    if let Some(ref wildcard) = any_id {
+        let _ = writeln!(out, "    state \"Any state (*)\" as {wildcard}");
+    }
+
+    for tr in transitions {
+        let Some(from_name) = tr.get("from").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(to_name) = tr.get("to").and_then(Json::as_str) else {
+            continue;
+        };
+        let from_id = if from_name == "*" {
+            any_id.clone().unwrap_or_else(|| sanitize_mermaid_id("Any"))
+        } else {
+            ids.get(from_name)
+                .cloned()
+                .unwrap_or_else(|| sanitize_mermaid_id(from_name))
+        };
+        let to_id = ids
+            .get(to_name)
+            .cloned()
+            .unwrap_or_else(|| sanitize_mermaid_id(to_name));
+        let when = tr.get("when").and_then(Json::as_str).unwrap_or("");
+        let blend = tr.get("blend").and_then(Json::as_f64);
+        let label = format_transition_label(when, blend);
+        if label.is_empty() {
+            let _ = writeln!(out, "    {from_id} --> {to_id}");
+        } else {
+            let _ = writeln!(out, "    {from_id} --> {to_id} : {label}");
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +746,148 @@ mod tests {
         )
         .unwrap();
         assert!(crate::json::stringify(&plain).find("speed_mps").is_none());
+    }
+
+    #[test]
+    fn to_mermaid_renders_states_events_transitions_and_sanitizes_ids() {
+        let clips = [
+            clip("Armature|Idle", 0.0),
+            clip("Armature|Walk", 0.0),
+            clip("Armature|Run", 0.0),
+            clip("Armature|Hover", 0.0),
+            clip("Armature|Attack", 0.0),
+            clip("A|Spin Around.01", 0.1),
+            clip("B|Spin Around.01", 0.1),
+            clip("Armature|end", 40.0),
+        ];
+        let contract = crate::anim_contract::parse(
+            &crate::json::parse(
+                r#"{"clips": [
+                    {"name": "Walk", "loop": true, "speed_mps": 1.4, "events": [{"name": "footstep.L", "t": 0.0}, {"name": "footstep.R", "t": 0.5}]},
+                    {"name": "Run", "loop": true, "speed_mps": 4.2},
+                    {"name": "Attack", "loop": false, "events": {"active_start": 0.2, "hit": 0.35}}
+                ]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = StateMachineOpts {
+            default: None,
+            blend: 0.2,
+            contract: Some(contract),
+        };
+        let sm = build(&clips, "hero.glb", &opts).unwrap();
+        let mmd = to_mermaid(&sm);
+
+        assert!(mmd.starts_with("stateDiagram-v2\n"), "{mmd}");
+        assert!(mmd.contains("    [*] --> Idle\n"), "{mmd}");
+        assert!(
+            mmd.contains(r#"state "Armature|Idle [idle, loop]" as Idle"#),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains(r#"state "Armature|Walk [locomotion, loop, 1.4 m/s]" as Walk"#),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains(r#"state "Armature|Hover [flight, loop]" as Hover"#),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains(r#"state "Armature|Attack [one_shot]" as Attack"#),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("note right of Walk\n        footstep.L @ 0s\n        footstep.R @ 0.5s\n    end note"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("note right of Attack\n        active_start @ 0.2s\n        hit @ 0.35s\n    end note"),
+            "{mmd}"
+        );
+        // Transitions: speed thresholds, flying flag, trigger, on_end, blend times
+        assert!(
+            mmd.contains("Idle --> Walk : speed > 0.7 (blend 0.2s)"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("Walk --> Run : speed > 2.8 (blend 0.2s)"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("Idle --> Hover : flying (blend 0.2s)"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("Hover --> Idle : !flying (blend 0.2s)"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("Any --> Attack : trigger:attack (blend 0.1s)"),
+            "{mmd}"
+        );
+        assert!(
+            mmd.contains("Attack --> Idle : on_end (blend 0.2s)"),
+            "{mmd}"
+        );
+        // Sanitized IDs: pipes/spaces/dots stripped; reserved Mermaid keywords prefixed
+        assert!(
+            mmd.contains("as A_Spin_Around_01\n"),
+            "pipes/spaces/dots sanitized: {mmd}"
+        );
+        assert!(
+            mmd.contains("as B_Spin_Around_01\n"),
+            "distinct sanitized IDs: {mmd}"
+        );
+        assert!(
+            mmd.contains("as s_end\n"),
+            "reserved Mermaid keyword 'end' escaped: {mmd}"
+        );
+        // Zero blend omits blend suffix
+        let zero_blend = build(
+            &[clip("Armature|Idle", 0.0), clip("Armature|Jump", 40.0)],
+            "hero.glb",
+            &StateMachineOpts {
+                default: None,
+                blend: 0.0,
+                contract: None,
+            },
+        )
+        .unwrap();
+        let zero_mmd = to_mermaid(&zero_blend);
+        assert!(
+            zero_mmd.contains("Any --> Jump : trigger:jump\n"),
+            "{zero_mmd}"
+        );
+        assert!(zero_mmd.contains("Jump --> Idle : on_end\n"), "{zero_mmd}");
+        assert!(!zero_mmd.contains("blend"), "{zero_mmd}");
+    }
+
+    #[test]
+    fn to_mermaid_deduplicates_colliding_sanitized_ids_and_numeric_prefixes() {
+        let clips = [
+            clip("123.Start", 0.0),
+            clip("A Walk", 0.0),
+            clip("A.Walk", 0.0),
+            clip("Any", 40.0),
+        ];
+        let sm = build(
+            &clips,
+            "edge.glb",
+            &StateMachineOpts {
+                default: None,
+                blend: 0.2,
+                contract: None,
+            },
+        )
+        .unwrap();
+        let mmd = to_mermaid(&sm);
+        assert!(mmd.contains("[*] --> s_123_Start\n"), "{mmd}");
+        assert!(mmd.contains("as A_Walk\n"), "{mmd}");
+        assert!(mmd.contains("as A_Walk_2\n"), "{mmd}");
+        // Wildcard Any must not collide with a clip named "Any"
+        assert!(mmd.contains(r#"state "Any [one_shot]" as Any"#), "{mmd}");
+        assert!(mmd.contains(r#"state "Any state (*)" as Any_2"#), "{mmd}");
+        assert!(mmd.contains("Any_2 --> Any : trigger:any"), "{mmd}");
     }
 }

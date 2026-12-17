@@ -42,7 +42,7 @@ USAGE:
   arp-clone rezero-yaw <in.glb> --clips A,B --node <joint> --out <out.glb> [--axis 0,1,0]
   arp-clone step-clips <in.glb> --clips A,B --out <out.glb> [--every 2] [--fps F] [--keep-smooth root,...]
   arp-clone split-clip <in.glb> --clip NAME --names idle,wave,jump --out <out.glb> [--keys N]
-  arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2] [--contract c.json|extras]
+  arp-clone state-machine <in.glb> [--out sm.json] [--default Idle] [--blend 0.2] [--contract c.json|extras] [--mermaid]
   arp-clone anim-contract <in.glb> [--contract animation-contract.json|extras] [--out FILE]
   arp-clone pose-sheet <skin.json> [--out FILE]
   arp-clone fit-template <points.json> [--preset human] [--landmarks lm.json] [--voxel F] [--free] [--out FILE]
@@ -148,7 +148,8 @@ GLB ANIMATION (clip names match exactly or after the last '|', e.g. Armature|Wal
     transitions): idle is the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying
     flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on a trigger and
     return to the default. The GLB is not changed. --contract reads clip terms first (loop, speed_mps, events):
-    locomotion thresholds come from the authored speeds and each state lists its events.
+    locomotion thresholds come from the authored speeds and each state lists its events. --mermaid emits a
+    Mermaid stateDiagram-v2 diagram instead of JSON.
   anim-contract: holds an animation contract (animation-contract.json, written by the Blender host from pose
     markers and the loop/speed_mps action properties, or the GLB's animations[].extras) against the clips in the
     file: missing clips and events outside a clip are errors (exit 1); uncovered clips, lengths that disagree, and
@@ -196,7 +197,8 @@ fn parse_args(args: &[String]) -> Args {
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| fail(&format!("--{key} requires a value")));
                 flags.push((key.to_string(), value.to_owned()));
-            } else if matches!(key, "lampiao" | "quadruped" | "mirror" | "free") && inline.is_none()
+            } else if matches!(key, "lampiao" | "quadruped" | "mirror" | "free" | "mermaid")
+                && inline.is_none()
             {
                 switches.push(key.to_string());
             } else {
@@ -587,7 +589,12 @@ fn main() {
             };
             let sm =
                 arp_clone::state_machine::build(&clips, &name, &opts).unwrap_or_else(|e| fail(&e));
-            emit(&arp_clone::json::stringify(&sm), args.flag("out"));
+            let rendered = if args.has_switch("mermaid") {
+                arp_clone::state_machine::to_mermaid(&sm)
+            } else {
+                arp_clone::json::stringify(&sm)
+            };
+            emit(&rendered, args.flag("out"));
         }
         "fit-template" => {
             let path = args.pos(0, "points.json path");
