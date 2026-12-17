@@ -726,6 +726,41 @@ mod tests {
     }
 
     #[test]
+    fn finger_presets_match_the_export_profile_names() {
+        // the remap presets read back what the export profiles write
+        for (preset, export) in [
+            (
+                "ue5_mannequin",
+                crate::naming::ue_mannequin_name as fn(&str, char) -> Option<String>,
+            ),
+            ("unity_humanoid", crate::naming::unity_humanoid_name),
+            ("mixamo", crate::naming::mixamo_name),
+        ] {
+            for e in builtin_preset(preset).unwrap() {
+                let Some((base, side)) = e.target.split_once('.') else {
+                    continue;
+                };
+                if !FINGERS.iter().any(|f| base.starts_with(f)) {
+                    continue;
+                }
+                let side = side.chars().next().unwrap();
+                let written = export(base, side);
+                assert!(
+                    written.is_some(),
+                    "{preset}: no export name for {}",
+                    e.target
+                );
+                assert_eq!(
+                    Some(strip_namespace(&e.source)),
+                    written.map(|w| strip_namespace(&w)),
+                    "{preset}: {}",
+                    e.target
+                );
+            }
+        }
+    }
+
+    #[test]
     fn builtin_remap_presets_are_complete() {
         for name in REMAP_PRESETS {
             let entries = builtin_preset(name).unwrap();
