@@ -306,6 +306,8 @@ arp-clone facial human.json --mode MIXED --out facial.json
 # Bone-name mapping: a bundled retarget preset, or auto-mapping of a source skeleton
 arp-clone remap --preset mixamo --out mixamo_map.json
 arp-clone remap source_bones.json --strip-prefix mixamorig: --out map.json
+# Finger chains map too (UE5 `index_01_l`, Mixamo `LeftHandIndex1`, Unity `LeftIndexProximal`, CC4 `CC_Base_L_Mid1`),
+# e.g. a hand-animation library on the UE5 skeleton such as Handcraft (github.com/kevintngo/handcraft)
 
 # Check an Unreal PSK/PSA file (chunks, bones, mesh counts or sequences)
 arp-clone validate-psk hero.psk
