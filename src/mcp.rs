@@ -46,26 +46,252 @@ fn vec3_json(v: Vec3) -> Json {
     ])
 }
 
-fn load_rig_from_args(args: &Json) -> Result<RigDef, String> {
-    if let Some(rig_json) = args.get("rig_json") {
-        if let Some(s) = rig_json.as_str() {
-            return RigDef::from_json_str(s);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolError {
+    code: &'static str,
+    message: String,
+    fix: String,
+}
+
+impl ToolError {
+    fn new(code: &'static str, message: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fix: fix.into(),
         }
-        return RigDef::from_json(rig_json);
+    }
+
+    fn to_json(&self) -> Json {
+        obj(vec![
+            ("ok", Json::Bool(false)),
+            ("code", Json::s(self.code)),
+            ("message", Json::s(&self.message)),
+            ("fix", Json::s(&self.fix)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IoOp {
+    Read,
+    Write,
+}
+
+fn missing_arg(name: &str) -> ToolError {
+    ToolError::new(
+        "mcp.missing_argument",
+        format!("missing required argument '{name}'"),
+        format!("Pass the required '{name}' argument matching the tool's inputSchema."),
+    )
+}
+
+fn missing_array(name: &str) -> ToolError {
+    ToolError::new(
+        "mcp.missing_argument",
+        format!("missing required array '{name}'"),
+        format!("Pass a JSON array for '{name}' matching the tool's inputSchema."),
+    )
+}
+
+fn invalid_arg(message: impl Into<String>, fix: impl Into<String>) -> ToolError {
+    ToolError::new("mcp.invalid_argument", message, fix)
+}
+
+fn io_err(op: IoOp, path: &str, err: &io::Error) -> ToolError {
+    let verb = match op {
+        IoOp::Read => "read",
+        IoOp::Write => "write",
+    };
+    let msg = format!("cannot {verb} '{path}': {err}");
+    match (op, err.kind()) {
+        (IoOp::Read, io::ErrorKind::NotFound) => ToolError::new(
+            "io.file_not_found",
+            msg,
+            format!("Verify that '{path}' exists and pass a readable file path."),
+        ),
+        (_, io::ErrorKind::PermissionDenied) => ToolError::new(
+            "io.permission_denied",
+            msg,
+            format!("Check filesystem permissions for '{path}' or choose another path."),
+        ),
+        (IoOp::Read, _) => ToolError::new(
+            "io.read_failed",
+            msg,
+            format!("Ensure '{path}' is a readable regular file."),
+        ),
+        (IoOp::Write, _) => ToolError::new(
+            "io.write_failed",
+            msg,
+            format!("Ensure the parent directory of '{path}' exists and is writable."),
+        ),
+    }
+}
+
+fn read_bytes(path: &str) -> Result<Vec<u8>, ToolError> {
+    std::fs::read(path).map_err(|e| io_err(IoOp::Read, path, &e))
+}
+
+fn read_text(path: &str) -> Result<String, ToolError> {
+    std::fs::read_to_string(path).map_err(|e| io_err(IoOp::Read, path, &e))
+}
+
+fn write_bytes(path: &str, data: &[u8]) -> Result<(), ToolError> {
+    std::fs::write(path, data).map_err(|e| io_err(IoOp::Write, path, &e))
+}
+
+fn classify_module_error(module: &'static str, msg: String) -> ToolError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("os error 2")
+        || (lower.contains("cannot read") && lower.contains("not found"))
+    {
+        return ToolError::new(
+            "io.file_not_found",
+            msg,
+            "Verify that the referenced input file exists and pass a valid path.",
+        );
+    }
+    if lower.starts_with("cannot read") {
+        return ToolError::new(
+            "io.read_failed",
+            msg,
+            "Verify that the referenced input file exists and is readable.",
+        );
+    }
+    if lower.starts_with("cannot write") {
+        return ToolError::new(
+            "io.write_failed",
+            msg,
+            "Ensure the output directory exists and is writable.",
+        );
+    }
+    // "missing 'bones'" names an argument; "missing action name" is a fault in the input file, which keeps the
+    // module's code below
+    if lower.starts_with("missing '") || lower.contains("missing required") {
+        return ToolError::new(
+            "mcp.missing_argument",
+            msg,
+            "Provide all required arguments as described by tools/list.",
+        );
+    }
+    let (code, fix) = match module {
+        "glb" => (
+            "glb.invalid_input",
+            "Validate the file with validate_glb and ensure it is a valid binary glTF 2.0 (.glb) containing the referenced clips and joints.",
+        ),
+        "state_machine" => (
+            "state_machine.build_failed",
+            "Ensure the GLB contains at least one animation clip, 'blend' is >= 0, and 'default' matches a clip name.",
+        ),
+        "contract" => (
+            "contract.invalid",
+            "Pass a valid animation-contract.json path or 'extras' for a GLB whose animations[].extras define loop, speed_mps, or events.",
+        ),
+        "delivery" => (
+            "delivery.check_failed",
+            "Ensure the exported GLB and its sidecar <out>.manifest.json and <out>.animation-contract.json exist and are valid.",
+        ),
+        "psk" => (
+            "psk.invalid_input",
+            "Provide a valid Unreal PSK/PSA binary file or valid rig and mesh inputs.",
+        ),
+        "rig" => (
+            "rig.invalid_definition",
+            "Pass a valid arpc.rig JSON object/string (generate one with generate_preset or inspect with validate_rig).",
+        ),
+        "ik" => (
+            "ik.invalid_input",
+            "Provide finite 3D positions, a target vector, and positive bone lengths or iteration limits.",
+        ),
+        "skin" => (
+            "skin.invalid_input",
+            "Check that mesh vertices, faces/edges, bones, and per-vertex weight arrays match the inputSchema.",
+        ),
+        "face" => (
+            "face.invalid_input",
+            "Provide a valid +Z-up, -Y-facing head mesh with finite vertices and triangle indices.",
+        ),
+        "clothing" => (
+            "clothing.invalid_input",
+            "Provide valid body and garment meshes, weights, and bone definitions matching the inputSchema.",
+        ),
+        "surface" => (
+            "surface.invalid_input",
+            "Provide a mesh with finite vertices, valid triangle indices, and finite query points.",
+        ),
+        "pose" => (
+            "pose.invalid_input",
+            "Provide valid bones, 3D point frames, and mapping parameters matching the inputSchema.",
+        ),
+        "quadruped" => (
+            "quadruped.fit_failed",
+            "Supply a dense +Z-up quadruped surface point cloud with four distinct legs, or run classify_creature first.",
+        ),
+        "audit" => (
+            "audit.invalid_input",
+            "Provide valid animation tracks/timestamps or rig/mesh inputs matching the inputSchema.",
+        ),
+        "spring" => (
+            "spring.invalid_input",
+            "Provide finite rest_offsets, root_trajectory, and optional colliders matching the inputSchema.",
+        ),
+        "template" => (
+            "template.fit_failed",
+            "Provide a dense +Z-up mesh point cloud and a valid preset or landmark mapping.",
+        ),
+        "export" => (
+            "export.failed",
+            "Verify the rig definition, export profile, action ranges, and output path.",
+        ),
+        "smart" => (
+            "smart.invalid_markers",
+            "Provide markers as [{joint, position: [x, y, z]}] with finite coordinates.",
+        ),
+        _ => (
+            "mcp.invalid_argument",
+            "Inspect the tool's inputSchema via tools/list and fix the invalid argument.",
+        ),
+    };
+    ToolError::new(code, msg, fix)
+}
+
+fn load_rig_from_args(args: &Json) -> Result<RigDef, ToolError> {
+    if let Some(rig_json) = args.get("rig_json") {
+        let res = if let Some(s) = rig_json.as_str() {
+            RigDef::from_json_str(s)
+        } else {
+            RigDef::from_json(rig_json)
+        };
+        return res.map_err(|e| classify_module_error("rig", e));
     }
     if let Some(path) = args.get("rig_path").and_then(|x| x.as_str()) {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read rig_path '{path}': {e}"))?;
-        return RigDef::from_json_str(&content);
+        let content = read_text(path).map_err(|mut e| {
+            e.message = e
+                .message
+                .replacen("cannot read '", "cannot read rig_path '", 1);
+            e
+        })?;
+        return RigDef::from_json_str(&content).map_err(|e| classify_module_error("rig", e));
     }
     if let Some(preset) = args.get("preset").and_then(|x| x.as_str()) {
         let name = args
             .get("character_name")
             .and_then(|x| x.as_str())
             .unwrap_or("character1");
-        return presets::by_name(preset, name);
+        return presets::by_name(preset, name).map_err(|e| {
+            ToolError::new(
+                "rig.unknown_preset",
+                e,
+                "Call list_catalog to see supported preset names (human, dog, horse, bird, empty).",
+            )
+        });
     }
-    Err("provide one of 'rig_json', 'rig_path', or 'preset'".into())
+    Err(ToolError::new(
+        "mcp.missing_argument",
+        "provide one of 'rig_json', 'rig_path', or 'preset'",
+        "Pass 'rig_json', 'rig_path', or a built-in 'preset' (e.g. 'human').",
+    ))
 }
 
 fn json_rpc_result(id: Json, result: Json) -> Json {
@@ -103,13 +329,13 @@ fn tool_ok(payload: &Json) -> Json {
     ])
 }
 
-fn tool_err(msg: &str) -> Json {
+fn tool_err(err: &ToolError) -> Json {
     obj(vec![
         (
             "content",
             Json::Arr(vec![obj(vec![
                 ("type", Json::s("text")),
-                ("text", Json::s(msg)),
+                ("text", Json::s(&json::stringify(&err.to_json()))),
             ])]),
         ),
         ("isError", Json::Bool(true)),
@@ -621,14 +847,28 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "state_machine",
-            "Describe a character's clips as a neutral animation state machine JSON for a game engine (Godot AnimationTree, Unity Animator, or hand-written): states, parameters and transitions. Idle-like clips are the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on their own trigger and return to the default. The GLB is not changed.",
+            "Describe a character's clips as a neutral animation state machine JSON or Mermaid stateDiagram-v2 for a game engine (Godot AnimationTree, Unity Animator, or hand-written): states, parameters and transitions. Idle-like clips are the default, walk/run/sprint follow a speed parameter, fly/hover/glide/flap a flying flag, and one-shots (jump, wave, attack, or any clip whose end does not match its start) fire on their own trigger and return to the default. The GLB is not changed.",
             schema_obj(
                 vec![
                     ("glb_path", prop_str("Input .glb")),
-                    ("out_path", prop_str("Optional path to write the JSON")),
+                    ("out_path", prop_str("Optional path to write the JSON or Mermaid diagram")),
                     ("default", prop_str("Default state (clip name); default: the first idle-like clip")),
                     ("blend", prop_num("Cross-fade between loops in seconds (default 0.2; triggers use half)")),
                     ("contract", prop_str("Animation contract: an animation-contract.json path, or 'extras' for the GLB's animations[].extras. Its loop/speed_mps terms override the names and seams, and states list their events")),
+                    (
+                        "format",
+                        obj(vec![
+                            ("type", Json::s("string")),
+                            (
+                                "enum",
+                                Json::Arr(vec![Json::s("json"), Json::s("mermaid")]),
+                            ),
+                            (
+                                "description",
+                                Json::s("Output format: 'json' (default) or 'mermaid' (Mermaid stateDiagram-v2 diagram)"),
+                            ),
+                        ]),
+                    ),
                 ],
                 &["glb_path"],
             ),
@@ -1309,7 +1549,15 @@ pub fn call_tool(name: &str, args: &Json) -> Json {
     }
 }
 
-fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
+fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
+    let parse_v3 = |v: &Json, field: &str| {
+        parse_vec3(v, field).map_err(|e| {
+            invalid_arg(
+                e,
+                format!("Pass '{field}' as a 3-element array of finite numbers [x, y, z]."),
+            )
+        })
+    };
     match name {
         "list_catalog" => Ok(catalog_json()),
 
@@ -1317,7 +1565,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let preset = args
                 .get("preset")
                 .and_then(|x| x.as_str())
-                .ok_or("missing required argument 'preset'")?;
+                .ok_or_else(|| missing_arg("preset"))?;
             let char_name = args
                 .get("character_name")
                 .and_then(|x| x.as_str())
@@ -1325,15 +1573,24 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let rig = if preset == "human" {
                 presets::human_with_spine_count(char_name, spine_count(args)?)
             } else {
-                presets::by_name(preset, char_name)?
+                presets::by_name(preset, char_name).map_err(|e| {
+                    ToolError::new(
+                        "rig.unknown_preset",
+                        e,
+                        "Call list_catalog to inspect supported presets (human, dog, horse, bird, empty).",
+                    )
+                })?
             };
             let errors = rig.validate();
             if !errors.is_empty() {
-                return Err(format!("generated preset invalid: {}", errors.join("; ")));
+                return Err(ToolError::new(
+                    "rig.validation_failed",
+                    format!("generated preset invalid: {}", errors.join("; ")),
+                    "Adjust the preset options (such as spine_count) or inspect the rig with validate_rig.",
+                ));
             }
             if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
-                std::fs::write(out, rig.to_json_string())
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, rig.to_json_string().as_bytes())?;
             }
             Ok(rig.to_json())
         }
@@ -1358,8 +1615,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let rig = load_rig_from_args(args)?;
             let doc = skeleton::skeleton_json(&rig);
             if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
-                std::fs::write(out, json::stringify(&doc))
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, json::stringify(&doc).as_bytes())?;
             }
             Ok(doc)
         }
@@ -1380,16 +1636,22 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("markers")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'markers'")?;
-            let mut markers = smart::parse_markers(arr)?;
+                .ok_or_else(|| missing_array("markers"))?;
+            let mut markers =
+                smart::parse_markers(arr).map_err(|e| classify_module_error("smart", e))?;
             if mirror {
                 markers = smart::mirror_markers(&markers);
             }
-            let template = presets::by_name(preset_name, char_name)?;
+            let template = presets::by_name(preset_name, char_name).map_err(|e| {
+                ToolError::new(
+                    "rig.unknown_preset",
+                    e,
+                    "Call list_catalog to inspect supported presets (human, dog, horse, bird, empty).",
+                )
+            })?;
             let solved = smart::solve_body(&template, &markers);
             if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
-                std::fs::write(out, solved.to_json_string())
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, solved.to_json_string().as_bytes())?;
             }
             Ok(solved.to_json())
         }
@@ -1398,15 +1660,15 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("points")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'points'")?;
+                .ok_or_else(|| missing_array("points"))?;
             let voxel = voxel_size(args, 0.008)?;
             let origin = match args.get("origin") {
-                Some(v) => parse_vec3(v, "origin")?,
+                Some(v) => parse_v3(v, "origin")?,
                 None => Vec3::new(0.0, 0.0, 0.0),
             };
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+                pts.push(parse_v3(p, &format!("points[{i}]"))?);
             }
             let fingers = smart::detect_fingers(&pts, voxel, origin);
             Ok(obj(vec![
@@ -1493,7 +1755,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("weights")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'weights'")?;
+                .ok_or_else(|| missing_array("weights"))?;
             let threshold = args
                 .get("threshold")
                 .and_then(|x| x.as_f64())
@@ -1504,19 +1766,38 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .unwrap_or(4.0) as usize;
             let mut out = Vec::with_capacity(arr.len());
             for (vi, vert) in arr.iter().enumerate() {
-                let pairs = vert
-                    .as_arr()
-                    .ok_or_else(|| format!("weights[{vi}] must be an array of [bone, weight]"))?;
+                let pairs = vert.as_arr().ok_or_else(|| {
+                    invalid_arg(
+                        format!("weights[{vi}] must be an array of [bone, weight]"),
+                        "Format each vertex entry in 'weights' as [[bone_name, weight], ...].",
+                    )
+                })?;
                 let mut vw: skin::VertexWeights = Vec::with_capacity(pairs.len());
                 for p in pairs {
-                    let pa = p
-                        .as_arr()
-                        .ok_or_else(|| format!("weights[{vi}] entry must be [bone, weight]"))?;
+                    let pa = p.as_arr().ok_or_else(|| {
+                        invalid_arg(
+                            format!("weights[{vi}] entry must be [bone, weight]"),
+                            "Format each influence pair as [bone_name, numeric_weight].",
+                        )
+                    })?;
                     if pa.len() != 2 {
-                        return Err(format!("weights[{vi}] entry must have 2 items"));
+                        return Err(invalid_arg(
+                            format!("weights[{vi}] entry must have 2 items"),
+                            "Each influence entry must have exactly 2 elements: [bone_name, weight].",
+                        ));
                     }
-                    let b = pa[0].as_str().ok_or("bone name must be string")?;
-                    let w = pa[1].as_f64().ok_or("weight must be number")? as f32;
+                    let b = pa[0].as_str().ok_or_else(|| {
+                        invalid_arg(
+                            "bone name must be string",
+                            "Use a string bone name as the first item of each [bone, weight] pair.",
+                        )
+                    })?;
+                    let w = pa[1].as_f64().ok_or_else(|| {
+                        invalid_arg(
+                            "weight must be number",
+                            "Use a finite numeric weight as the second item of each [bone, weight] pair.",
+                        )
+                    })? as f32;
                     vw.push((b.to_string(), w));
                 }
                 let cleaned = skin::clean(&vw, threshold);
@@ -1535,32 +1816,53 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             ]))
         }
 
-        "audit_animation" => audit::audit_animation_json(args),
-        "solve_fabrik" => kinematics::solve_fabrik_json(args),
-        "bind_geodesic" => skin::bind_geodesic_json(args),
-        "face_shapes" => crate::face::face_shapes_json(args),
-        "transfer_weights_surface" => crate::clothing::transfer_weights_surface_json(args),
-        "clothing_stress" => crate::clothing::clothing_stress_json(args),
-        "cull_hidden_faces" => crate::clothing::cull_hidden_faces_json(args),
-        "inside_mesh" => crate::surface::inside_mesh_json(args),
-        "fit_clothing" => crate::garment_fit::fit_clothing_json(args),
-        "pose_from_points" => crate::pose_points::pose_from_points_json(args),
+        "audit_animation" => {
+            audit::audit_animation_json(args).map_err(|e| classify_module_error("audit", e))
+        }
+        "solve_fabrik" => {
+            kinematics::solve_fabrik_json(args).map_err(|e| classify_module_error("ik", e))
+        }
+        "bind_geodesic" => {
+            skin::bind_geodesic_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+        "face_shapes" => {
+            crate::face::face_shapes_json(args).map_err(|e| classify_module_error("face", e))
+        }
+        "transfer_weights_surface" => crate::clothing::transfer_weights_surface_json(args)
+            .map_err(|e| classify_module_error("clothing", e)),
+        "clothing_stress" => crate::clothing::clothing_stress_json(args)
+            .map_err(|e| classify_module_error("clothing", e)),
+        "cull_hidden_faces" => crate::clothing::cull_hidden_faces_json(args)
+            .map_err(|e| classify_module_error("clothing", e)),
+        "inside_mesh" => {
+            crate::surface::inside_mesh_json(args).map_err(|e| classify_module_error("surface", e))
+        }
+        "fit_clothing" => crate::garment_fit::fit_clothing_json(args)
+            .map_err(|e| classify_module_error("clothing", e)),
+        "pose_from_points" => crate::pose_points::pose_from_points_json(args)
+            .map_err(|e| classify_module_error("pose", e)),
 
         "solve_two_bone_ik" => {
-            let root = parse_vec3(args.get("root").ok_or("missing 'root'")?, "root")?;
-            let target = parse_vec3(args.get("target").ok_or("missing 'target'")?, "target")?;
-            let pole = parse_vec3(args.get("pole").ok_or("missing 'pole'")?, "pole")?;
+            let root = parse_v3(args.get("root").ok_or_else(|| missing_arg("root"))?, "root")?;
+            let target = parse_v3(
+                args.get("target").ok_or_else(|| missing_arg("target"))?,
+                "target",
+            )?;
+            let pole = parse_v3(args.get("pole").ok_or_else(|| missing_arg("pole"))?, "pole")?;
             let len1 = args
                 .get("len1")
                 .and_then(|x| x.as_f64())
-                .ok_or("missing 'len1'")? as f32;
+                .ok_or_else(|| missing_arg("len1"))? as f32;
             let len2 = args
                 .get("len2")
                 .and_then(|x| x.as_f64())
-                .ok_or("missing 'len2'")? as f32;
+                .ok_or_else(|| missing_arg("len2"))? as f32;
             let softness = args.get("softness").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             if !(len1 > 0.0 && len2 > 0.0 && (len1 + len2).is_finite() && softness.is_finite()) {
-                return Err("IK requires positive finite lengths and finite softness".into());
+                return Err(invalid_arg(
+                    "IK requires positive finite lengths and finite softness",
+                    "Pass positive finite numbers for 'len1' and 'len2' and a finite 'softness'.",
+                ));
             }
             let mut eff_target = kinematics::soft_ik_adjust(root, target, len1 + len2, softness);
             // Unequal bones cannot fold closer than their length difference.
@@ -1570,8 +1872,15 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             if distance > 0.0 && distance < min_reach {
                 eff_target = root + delta * (min_reach / distance);
             }
-            let joint = kinematics::two_bone_ik(root, pole, eff_target, len1, len2)
-                .ok_or("degenerate IK configuration")?;
+            let joint = kinematics::two_bone_ik(root, pole, eff_target, len1, len2).ok_or_else(
+                || {
+                    ToolError::new(
+                        "ik.degenerate",
+                        "degenerate IK configuration",
+                        "Ensure 'root', 'target', and 'pole' are not degenerate/coincident so the IK plane is well-defined.",
+                    )
+                },
+            )?;
             Ok(obj(vec![
                 ("effective_target", vec3_json(eff_target)),
                 ("joint", vec3_json(joint)),
@@ -1585,12 +1894,24 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
 
         "auto_map_retarget" => {
             if let Some(preset) = args.get("preset").and_then(|x| x.as_str()) {
-                return remap::preset_to_json(preset);
+                return remap::preset_to_json(preset).map_err(|e| {
+                    ToolError::new(
+                        "remap.unknown_preset",
+                        e,
+                        "Call list_catalog to inspect supported remap_presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
+                    )
+                });
             }
             let src_arr = args
                 .get("source_bones")
                 .and_then(|x| x.as_arr())
-                .ok_or("provide 'preset' or 'source_bones'")?;
+                .ok_or_else(|| {
+                    ToolError::new(
+                    "mcp.missing_argument",
+                    "provide 'preset' or 'source_bones'",
+                    "Pass either a built-in remap 'preset' name or a 'source_bones' string array.",
+                )
+                })?;
             let mut sources: Vec<String> = src_arr
                 .iter()
                 .filter_map(|x| x.as_str().map(ToString::to_string))
@@ -1638,7 +1959,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("bones")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'bones'")?;
+                .ok_or_else(|| missing_array("bones"))?;
             let bones: Vec<String> = arr
                 .iter()
                 .filter_map(|x| x.as_str().map(ToString::to_string))
@@ -1680,8 +2001,14 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let pname = args
                 .get("profile")
                 .and_then(|x| x.as_str())
-                .ok_or("missing required argument 'profile'")?;
-            let profile = export_profiles::builtin(pname)?;
+                .ok_or_else(|| missing_arg("profile"))?;
+            let profile = export_profiles::builtin(pname).map_err(|e| {
+                ToolError::new(
+                    "export.unknown_profile",
+                    e,
+                    "Call list_catalog to see supported export_profiles (lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, universal).",
+                )
+            })?;
             let mut pairs = vec![("profile", profile.to_json())];
             if let Some(arr) = args.get("preview_bones").and_then(|x| x.as_arr()) {
                 let renamed: Vec<Json> = arr
@@ -1708,20 +2035,38 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .get("profile")
                 .and_then(|x| x.as_str())
                 .unwrap_or(export_profiles::DEFAULT_PROFILE);
-            let profile = export_profiles::builtin(pname)?;
+            let profile = export_profiles::builtin(pname).map_err(|e| {
+                ToolError::new(
+                    "export.unknown_profile",
+                    e,
+                    "Call list_catalog to inspect supported export_profiles.",
+                )
+            })?;
             let out_path = args
                 .get("out_path")
                 .and_then(|x| x.as_str())
-                .ok_or("missing required argument 'out_path'")?;
+                .ok_or_else(|| missing_arg("out_path"))?;
             let actions = match args.get("actions") {
                 None => Vec::new(),
                 Some(Json::Arr(items)) => items
                     .iter()
                     .map(ActionRange::from_json)
-                    .collect::<Result<Vec<_>, _>>()?,
-                _ => return Err("actions must be an array".into()),
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        invalid_arg(
+                            e,
+                            "Format each action as {name, frame_start, frame_end} with integer frames and frame_start <= frame_end.",
+                        )
+                    })?,
+                _ => {
+                    return Err(invalid_arg(
+                        "actions must be an array",
+                        "Pass 'actions' as an array of {name, frame_start, frame_end} objects.",
+                    ))
+                }
             };
-            let result = write_skeleton(&rig, &profile, &actions, out_path)?;
+            let result = write_skeleton(&rig, &profile, &actions, out_path)
+                .map_err(|e| classify_module_error("export", e))?;
             Ok(obj(vec![
                 ("glb_path", Json::s(out_path)),
                 ("manifest_path", Json::Str(result.manifest_path)),
@@ -1735,17 +2080,28 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let rig = load_rig_from_args(args)?;
             let errs = rig.validate();
             if !errs.is_empty() {
-                return Err(format!("rig invalid: {}", errs.join("; ")));
+                return Err(ToolError::new(
+                    "rig.validation_failed",
+                    format!("rig invalid: {}", errs.join("; ")),
+                    "Fix the reported rig validation errors using validate_rig before exporting.",
+                ));
             }
             let profile = export_profiles::builtin(
                 args.get("profile")
                     .and_then(Json::as_str)
                     .unwrap_or("unreal_psk"),
-            )?;
+            )
+            .map_err(|e| {
+                ToolError::new(
+                    "export.unknown_profile",
+                    e,
+                    "Call list_catalog to inspect supported export_profiles.",
+                )
+            })?;
             let out_path = args
                 .get("out_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'out_path'")?;
+                .ok_or_else(|| missing_arg("out_path"))?;
             let scale = args
                 .get("unit_scale")
                 .and_then(Json::as_f64)
@@ -1753,11 +2109,18 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 as f32;
             let mesh = match args.get("mesh") {
                 Some(m) => {
-                    let parsed = skin_metrics::parse_mesh(m)?;
-                    let weights = skin_metrics::parse_weights(
-                        args.get("weights")
-                            .ok_or("'mesh' needs per-vertex 'weights'")?,
-                    )?;
+                    let parsed = skin_metrics::parse_mesh(m)
+                        .map_err(|e| classify_module_error("skin", e))?;
+                    let weights = skin_metrics::parse_weights(args.get("weights").ok_or_else(
+                        || {
+                            ToolError::new(
+                                "mcp.missing_argument",
+                                "'mesh' needs per-vertex 'weights'",
+                                "Pass a 'weights' array with one influence list per mesh vertex when 'mesh' is provided.",
+                            )
+                        },
+                    )?)
+                    .map_err(|e| classify_module_error("skin", e))?;
                     Some(psk::PskMeshInput {
                         positions: parsed.positions,
                         triangles: parsed.triangles,
@@ -1772,10 +2135,10 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 }
                 None => None,
             };
-            let data = psk::psk_from_rig(&rig, &profile, scale, mesh.as_ref())?;
-            let bytes = psk::write_psk(&data)?;
-            std::fs::write(out_path, &bytes)
-                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            let data = psk::psk_from_rig(&rig, &profile, scale, mesh.as_ref())
+                .map_err(|e| classify_module_error("psk", e))?;
+            let bytes = psk::write_psk(&data).map_err(|e| classify_module_error("psk", e))?;
+            write_bytes(out_path, &bytes)?;
             let mut out = vec![
                 ("psk_path", Json::s(out_path)),
                 ("bytes", Json::num(bytes.len() as f64)),
@@ -1793,8 +2156,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                     )],
                 };
                 let psa_path = format!("{}.psa", out_path.strip_suffix(".psk").unwrap_or(out_path));
-                std::fs::write(&psa_path, psk::write_psa(&psa)?)
-                    .map_err(|e| format!("cannot write '{psa_path}': {e}"))?;
+                let psa_bytes =
+                    psk::write_psa(&psa).map_err(|e| classify_module_error("psk", e))?;
+                write_bytes(&psa_path, &psa_bytes)?;
                 out.push(("psa_path", Json::s(&psa_path)));
             }
             Ok(obj(out))
@@ -1804,21 +2168,21 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let path = args
                 .get("path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'path'")?;
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
-            psk::describe(&data)
+                .ok_or_else(|| missing_arg("path"))?;
+            let data = read_bytes(path)?;
+            psk::describe(&data).map_err(|e| classify_module_error("psk", e))
         }
 
         "validate_glb" => {
             let path = args
                 .get("glb_path")
                 .and_then(|x| x.as_str())
-                .ok_or("missing required argument 'glb_path'")?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
             let strict = args
                 .get("strict_lampiao")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let data = read_bytes(path)?;
             let mode = if strict {
                 GlbValidationMode::StrictLampiao
             } else {
@@ -1840,14 +2204,21 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let mut moving_groups = Vec::new();
             if let Some(groups) = args.get("moving_groups").and_then(Json::as_arr) {
                 for g in groups {
-                    let name = g
-                        .get("name")
-                        .and_then(Json::as_str)
-                        .ok_or("moving_groups[].name must be a string")?;
+                    let name = g.get("name").and_then(Json::as_str).ok_or_else(|| {
+                        invalid_arg(
+                            "moving_groups[].name must be a string",
+                            "Set a string 'name' on every entry of 'moving_groups'.",
+                        )
+                    })?;
                     let joints = g
                         .get("joints")
                         .and_then(Json::as_arr)
-                        .ok_or("moving_groups[].joints must be an array")?
+                        .ok_or_else(|| {
+                            invalid_arg(
+                                "moving_groups[].joints must be an array",
+                                "Set a string array 'joints' on every entry of 'moving_groups'.",
+                            )
+                        })?
                         .iter()
                         .filter_map(|v| v.as_str().map(ToString::to_string))
                         .collect();
@@ -1858,8 +2229,12 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 }
             }
             if args.get("quadruped").and_then(Json::as_bool) == Some(true) {
-                let joints = crate::glb_anim::skin_joint_names(&data)?;
-                moving_groups.extend(crate::glb_anim::quadruped_leg_groups(&joints)?);
+                let joints = crate::glb_anim::skin_joint_names(&data)
+                    .map_err(|e| classify_module_error("glb", e))?;
+                moving_groups.extend(
+                    crate::glb_anim::quadruped_leg_groups(&joints)
+                        .map_err(|e| classify_module_error("glb", e))?,
+                );
             }
             if clips.is_empty() && bones.is_empty() && moving_groups.is_empty() {
                 return Ok(report.to_json());
@@ -1874,7 +2249,8 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 min_rot_bones,
                 moving_groups,
             };
-            let (errors, detail) = crate::glb_anim::check_contract(&data, &contract)?;
+            let (errors, detail) = crate::glb_anim::check_contract(&data, &contract)
+                .map_err(|e| classify_module_error("glb", e))?;
             let mut doc = report.to_json();
             if let Json::Obj(pairs) = &mut doc {
                 for (k, v) in pairs.iter_mut() {
@@ -1895,14 +2271,38 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let path = args
                 .get("glb_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'glb_path'")?;
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
-            let clips = crate::glb_anim::clip_summaries(&data)?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
+            let format = match args.get("format") {
+                None | Some(Json::Null) => "json",
+                Some(Json::Str(s)) if matches!(s.as_str(), "json" | "mermaid") => s.as_str(),
+                Some(_) => {
+                    return Err(invalid_arg(
+                        "format must be 'json' or 'mermaid'",
+                        "Set 'format' to 'json' (default) or 'mermaid'.",
+                    ))
+                }
+            };
+            let blend = match args.get("blend") {
+                None | Some(Json::Null) => 0.2,
+                Some(Json::Num(n)) => *n,
+                Some(_) => {
+                    return Err(invalid_arg(
+                        "blend must be a non-negative number of seconds",
+                        "Pass a finite non-negative number for 'blend' (e.g. 0.2).",
+                    ))
+                }
+            };
+            let data = read_bytes(path)?;
+            let clips = crate::glb_anim::clip_summaries(&data)
+                .map_err(|e| classify_module_error("glb", e))?;
             let name = std::path::Path::new(path)
                 .file_name()
                 .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
             let contract = match args.get("contract").and_then(Json::as_str) {
-                Some(c) => Some(crate::anim_contract::load(c, &data)?),
+                Some(c) => Some(
+                    crate::anim_contract::load(c, &data)
+                        .map_err(|e| classify_module_error("contract", e))?,
+                ),
                 None => None,
             };
             let sm = crate::state_machine::build(
@@ -1913,33 +2313,52 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                         .get("default")
                         .and_then(Json::as_str)
                         .map(ToString::to_string),
-                    blend: args.get("blend").and_then(Json::as_f64).unwrap_or(0.2),
+                    blend,
                     contract,
                 },
-            )?;
-            if let Some(out) = args.get("out_path").and_then(Json::as_str) {
-                std::fs::write(out, crate::json::stringify(&sm))
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+            )
+            .map_err(|e| classify_module_error("state_machine", e))?;
+            if format == "mermaid" {
+                let diagram = crate::state_machine::to_mermaid(&sm);
+                if let Some(out) = args.get("out_path").and_then(Json::as_str) {
+                    write_bytes(out, diagram.as_bytes())?;
+                }
+                let default_state = sm
+                    .get("default")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Ok(obj(vec![
+                    ("format", Json::s("mermaid")),
+                    ("glb", Json::s(&name)),
+                    ("default", Json::s(&default_state)),
+                    ("mermaid", Json::s(&diagram)),
+                ]))
+            } else {
+                if let Some(out) = args.get("out_path").and_then(Json::as_str) {
+                    write_bytes(out, crate::json::stringify(&sm).as_bytes())?;
+                }
+                Ok(sm)
             }
-            Ok(sm)
         }
 
         "check_delivery" => {
             let path = args
                 .get("glb_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'glb_path'")?;
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
+            let data = read_bytes(path)?;
             let want = crate::delivery::load_expected(
                 path,
                 args.get("manifest").and_then(Json::as_str),
                 args.get("contract").and_then(Json::as_str),
                 args.get("height").and_then(Json::as_f64),
-            )?;
-            let report = crate::delivery::check(&data, &want)?;
+            )
+            .map_err(|e| classify_module_error("delivery", e))?;
+            let report = crate::delivery::check(&data, &want)
+                .map_err(|e| classify_module_error("delivery", e))?;
             if let Some(out) = args.get("out_path").and_then(Json::as_str) {
-                std::fs::write(out, crate::json::stringify(&report))
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, crate::json::stringify(&report).as_bytes())?;
             }
             Ok(report)
         }
@@ -1947,18 +2366,19 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let path = args
                 .get("glb_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'glb_path'")?;
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
+            let data = read_bytes(path)?;
             let spec = args
                 .get("contract")
                 .and_then(Json::as_str)
                 .unwrap_or("extras");
-            let contract = crate::anim_contract::load(spec, &data)?;
-            let report =
-                crate::anim_contract::check(&contract, &crate::glb_anim::clip_summaries(&data)?);
+            let contract = crate::anim_contract::load(spec, &data)
+                .map_err(|e| classify_module_error("contract", e))?;
+            let clips = crate::glb_anim::clip_summaries(&data)
+                .map_err(|e| classify_module_error("glb", e))?;
+            let report = crate::anim_contract::check(&contract, &clips);
             if let Some(out) = args.get("out_path").and_then(Json::as_str) {
-                std::fs::write(out, crate::json::stringify(&report))
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, crate::json::stringify(&report).as_bytes())?;
             }
             Ok(report)
         }
@@ -1966,11 +2386,11 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let path = args
                 .get("glb_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'glb_path'")?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
             let out_path = args
                 .get("out_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'out_path'")?;
+                .ok_or_else(|| missing_arg("out_path"))?;
             let names = |key: &str| -> Vec<String> {
                 args.get(key)
                     .and_then(Json::as_arr)
@@ -1984,9 +2404,14 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let every = match args.get("every").and_then(Json::as_f64) {
                 None => 2,
                 Some(n) if n >= 2.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) => n as u32,
-                Some(_) => return Err("every must be a whole number of at least 2".into()),
+                Some(_) => {
+                    return Err(invalid_arg(
+                        "every must be a whole number of at least 2",
+                        "Pass an integer >= 2 for 'every' (e.g. 2 for twos, 3 for threes).",
+                    ))
+                }
             };
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let data = read_bytes(path)?;
             let (glb, report) = crate::glb_anim::step_clips(
                 &data,
                 &crate::glb_anim::Stepping {
@@ -1995,17 +2420,17 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                     fps: args.get("fps").and_then(Json::as_f64),
                     keep_smooth: names("keep_smooth"),
                 },
-            )?;
-            std::fs::write(out_path, &glb)
-                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            )
+            .map_err(|e| classify_module_error("glb", e))?;
+            write_bytes(out_path, &glb)?;
             Ok(report)
         }
 
         "split_clip" => {
             let get = |k: &str| args.get(k).and_then(Json::as_str);
-            let path = get("glb_path").ok_or("missing required argument 'glb_path'")?;
-            let out_path = get("out_path").ok_or("missing required argument 'out_path'")?;
-            let clip = get("clip").ok_or("missing required argument 'clip'")?;
+            let path = get("glb_path").ok_or_else(|| missing_arg("glb_path"))?;
+            let out_path = get("out_path").ok_or_else(|| missing_arg("out_path"))?;
+            let clip = get("clip").ok_or_else(|| missing_arg("clip"))?;
             let names: Vec<String> = args
                 .get("names")
                 .and_then(Json::as_arr)
@@ -2018,9 +2443,14 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let keys = match args.get("keys").and_then(Json::as_f64) {
                 None => None,
                 Some(n) if n >= 2.0 && n.fract() == 0.0 && n <= 1e9 => Some(n as usize),
-                Some(_) => return Err("keys must be a whole number of at least 2".into()),
+                Some(_) => {
+                    return Err(invalid_arg(
+                        "keys must be a whole number of at least 2",
+                        "Pass an integer >= 2 for 'keys' or omit it to split into equal parts.",
+                    ))
+                }
             };
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let data = read_bytes(path)?;
             let (glb, report) = crate::glb_anim::split_clip(
                 &data,
                 &crate::glb_anim::ClipSplit {
@@ -2028,9 +2458,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                     names,
                     keys,
                 },
-            )?;
-            std::fs::write(out_path, &glb)
-                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            )
+            .map_err(|e| classify_module_error("glb", e))?;
+            write_bytes(out_path, &glb)?;
             Ok(report)
         }
 
@@ -2038,11 +2468,11 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let path = args
                 .get("glb_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'glb_path'")?;
+                .ok_or_else(|| missing_arg("glb_path"))?;
             let out_path = args
                 .get("out_path")
                 .and_then(Json::as_str)
-                .ok_or("missing required argument 'out_path'")?;
+                .ok_or_else(|| missing_arg("out_path"))?;
             let clips: Vec<String> = args
                 .get("clips")
                 .and_then(Json::as_arr)
@@ -2052,22 +2482,37 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let data = std::fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            let data = read_bytes(path)?;
             let (glb, report) = if name == "repair_loop" {
                 let up = match args.get("up").and_then(Json::as_arr) {
                     None => None,
                     Some(a) if a.len() == 3 => {
-                        let c = |i: usize| a[i].as_f64().ok_or("up must contain numbers");
+                        let c = |i: usize| {
+                            a[i].as_f64().ok_or_else(|| {
+                                invalid_arg(
+                                    "up must contain numbers",
+                                    "Pass 'up' as a 3-number array [x, y, z] (e.g. [0, 1, 0]).",
+                                )
+                            })
+                        };
                         Some([c(0)?, c(1)?, c(2)?])
                     }
-                    Some(_) => return Err("up must be [x, y, z]".into()),
+                    Some(_) => {
+                        return Err(invalid_arg(
+                            "up must be [x, y, z]",
+                            "Pass 'up' as a 3-number array [x, y, z] (e.g. [0, 1, 0]).",
+                        ))
+                    }
                 };
                 let translation = crate::glb_anim::TranslationMode::parse(
                     args.get("translation")
                         .and_then(Json::as_str)
                         .unwrap_or("keep"),
                     up,
-                )?;
+                )
+                .map_err(|e| {
+                    invalid_arg(e, "Set 'translation' to 'keep', 'blend', or 'keep-travel'.")
+                })?;
                 let fraction = args.get("fraction").and_then(Json::as_f64).unwrap_or(0.12);
                 crate::glb_anim::repair_loops(
                     &data,
@@ -2076,25 +2521,38 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                         fraction,
                         translation,
                     },
-                )?
+                )
+                .map_err(|e| classify_module_error("glb", e))?
             } else {
                 let node = args
                     .get("node")
                     .and_then(Json::as_str)
-                    .ok_or("missing required argument 'node'")?
+                    .ok_or_else(|| missing_arg("node"))?
                     .to_string();
                 let axis = match args.get("axis").and_then(Json::as_arr) {
                     None => [0.0, 1.0, 0.0],
                     Some(a) if a.len() == 3 => {
-                        let c = |i: usize| a[i].as_f64().ok_or("axis must contain numbers");
+                        let c = |i: usize| {
+                            a[i].as_f64().ok_or_else(|| {
+                                invalid_arg(
+                                    "axis must contain numbers",
+                                    "Pass 'axis' as a 3-number array [x, y, z] (e.g. [0, 1, 0]).",
+                                )
+                            })
+                        };
                         [c(0)?, c(1)?, c(2)?]
                     }
-                    Some(_) => return Err("axis must be [x, y, z]".into()),
+                    Some(_) => {
+                        return Err(invalid_arg(
+                            "axis must be [x, y, z]",
+                            "Pass 'axis' as a 3-number array [x, y, z] (e.g. [0, 1, 0]).",
+                        ))
+                    }
                 };
-                crate::glb_anim::rezero_yaw(&data, &crate::glb_anim::YawZero { clips, node, axis })?
+                crate::glb_anim::rezero_yaw(&data, &crate::glb_anim::YawZero { clips, node, axis })
+                    .map_err(|e| classify_module_error("glb", e))?
             };
-            std::fs::write(out_path, &glb)
-                .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+            write_bytes(out_path, &glb)?;
             Ok(report)
         }
 
@@ -2102,10 +2560,10 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("points")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'points'")?;
+                .ok_or_else(|| missing_array("points"))?;
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+                pts.push(parse_v3(p, &format!("points[{i}]"))?);
             }
             let markers = smart::auto_detect_human_joints(&pts);
             Ok(obj(vec![
@@ -2154,20 +2612,33 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
         "audit_rig" => {
             let rig = load_rig_from_args(args)?;
             let weights = match args.get("weights") {
-                Some(w) => Some(skin_metrics::parse_weights(w)?),
+                Some(w) => Some(
+                    skin_metrics::parse_weights(w).map_err(|e| classify_module_error("skin", e))?,
+                ),
                 None => None,
             };
             let mesh = match args.get("mesh") {
-                Some(m) => Some(skin_metrics::parse_mesh(m)?),
+                Some(m) => Some(
+                    skin_metrics::parse_mesh(m).map_err(|e| classify_module_error("skin", e))?,
+                ),
                 None => None,
             };
             let reference = match args.get("reference_rig_json") {
-                Some(r) => Some(match r.as_str() {
-                    Some(text) => RigDef::from_json_str(text)?,
-                    None => RigDef::from_json(r)?,
-                }),
+                Some(r) => Some(
+                    match r.as_str() {
+                        Some(text) => RigDef::from_json_str(text),
+                        None => RigDef::from_json(r),
+                    }
+                    .map_err(|e| classify_module_error("rig", e))?,
+                ),
                 None => match args.get("reference_preset").and_then(Json::as_str) {
-                    Some(p) => Some(presets::by_name(p, "reference")?),
+                    Some(p) => Some(presets::by_name(p, "reference").map_err(|e| {
+                        ToolError::new(
+                            "rig.unknown_preset",
+                            e,
+                            "Call list_catalog to inspect supported preset names.",
+                        )
+                    })?),
                     None => None,
                 },
             };
@@ -2175,24 +2646,38 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 weights: weights.as_deref(),
                 mesh: mesh.as_ref(),
                 reference: reference.as_ref(),
-                thresholds: skin_metrics::MetricThresholds::from_json(args.get("thresholds"))?,
+                thresholds: skin_metrics::MetricThresholds::from_json(args.get("thresholds"))
+                    .map_err(|e| {
+                        invalid_arg(
+                            e,
+                            "Check 'thresholds' numeric fields against the audit_rig schema.",
+                        )
+                    })?,
             };
             Ok(audit::audit_rig_with(&rig, &inputs).to_json())
         }
 
-        "evaluate_skinning" => skin_metrics::evaluate_skinning_json(args),
-        "pose_sheet" => crate::pose_sheet::sheet_json(args),
-        "fit_template" => crate::template_fit::fit_json(args),
-        "simulate_spring_chain" => spring::simulate_spring_chain_json(args),
+        "evaluate_skinning" => {
+            skin_metrics::evaluate_skinning_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+        "pose_sheet" => {
+            crate::pose_sheet::sheet_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+        "fit_template" => {
+            crate::template_fit::fit_json(args).map_err(|e| classify_module_error("template", e))
+        }
+        "simulate_spring_chain" => {
+            spring::simulate_spring_chain_json(args).map_err(|e| classify_module_error("spring", e))
+        }
 
         "classify_creature" => {
             let arr = args
                 .get("points")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'points'")?;
+                .ok_or_else(|| missing_array("points"))?;
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+                pts.push(parse_v3(p, &format!("points[{i}]"))?);
             }
             Ok(skeletonize::classify_creature(&pts).to_json())
         }
@@ -2201,24 +2686,26 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("points")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'points'")?;
+                .ok_or_else(|| missing_array("points"))?;
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+                pts.push(parse_v3(p, &format!("points[{i}]"))?);
             }
             let preset = args.get("preset").and_then(Json::as_str);
-            Ok(crate::quadruped::fit_quadruped(&pts, preset)?.to_json())
+            Ok(crate::quadruped::fit_quadruped(&pts, preset)
+                .map_err(|e| classify_module_error("quadruped", e))?
+                .to_json())
         }
 
         "extract_curve_skeleton" => {
             let arr = args
                 .get("points")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'points'")?;
+                .ok_or_else(|| missing_array("points"))?;
             let voxel = voxel_size(args, 0.06)?;
             let mut pts = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                pts.push(parse_vec3(p, &format!("points[{i}]"))?);
+                pts.push(parse_v3(p, &format!("points[{i}]"))?);
             }
             Ok(skeletonize::extract_curve_skeleton(&pts, voxel).to_json())
         }
@@ -2231,8 +2718,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .unwrap_or(45.0) as f32;
             let res = skeletonize::normalize_to_a_pose(&rig, angle);
             if let Some(out) = args.get("out_path").and_then(|x| x.as_str()) {
-                std::fs::write(out, res.rig.to_json_string())
-                    .map_err(|e| format!("cannot write '{out}': {e}"))?;
+                write_bytes(out, res.rig.to_json_string().as_bytes())?;
             }
             Ok(obj(vec![
                 ("arm_angle_deg", Json::num(res.arm_angle_deg as f64)),
@@ -2245,7 +2731,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             let arr = args
                 .get("positions")
                 .and_then(|x| x.as_arr())
-                .ok_or("missing required array 'positions'")?;
+                .ok_or_else(|| missing_array("positions"))?;
             let ground_z = args.get("ground_z").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             let h_thr = args
                 .get("lock_height_threshold")
@@ -2261,7 +2747,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
                 .unwrap_or(3.0) as usize;
             let mut positions = Vec::with_capacity(arr.len());
             for (i, p) in arr.iter().enumerate() {
-                positions.push(parse_vec3(p, &format!("positions[{i}]"))?);
+                positions.push(parse_v3(p, &format!("positions[{i}]"))?);
             }
             let (out_pos, locked) =
                 kinematics::solve_foot_locking(&positions, ground_z, h_thr, v_thr, blend);
@@ -2279,32 +2765,42 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, String> {
             ]))
         }
 
-        other => Err(format!("unknown tool '{other}'")),
+        other => Err(ToolError::new(
+            "mcp.unknown_tool",
+            format!("unknown tool '{other}'"),
+            "Call tools/list to inspect available tool names and retry with a supported tool.",
+        )),
     }
 }
 
-fn voxel_size(args: &Json, default: f32) -> Result<f32, String> {
+fn voxel_size(args: &Json, default: f32) -> Result<f32, ToolError> {
     match args.get("voxel_size") {
         None => Ok(default),
         Some(Json::Num(n)) if (*n as f32).is_finite() && (*n as f32) > 0.0 => Ok(*n as f32),
-        _ => Err("voxel_size must be a positive finite number".into()),
+        _ => Err(invalid_arg(
+            "voxel_size must be a positive finite number",
+            "Pass a positive finite number for 'voxel_size' (e.g. 0.008 or 0.06).",
+        )),
     }
 }
 
-fn spine_count(args: &Json) -> Result<usize, String> {
+fn spine_count(args: &Json) -> Result<usize, ToolError> {
     match args.get("spine_count") {
         None => Ok(3),
         Some(Json::Num(n)) if n.fract() == 0.0 && (1.0..=64.0).contains(n) => Ok(*n as usize),
-        _ => Err("spine_count must be an integer between 1 and 64".into()),
+        _ => Err(invalid_arg(
+            "spine_count must be an integer between 1 and 64",
+            "Pass an integer 'spine_count' between 1 and 64 (default 3).",
+        )),
     }
 }
 
-fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
+fn run_blender(tool: &str, args: &Json) -> Result<Json, ToolError> {
     let required_string = |key: &str| {
         args.get(key)
             .and_then(Json::as_str)
             .filter(|path| !path.trim().is_empty())
-            .ok_or_else(|| format!("missing required argument '{key}'"))
+            .ok_or_else(|| missing_arg(key))
     };
     required_string("out_path")?;
     for key in ["input_mesh", "blender_bin", "profile", "preset"] {
@@ -2316,14 +2812,29 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
         .get("profile")
         .and_then(Json::as_str)
         .unwrap_or(export_profiles::DEFAULT_PROFILE);
-    export_profiles::builtin(profile)?;
+    export_profiles::builtin(profile).map_err(|e| {
+        ToolError::new(
+            "export.unknown_profile",
+            e,
+            "Call list_catalog to inspect supported export_profiles.",
+        )
+    })?;
     if tool == "blender_run_pipeline" {
         let preset = args.get("preset").and_then(Json::as_str).unwrap_or("human");
-        presets::by_name(preset, "character1")?;
+        presets::by_name(preset, "character1").map_err(|e| {
+            ToolError::new(
+                "rig.unknown_preset",
+                e,
+                "Call list_catalog to inspect supported preset names.",
+            )
+        })?;
         spine_count(args)?;
         for key in ["bake", "root_motion"] {
             if args.get(key).is_some_and(|v| v.as_bool().is_none()) {
-                return Err(format!("{key} must be a boolean"));
+                return Err(invalid_arg(
+                    format!("{key} must be a boolean"),
+                    format!("Pass true or false for '{key}'."),
+                ));
             }
         }
     } else {
@@ -2333,7 +2844,10 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
                 .as_f64()
                 .is_some_and(|n| (n as f32) > 0.0 && (n as f32).is_finite())
             {
-                return Err("target_height must be a positive finite number".into());
+                return Err(invalid_arg(
+                    "target_height must be a positive finite number",
+                    "Pass a positive finite height in meters for 'target_height' (e.g. 1.75).",
+                ));
             }
         }
         if let Some(anims) = args.get("animations") {
@@ -2341,19 +2855,30 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
                 .as_arr()
                 .is_some_and(|a| a.iter().all(|v| v.as_str().is_some()))
             {
-                return Err("animations must be a list of names".into());
+                return Err(invalid_arg(
+                    "animations must be a list of names",
+                    "Pass 'animations' as an array of animation name strings (call list_animations for supported names).",
+                ));
             }
         }
         for key in ["split_clips", "prepare_face"] {
             if args.get(key).is_some_and(|v| v.as_bool().is_none()) {
-                return Err(format!("{key} must be a boolean"));
+                return Err(invalid_arg(
+                    format!("{key} must be a boolean"),
+                    format!("Pass true or false for '{key}'."),
+                ));
             }
         }
         for key in ["anticipation", "overshoot", "follow_through"] {
             match args.get(key) {
                 None | Some(Json::Null) => {}
                 Some(Json::Num(v)) if (0.0..=1.0).contains(v) => {}
-                _ => return Err(format!("{key} must be a number between 0 and 1")),
+                _ => {
+                    return Err(invalid_arg(
+                        format!("{key} must be a number between 0 and 1"),
+                        format!("Pass a number in [0, 1] for '{key}'."),
+                    ))
+                }
             }
         }
     }
@@ -2362,9 +2887,13 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
         .get("blender_bin")
         .and_then(Json::as_str)
         .unwrap_or("blender");
-    let dir = find_blender_addon_dir().ok_or(
-        "could not locate 'blender/arp_host' relative to the working directory or executable",
-    )?;
+    let dir = find_blender_addon_dir().ok_or_else(|| {
+        ToolError::new(
+            "blender.unavailable",
+            "could not locate 'blender/arp_host' relative to the working directory or executable",
+            "Run arp-clone from a repository directory containing 'blender/arp_host/mcp_bridge.py'.",
+        )
+    })?;
     let output = Command::new(blender_bin)
         .args([
             "--background",
@@ -2376,20 +2905,33 @@ fn run_blender(tool: &str, args: &Json) -> Result<Json, String> {
         .arg(dir.join("arp_host/mcp_bridge.py"))
         .args(["--", tool, &json::stringify_compact(&with_core_bin(args))])
         .output()
-        .map_err(|e| format!("failed to launch '{blender_bin}': {e}"))?;
+        .map_err(|e| {
+            ToolError::new(
+                "blender.unavailable",
+                format!("failed to launch '{blender_bin}': {e}"),
+                "Install Blender and ensure it is on PATH, or pass an explicit 'blender_bin' path.",
+            )
+        })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if output.status.success() {
         if let Some(line) = stdout
             .lines()
             .find_map(|line| line.strip_prefix("ARP_MCP_RESULT:"))
         {
-            return json::parse(line);
+            return json::parse(line).map_err(|e| {
+                ToolError::new(
+                    "blender.invalid_response",
+                    format!("invalid JSON from Blender bridge: {e}"),
+                    "Verify 'blender/arp_host/mcp_bridge.py' matches this arp-clone binary version.",
+                )
+            });
         }
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "{tool} failed ({}):\n{stderr}\n{stdout}",
-        output.status
+    Err(ToolError::new(
+        "blender.execution_failed",
+        format!("{tool} failed ({}):\n{stderr}\n{stdout}", output.status),
+        "Inspect the Blender stderr/stdout in 'message', fix the mesh or arguments, and retry.",
     ))
 }
 
@@ -2952,5 +3494,243 @@ mod tests {
         ));
         assert_eq!(checked.get("kind").and_then(Json::as_str), Some("psa"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tool_err_json(result: &Json) -> Json {
+        assert_eq!(
+            result.get("isError").and_then(Json::as_bool),
+            Some(true),
+            "{result:?}"
+        );
+        let text = result
+            .get("content")
+            .and_then(Json::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("text"))
+            .and_then(Json::as_str)
+            .unwrap();
+        let parsed = json::parse(text).expect("tool error text must be valid JSON");
+        assert_eq!(
+            parsed.get("ok").and_then(Json::as_bool),
+            Some(false),
+            "{text}"
+        );
+        let code = parsed
+            .get("code")
+            .and_then(Json::as_str)
+            .expect("code string");
+        let (module, reason) = code
+            .split_once('.')
+            .expect("code must be <module>.<reason>");
+        assert!(!module.is_empty() && !reason.is_empty(), "code='{code}'");
+        let message = parsed
+            .get("message")
+            .and_then(Json::as_str)
+            .expect("message string");
+        assert!(!message.trim().is_empty(), "{text}");
+        let fix = parsed
+            .get("fix")
+            .and_then(Json::as_str)
+            .expect("fix string");
+        assert!(!fix.trim().is_empty(), "{text}");
+        parsed
+    }
+
+    fn minimal_animated_glb() -> Vec<u8> {
+        let times: [f32; 2] = [0.0, 1.0];
+        let rots: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+        let mut bin = Vec::new();
+        for t in times {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        let rot_off = bin.len();
+        for q in rots {
+            for v in q {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"name":"root"}}],"skins":[{{"joints":[0]}}],"buffers":[{{"byteLength":{bl}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":8}},{{"buffer":0,"byteOffset":{ro},"byteLength":32}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"}}],"animations":[{{"name":"Armature|Idle","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}},{{"name":"Armature|Walk","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}},{{"name":"Armature|Jump","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}}]}}"#,
+            bl = bin.len(),
+            ro = rot_off,
+        );
+        let mut j = json.into_bytes();
+        while !j.len().is_multiple_of(4) {
+            j.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + j.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\x00");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn structured_tool_errors_cover_all_categories() {
+        let dir = std::env::temp_dir().join(format!("arpc_err_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_glb = dir.join("corrupt.glb");
+        std::fs::write(&bad_glb, b"not a glb").unwrap();
+        let missing_path = dir.join("does_not_exist.glb");
+        let mut invalid_rig = presets::empty("bad");
+        invalid_rig.bones[0].tail = invalid_rig.bones[0].head;
+        let bad_rig_json = invalid_rig.to_json_string();
+
+        let cases: [(&str, Json, &str); 11] = [
+            ("no_such_tool", obj(vec![]), "mcp.unknown_tool"),
+            ("generate_preset", obj(vec![]), "mcp.missing_argument"),
+            (
+                "generate_preset",
+                obj(vec![
+                    ("preset", Json::s("human")),
+                    ("spine_count", Json::num(99.0)),
+                ]),
+                "mcp.invalid_argument",
+            ),
+            (
+                "generate_preset",
+                obj(vec![("preset", Json::s("dragon"))]),
+                "rig.unknown_preset",
+            ),
+            (
+                "get_export_profile",
+                obj(vec![("profile", Json::s("unknown_engine"))]),
+                "export.unknown_profile",
+            ),
+            (
+                "state_machine",
+                obj(vec![("glb_path", Json::s(missing_path.to_str().unwrap()))]),
+                "io.file_not_found",
+            ),
+            (
+                "state_machine",
+                obj(vec![("glb_path", Json::s(bad_glb.to_str().unwrap()))]),
+                "glb.invalid_input",
+            ),
+            (
+                "state_machine",
+                obj(vec![
+                    ("glb_path", Json::s(bad_glb.to_str().unwrap())),
+                    ("format", Json::s("yaml")),
+                ]),
+                "mcp.invalid_argument",
+            ),
+            (
+                "export_skeleton_psk",
+                obj(vec![
+                    ("rig_json", Json::s(&bad_rig_json)),
+                    ("out_path", Json::s(dir.join("out.psk").to_str().unwrap())),
+                ]),
+                "rig.validation_failed",
+            ),
+            (
+                "solve_two_bone_ik",
+                obj(vec![
+                    ("root", vec3_json(Vec3::new(0.0, 0.0, 0.0))),
+                    ("target", vec3_json(Vec3::new(0.0, 0.0, 0.0))),
+                    ("pole", vec3_json(Vec3::new(0.0, 0.0, 0.0))),
+                    ("len1", Json::num(1.0)),
+                    ("len2", Json::num(1.0)),
+                ]),
+                "ik.degenerate",
+            ),
+            (
+                "blender_run_pipeline",
+                obj(vec![
+                    ("out_path", Json::s(dir.join("out.glb").to_str().unwrap())),
+                    ("blender_bin", Json::s("arpc_nonexistent_blender_binary")),
+                ]),
+                "blender.unavailable",
+            ),
+        ];
+
+        for (tool, args, expected_code) in cases {
+            let err = tool_err_json(&call_tool(tool, &args));
+            assert_eq!(
+                err.get("code").and_then(Json::as_str),
+                Some(expected_code),
+                "tool={tool} err={err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_machine_tool_supports_json_and_mermaid_formats() {
+        let dir = std::env::temp_dir().join(format!("arpc_sm_mcp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let glb_path = dir.join("hero.glb");
+        let mmd_out = dir.join("hero.mmd");
+        std::fs::write(&glb_path, minimal_animated_glb()).unwrap();
+
+        // Default format remains JSON
+        let json_res = tool_json(&call_tool(
+            "state_machine",
+            &obj(vec![("glb_path", Json::s(glb_path.to_str().unwrap()))]),
+        ));
+        assert_eq!(
+            json_res.get("format").and_then(Json::as_str),
+            Some("arp-clone.state-machine/1")
+        );
+        assert_eq!(json_res.get("default").and_then(Json::as_str), Some("Idle"));
+
+        // Mermaid format returns diagram and writes raw Mermaid to out_path
+        let mmd_res = tool_json(&call_tool(
+            "state_machine",
+            &obj(vec![
+                ("glb_path", Json::s(glb_path.to_str().unwrap())),
+                ("format", Json::s("mermaid")),
+                ("out_path", Json::s(mmd_out.to_str().unwrap())),
+            ]),
+        ));
+        assert_eq!(
+            mmd_res.get("format").and_then(Json::as_str),
+            Some("mermaid")
+        );
+        assert_eq!(mmd_res.get("default").and_then(Json::as_str), Some("Idle"));
+        let diagram = mmd_res.get("mermaid").and_then(Json::as_str).unwrap();
+        assert!(diagram.starts_with("stateDiagram-v2\n"), "{diagram}");
+        assert!(diagram.contains("[*] --> Idle\n"), "{diagram}");
+        assert!(diagram.contains("Idle --> Walk : speed > 0.1"), "{diagram}");
+        assert!(diagram.contains("Jump --> Idle : on_end"), "{diagram}");
+        assert_eq!(std::fs::read_to_string(&mmd_out).unwrap(), diagram);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_errors_keep_their_module_code_unless_an_argument_is_named() {
+        assert_eq!(
+            classify_module_error("glb", "missing action name".into()).code,
+            "glb.invalid_input"
+        );
+        assert_eq!(
+            classify_module_error(
+                "clothing",
+                "missing 'bones' (or give 'glb_path' and 'clip')".into()
+            )
+            .code,
+            "mcp.missing_argument"
+        );
+        let err = load_rig_from_args(&obj(vec![("rig_path", Json::s("/nonexistent/rig.json"))]))
+            .unwrap_err();
+        assert_eq!(err.code, "io.file_not_found");
+        assert!(
+            err.message
+                .starts_with("cannot read rig_path '/nonexistent/rig.json'"),
+            "{}",
+            err.message
+        );
     }
 }

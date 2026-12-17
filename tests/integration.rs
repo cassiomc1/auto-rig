@@ -921,3 +921,218 @@ fn mcp_stdio_end_to_end() {
     let _ = std::fs::remove_file(&tmp_glb);
     let _ = std::fs::remove_file(&tmp_manifest);
 }
+
+fn minimal_multi_clip_glb() -> Vec<u8> {
+    let times: [f32; 2] = [0.0, 1.0];
+    let rots: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut bin = Vec::new();
+    for t in times {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    let rot_off = bin.len();
+    for q in rots {
+        for v in q {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"name":"root"}}],"skins":[{{"joints":[0]}}],"buffers":[{{"byteLength":{bl}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":8}},{{"buffer":0,"byteOffset":{ro},"byteLength":32}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"}}],"animations":[{{"name":"Armature|Idle","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}},{{"name":"Armature|Walk","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}},{{"name":"Armature|Hover","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}},{{"name":"Armature|Attack","samplers":[{{"input":0,"output":1}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}}]}}"#,
+        bl = bin.len(),
+        ro = rot_off,
+    );
+    let mut j = json.into_bytes();
+    while !j.len().is_multiple_of(4) {
+        j.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let total = 12 + 8 + j.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&j);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\x00");
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[test]
+fn state_machine_cli_mermaid_and_mcp_structured_errors() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let dir = std::env::temp_dir().join(format!("arpc_sm_cli_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let glb_path = dir.join("hero.glb");
+    let contract_path = dir.join("contract.json");
+    let mmd_path = dir.join("hero.mmd");
+    std::fs::write(&glb_path, minimal_multi_clip_glb()).unwrap();
+    std::fs::write(
+        &contract_path,
+        r#"{"clips":[
+            {"name":"Walk","loop":true,"speed_mps":1.5,"events":[{"name":"footstep.L","t":0.0},{"name":"footstep.R","t":0.5}]},
+            {"name":"Attack","loop":false,"events":{"hit":0.3}}
+        ]}"#,
+    )
+    .unwrap();
+
+    // 1. CLI default output remains JSON
+    let json_out = Command::new(bin)
+        .args(["state-machine", glb_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let sm_doc = arp_clone::json::parse(&String::from_utf8(json_out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        sm_doc.get("format").and_then(arp_clone::json::Json::as_str),
+        Some("arp-clone.state-machine/1")
+    );
+
+    // 2. CLI --mermaid prints valid stateDiagram-v2 to stdout
+    let mmd_stdout = Command::new(bin)
+        .args(["state-machine", glb_path.to_str().unwrap(), "--mermaid"])
+        .output()
+        .unwrap();
+    assert!(
+        mmd_stdout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mmd_stdout.stderr)
+    );
+    let mmd_text = String::from_utf8(mmd_stdout.stdout).unwrap();
+    assert!(mmd_text.starts_with("stateDiagram-v2\n"), "{mmd_text}");
+    assert!(mmd_text.contains("[*] --> Idle\n"), "{mmd_text}");
+    assert!(mmd_text.contains("Idle --> Hover : flying"), "{mmd_text}");
+
+    // 3. CLI --mermaid with --contract and --out writes to file
+    let mmd_file_out = Command::new(bin)
+        .args([
+            "state-machine",
+            glb_path.to_str().unwrap(),
+            "--mermaid",
+            "--contract",
+            contract_path.to_str().unwrap(),
+            "--out",
+            mmd_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mmd_file_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mmd_file_out.stderr)
+    );
+    assert!(mmd_file_out.stdout.is_empty());
+    let file_mmd = std::fs::read_to_string(&mmd_path).unwrap();
+    assert!(file_mmd.contains("1.5 m/s"), "{file_mmd}");
+    assert!(file_mmd.contains("note right of Walk"), "{file_mmd}");
+    assert!(file_mmd.contains("footstep.L @ 0s"), "{file_mmd}");
+    assert!(file_mmd.contains("hit @ 0.3s"), "{file_mmd}");
+
+    // 4. MCP stdio: state_machine Mermaid + structured errors
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let g = glb_path.to_string_lossy().replace('\\', "\\\\");
+        let c = contract_path.to_string_lossy().replace('\\', "\\\\");
+        for line in [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"state_machine","arguments":{{"glb_path":"{g}","contract":"{c}","format":"mermaid"}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"state_machine","arguments":{{"glb_path":"{g}","format":"xml"}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"unknown_tool_xyz","arguments":{}}}"#.to_string(),
+        ] {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<_> = stdout
+        .lines()
+        .map(|l| arp_clone::json::parse(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3, "{stdout}");
+
+    let r1 = responses[0].get("result").unwrap();
+    assert_eq!(
+        r1.get("isError").and_then(arp_clone::json::Json::as_bool),
+        Some(false)
+    );
+    let r1_payload = arp_clone::json::parse(
+        r1.get("content").unwrap().as_arr().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        r1_payload
+            .get("format")
+            .and_then(arp_clone::json::Json::as_str),
+        Some("mermaid")
+    );
+    let diagram = r1_payload
+        .get("mermaid")
+        .and_then(arp_clone::json::Json::as_str)
+        .unwrap();
+    assert!(diagram.starts_with("stateDiagram-v2\n"), "{diagram}");
+    assert!(diagram.contains("footstep.R @ 0.5s"), "{diagram}");
+
+    for (resp, expected_code) in [
+        (&responses[1], "mcp.invalid_argument"),
+        (&responses[2], "mcp.unknown_tool"),
+    ] {
+        let res = resp.get("result").unwrap();
+        assert_eq!(
+            res.get("isError").and_then(arp_clone::json::Json::as_bool),
+            Some(true)
+        );
+        let err = arp_clone::json::parse(
+            res.get("content").unwrap().as_arr().unwrap()[0]
+                .get("text")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            err.get("ok").and_then(arp_clone::json::Json::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            err.get("code").and_then(arp_clone::json::Json::as_str),
+            Some(expected_code)
+        );
+        assert!(!err
+            .get("message")
+            .and_then(arp_clone::json::Json::as_str)
+            .unwrap()
+            .is_empty());
+        assert!(!err
+            .get("fix")
+            .and_then(arp_clone::json::Json::as_str)
+            .unwrap()
+            .is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
