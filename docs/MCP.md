@@ -74,7 +74,7 @@ args = ["mcp"]
 | `derive_facial_rig` | Derive facial bones and shape keys (`BONES` / `SHAPE_KEYS` / `MIXED`) with per-feature toggles. |
 | `clean_skin_weights` | Clean, limit to max influences (default 4), and normalize per-vertex weights. |
 | `solve_two_bone_ik` | Analytic 2-bone IK + Soft IK target adjustment. |
-| `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). |
+| `auto_map_retarget` | Auto-map source skeleton bones (with Mixamo/CC4/Bip01/`Armature\|` namespace stripping + synonyms) or load built-in remap presets (`mixamo`, `rokoko`, `xsens`, `ue5_mannequin`, `unity_humanoid`, `cc4`). Finger segments map in every common convention (`index_01_l`, `LeftHandIndex1`, `LeftIndexProximal`/`LeftLittleDistal`, `CC_Base_L_Mid1`) onto `thumb1.l` .. `pinky3.r`; the `mixamo`, `ue5_mannequin`, `unity_humanoid` and `cc4` presets include the 30 finger bones. A fourth segment or a metacarpal stays unmapped. |
 | `analyze_quickrig` | Analyze an external skeleton for Quick Rig conversion (mapped bones, limbs, orphans, twist scheme). |
 | `get_export_profile` | Inspect an export profile (`lampiao_gltf`, `unity_humanoid`, `ue5_mannequin`, `godot_humanoid`, `vrm_humanoid`, `mixamo`, `universal`, `unreal_psk`) and preview bone renames. |
 | `export_skeleton_glb` | Export a glTF 2.0 `.glb` skeleton and `.manifest.json` sidecar. Each action needs a nonempty `name` and integer frames with `frame_start <= frame_end`. Invalid ranges fail before writing either file. |
