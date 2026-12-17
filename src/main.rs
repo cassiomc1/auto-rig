@@ -55,6 +55,7 @@ USAGE:
   arp-clone remap --preset <mixamo|rokoko|xsens|ue5_mannequin|unity_humanoid|cc4> [--out FILE]
   arp-clone remap <source_bones.json> [--target <target_bones.json>] [--strip-prefix P] [--out FILE]
   arp-clone export-skeleton <rig.json> --profile <p> --out <file.glb> [--action name:start:end]...
+                            (--out <file.psk>: Unreal ActorX skeleton, no --action)
   arp-clone quickrig <bones.json> [--out FILE]
   arp-clone skeleton <rig.json> [--out FILE]
   arp-clone audit <rig.json> [--out FILE]
@@ -959,6 +960,29 @@ fn main() {
                 .flag("out")
                 .unwrap_or_else(|| fail("missing --out <file.glb>"));
             let rig = RigDef::from_json_str(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            // a `.psk` target gets an Unreal ActorX skeleton, as MCP `export_skeleton_psk` writes, not a GLB
+            // under the wrong extension
+            if out_path.to_ascii_lowercase().ends_with(".psk") {
+                let errs = rig.validate();
+                if !errs.is_empty() {
+                    fail(&format!("rig invalid: {}", errs.join("; ")));
+                }
+                if !args.flags_all("action").is_empty() {
+                    fail("--action is for GLB output; a PSK holds no clips");
+                }
+                let scale = profile.setting_f64("unit_scale", 100.0) as f32;
+                let data = arp_clone::psk::psk_from_rig(&rig, &profile, scale, None)
+                    .unwrap_or_else(|e| fail(&e));
+                let bytes = arp_clone::psk::write_psk(&data).unwrap_or_else(|e| fail(&e));
+                std::fs::write(out_path, &bytes)
+                    .unwrap_or_else(|e| fail(&format!("cannot write '{out_path}': {e}")));
+                eprintln!(
+                    "wrote {out_path} ({} bytes, {} bones)",
+                    bytes.len(),
+                    data.bones.len()
+                );
+                return;
+            }
             let actions = args
                 .flags_all("action")
                 .into_iter()

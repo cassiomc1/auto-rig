@@ -282,6 +282,8 @@ arp-clone solve markers.json --preset human --mirror --out solved.json
 # Export a skeleton GLB + sidecar manifest for lampiao (the default profile)
 arp-clone export-skeleton human.json --profile lampiao_gltf \
           --out character1.glb --action Walk:0:24 --action Idle:25:50
+# ...or an Unreal ActorX skeleton (a .psk target; MCP export_skeleton_psk also binds a mesh)
+arp-clone export-skeleton human.json --profile unreal_psk --out character1.psk
 
 # Detect fingers from hand-surface points (voxel centroid, no AI)
 arp-clone fingers points.json --voxel 0.008 --origin 0,0,0.84
@@ -297,6 +299,16 @@ arp-clone classify points.json
 arp-clone skeletonize points.json --voxel 0.06
 arp-clone normalize-pose human.json --angle 45 --out a_pose.json
 arp-clone foot-lock positions.json --ground 0.0
+
+# Facial bones and shape-key names for a rig (BONES, SHAPE_KEYS or MIXED)
+arp-clone facial human.json --mode MIXED --out facial.json
+
+# Bone-name mapping: a bundled retarget preset, or auto-mapping of a source skeleton
+arp-clone remap --preset mixamo --out mixamo_map.json
+arp-clone remap source_bones.json --strip-prefix mixamorig: --out map.json
+
+# Check an Unreal PSK/PSA file (chunks, bones, mesh counts or sequences)
+arp-clone validate-psk hero.psk
 ```
 
 `export-skeleton` writes `<out>.manifest.json` next to the GLB with the

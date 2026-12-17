@@ -377,9 +377,9 @@ Warnings-only audits and valid FABRIK results (even nonconverged) exit 0.
 
 MCP returns `isError: true` for rejected input. The text of such a result is a JSON object
 `{"ok": false, "code": "<module>.<reason>", "message": "...", "fix": "..."}`: `code` is stable for
-programs to branch on (`mcp.missing_argument`, `mcp.invalid_argument`, `io.file_not_found`,
+programs to branch on (`mcp.unknown_tool`, `mcp.missing_argument`, `mcp.invalid_argument`, `io.file_not_found`,
 `io.permission_denied`, `io.read_failed`, `io.write_failed`, `rig.unknown_preset`, `glb.invalid_input`,
-`blender.unavailable`, …), `message` is the error as written before codes existed, and `fix` says
+`blender.unavailable`, and `<module>.invalid_input` for a bad input file, …), `message` is the error as written before codes existed, and `fix` says
 what to change. Completed diagnostic reports
 use `isError: false` even when `valid: false`, `converged: false`, or
 `unweighted_vertices` is nonempty. Always inspect these fields before using
