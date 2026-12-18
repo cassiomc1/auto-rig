@@ -32,7 +32,6 @@ PROFILES = {
 }
 
 # Retired names that still resolve (mirror of export_profiles::DEPRECATED_ALIASES).
-# `dumal_gltf` targeted DuMalEngine, which is discontinued.
 DEPRECATED_ALIASES = {"dumal_gltf": "lampiao_gltf"}
 DEFAULT_PROFILE = "lampiao_gltf"
 

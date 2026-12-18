@@ -240,8 +240,8 @@ pub fn unreal_psk() -> ExportProfile {
 }
 
 /// Retired profile names that still resolve, so old RigDefs, scripts and MCP
-/// calls keep working. `dumal_gltf` targeted DuMalEngine, which is
-/// discontinued; it now resolves to `lampiao_gltf`.
+/// calls keep working. `dumal_gltf` is a legacy alias that now resolves
+/// to `lampiao_gltf`.
 pub const DEPRECATED_ALIASES: [(&str, &str); 1] = [("dumal_gltf", "lampiao_gltf")];
 
 /// Default export profile for the CLI, MCP tools and new RigDefs.

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """`blocky_r15` preset and direction-based retargeting (different proportions).
 
-The `blocky_r15` skeleton is the Nellinha Blox avatar_fino one: 12 R15-like bones, roll 0, facing -Y, L side on +X
-(`data/remap_blocky_r15.json`; its bone names are that avatar's, kept as they are). Two uses:
+The `blocky_r15` preset is a 12-bone R15-like skeleton: roll 0, facing -Y, L side on +X
+(`data/remap_blocky_r15.json`). Two uses:
 
 * `build_blocky_r15()` creates that skeleton (with leg IK off by default) for a new character;
 * `retarget_bake()` carries the motion of an animated `blocky_r15` skeleton (the cast's 20 actions) onto a Mixamo

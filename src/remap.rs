@@ -485,7 +485,7 @@ pub fn auto_map(
             unmapped.push(s.clone());
         }
     }
-    // Fallback: fuzzy matching for remaining unmapped bones (from Auto-Rig Pro)
+    // Fallback: fuzzy matching for remaining unmapped bones
     if !unmapped.is_empty() {
         let (fuzzy_mapped, still_unmapped) = fuzzy_match_bones(&unmapped, target_bones);
         mapping.extend(fuzzy_mapped);
@@ -494,8 +494,8 @@ pub fn auto_map(
     (mapping, unmapped)
 }
 
-/// Fuzzy match bone names using sequence similarity (from Auto-Rig Pro auto_rig_remap.py).
-/// Uses progressive threshold (0.6 -> 0.3) similar to difflib.SequenceMatcher.
+/// Fuzzy match bone names using sequence similarity.
+/// Uses progressive threshold (0.6 -> 0.3).
 fn fuzzy_match_bones(
     source_bones: &[String],
     target_bones: &[String],
@@ -589,7 +589,7 @@ fn extract_side(name: &str) -> &'static str {
 }
 
 /// Compute sequence similarity between two strings (simplified Levenshtein-based).
-/// Returns value between 0.0 and 1.0 (from Auto-Rig Pro's difflib.SequenceMatcher).
+/// Returns value between 0.0 and 1.0.
 fn sequence_similarity(a: &str, b: &str) -> f32 {
     if a == b {
         return 1.0;

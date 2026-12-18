@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-//! Bone region definitions and role-based bone mapping (from Auto-Rig Pro auto_rig_datas.py).
+//! Bone region definitions and role-based bone mapping.
 //!
 //! Each body region has bones organized by role:
 //! - `ref`: Reference bones for snapping/alignment

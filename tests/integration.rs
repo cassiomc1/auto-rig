@@ -778,7 +778,7 @@ fn full_pipeline_human_to_lampiao() {
         assert_eq!(*m, Mat4::IDENTITY);
     }
 
-    // 5a. The retired `dumal_gltf` name (DuMalEngine is discontinued) still
+    // 5a. The retired `dumal_gltf` alias still
     // resolves, to the lampiao profile.
     assert_eq!(
         export_profiles::builtin("dumal_gltf").unwrap(),

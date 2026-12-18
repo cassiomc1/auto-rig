@@ -25,8 +25,8 @@ third-party published bone lists, and Blender/Unity/Unreal/Godot API docs.
 - **Native ecosystem export profile:** `lampiao_gltf` (lampiao headless
   renderer, the default), plus Unity, Unreal Engine,
   Godot, VRM 1.0 (`vrm_humanoid`), Mixamo (`mixamo`), Unreal PSK/PSA
-  (`unreal_psk`), and Universal profiles. The retired `dumal_gltf` name
-  (DuMalEngine is discontinued) still resolves, to `lampiao_gltf`.
+  (`unreal_psk`), and Universal profiles. The retired `dumal_gltf` alias
+  still resolves to `lampiao_gltf`.
 - **Everything is in English:** code, CLI, docs, and tests.
 
 > Clean-room note: this project was specified from public documentation only.
@@ -212,8 +212,8 @@ blender --background --factory-startup --python-exit-code 1 --python tests/test_
 
 ### Blocky R15 preset and accessories with their own skeleton
 
-- `arp_host.retarget_ops` — `blocky_r15` preset (the 12-bone R15-like skeleton of the Nellinha Blox
-  `avatar_fino`, data in `data/remap_blocky_r15.json`): `build_blocky_r15()` creates it (leg IK driven by the
+- `arp_host.retarget_ops` — `blocky_r15` preset (12-bone R15-like skeleton,
+  data in `data/remap_blocky_r15.json`): `build_blocky_r15()` creates it (leg IK driven by the
   `leg_ik_amount` property, off by default) and `retarget_bake(source, target, f0, f1)` bakes its motion onto a Mixamo
   skeleton (Tripo/Meshy characters) by bone **direction**, so a T-pose target and an arms-down source match and the
   target keeps its proportions; facing is detected from the target's legs and feet.

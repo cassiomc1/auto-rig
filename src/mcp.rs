@@ -1383,7 +1383,7 @@ pub fn tools_list() -> Json {
         ),
         tool_def(
             "generate_cycle",
-            "Deterministic procedural walk/run/idle/wave/talk cycle generator coupled to a RigDef's actual limb lengths. Uses a trapezoidal velocity ramp and path-position-clocked planted-foot walking (zero stance sliding), emits exact foot_plants timestamps [{time, frame, side, pos}] for Lampiao/Imaginai SFX sync, and optionally writes a skeleton GLB + manifest.json with foot_plants.",
+            "Deterministic procedural walk/run/idle/wave/talk cycle generator coupled to a RigDef's actual limb lengths. Uses a trapezoidal velocity ramp and path-position-clocked planted-foot walking (zero stance sliding), emits exact foot_plants timestamps [{time, frame, side, pos}] for Lampiao SFX sync, and optionally writes a skeleton GLB + manifest.json with foot_plants.",
             schema_obj(
                 vec![
                     ("cycle", prop_str("Cycle kind: walk | run | idle | wave | talk (default: walk)")),

@@ -669,7 +669,7 @@ impl Default for CycleConfig {
 
 /// Result of [`generate_procedural_cycle`].
 ///
-/// Directly compatible with [`crate::audit::audit_kinematic_clip`] and Lampiao/Imaginai
+/// Directly compatible with [`crate::audit::audit_kinematic_clip`] and Lampiao
 /// footstep audio synchronization via `foot_plants`.
 #[derive(Debug, Clone)]
 pub struct ProceduralCycle {

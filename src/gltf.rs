@@ -77,7 +77,7 @@ pub fn write_skeleton(
 }
 
 /// Write a skeleton GLB and its sidecar manifest including optional `foot_plants`
-/// contact timestamps for footstep SFX synchronization in Lampiao / Imaginai.
+/// contact timestamps for footstep SFX synchronization in Lampiao.
 pub fn write_skeleton_with_foot_plants(
     rig: &RigDef,
     profile: &ExportProfile,

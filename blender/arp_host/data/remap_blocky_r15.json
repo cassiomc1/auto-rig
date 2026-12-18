@@ -2,7 +2,7 @@
  "schema": "arpc.remap",
  "version": 1,
  "preset": "blocky_r15",
- "about": "R15-like skeleton of avatar_fino (Nellinha Blox): 12 bones, roll 0, vertical bones, facing -Y, L side on +X. Bone names are the avatar's own. Map to Mixamo skeletons (Tripo/Meshy characters).",
+ "about": "R15-like skeleton preset: 12 bones, roll 0, vertical bones, facing -Y, L side on +X. Map to Mixamo skeletons (Tripo/Meshy characters).",
  "source_facing": {
   "forward": [
    0,

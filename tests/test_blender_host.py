@@ -625,7 +625,7 @@ def main():
 
     # --- Exports --------------------------------------------------------------
     for profile, filename, magic in (
-        # Deprecated alias (DuMalEngine is discontinued): still resolves to lampiao_gltf.
+        # Deprecated alias: still resolves to lampiao_gltf.
         ("dumal_gltf", "character1_alias.glb", b"glTF"),
         ("lampiao_gltf", "character1_lampiao.glb", b"glTF"),
     ):

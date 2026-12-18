@@ -578,7 +578,7 @@ pub fn angle_between(a: Vec3, b: Vec3) -> f32 {
     a.normalized().dot(b.normalized()).clamp(-1.0, 1.0).acos()
 }
 
-/// Blend between two matrices element-wise (from Auto-Rig Pro maths_geo.py).
+/// Blend between two matrices element-wise.
 pub fn matrix_blend(m1: &Mat4, m2: &Mat4, factor: f32) -> Mat4 {
     let t = factor.clamp(0.0, 1.0);
     let mut out = [0.0f32; 16];
@@ -588,7 +588,7 @@ pub fn matrix_blend(m1: &Mat4, m2: &Mat4, factor: f32) -> Mat4 {
     Mat4 { m: out }
 }
 
-/// Damped track: minimal rotation to point Y-axis toward target (from Auto-Rig Pro).
+/// Damped track: minimal rotation to point Y-axis toward target.
 /// Returns rotation matrix preserving translation from `matrix`.
 pub fn damped_track(matrix: &Mat4, target: Vec3, fac: f32) -> Mat4 {
     let curr_pos = Vec3::new(matrix.m[3], matrix.m[7], matrix.m[11]);
@@ -629,7 +629,7 @@ pub fn damped_track(matrix: &Mat4, target: Vec3, fac: f32) -> Mat4 {
     }
 }
 
-/// LookAt with up vector: creates rotation matrix pointing Y toward target (from Auto-Rig Pro).
+/// LookAt with up vector: creates rotation matrix pointing Y toward target.
 pub fn lookat_up(eye: Vec3, target: Vec3, up_axis: Vec3) -> Mat4 {
     let forward = (target - eye).normalized();
     let up = up_axis.normalized();
@@ -644,7 +644,7 @@ pub fn lookat_up(eye: Vec3, target: Vec3, up_axis: Vec3) -> Mat4 {
     ])
 }
 
-/// Signed angle between two vectors given a normal (from Auto-Rig Pro maths_geo.py).
+/// Signed angle between two vectors given a normal.
 pub fn signed_angle(u: Vec3, v: Vec3, normal: Vec3) -> f32 {
     let n = normal.normalized();
     let u_n = u.normalized();
@@ -675,7 +675,7 @@ pub fn signed_angle(u: Vec3, v: Vec3, normal: Vec3) -> f32 {
     }
 }
 
-/// Convert vector + roll to 3x3 rotation matrix (from Auto-Rig Pro maths_geo.py).
+/// Convert vector + roll to 3x3 rotation matrix.
 /// Returns 4x4 matrix with 3x3 rotation in upper-left.
 pub fn vec_roll_to_mat3(vec: Vec3, roll: f32) -> Mat4 {
     let nor = vec.normalized();
@@ -700,7 +700,7 @@ pub fn vec_roll_to_mat3(vec: Vec3, roll: f32) -> Mat4 {
     r_matrix.mul(b_matrix)
 }
 
-/// Extract roll angle from a rotation matrix given the Y-axis direction (from Auto-Rig Pro).
+/// Extract roll angle from a rotation matrix given the Y-axis direction.
 pub fn mat3_to_vec_roll(mat: &Mat4) -> f32 {
     let vec = Vec3::new(mat.m[1], mat.m[5], mat.m[9]);
     let vecmat = vec_roll_to_mat3(vec, 0.0);
@@ -709,14 +709,14 @@ pub fn mat3_to_vec_roll(mat: &Mat4) -> f32 {
     rollmat.m[2].atan2(rollmat.m[10])
 }
 
-/// Project point onto plane (from Auto-Rig Pro maths_geo.py).
+/// Project point onto plane.
 pub fn project_point_onto_plane(q: Vec3, p: Vec3, n: Vec3) -> Vec3 {
     let n_n = n.normalized();
     let dist = (q - p).dot(n_n);
     q - n_n * dist
 }
 
-/// Get pole angle for IK chain (from Auto-Rig Pro maths_geo.py).
+/// Get pole angle for IK chain.
 pub fn get_pole_angle(head: Vec3, tail: Vec3, _ik_target: Vec3, pole_location: Vec3) -> f32 {
     let pole_normal = (tail - head).cross(pole_location - head);
     let projected_pole_axis = pole_normal.cross(tail - head);
@@ -724,7 +724,7 @@ pub fn get_pole_angle(head: Vec3, tail: Vec3, _ik_target: Vec3, pole_location: V
     signed_angle(x_axis, projected_pole_axis, tail - head)
 }
 
-/// Smooth interpolation using cosine (from Auto-Rig Pro maths_geo.py).
+/// Smooth interpolation using cosine.
 pub fn smooth_interpolate(value: f32, linear: f32, repeat: i32) -> f32 {
     let mut value_smooth = value;
     let base_value = value;
@@ -744,7 +744,7 @@ pub fn smooth_interpolate(value: f32, linear: f32, repeat: i32) -> f32 {
     }
 }
 
-/// Round interpolation using cosine (from Auto-Rig Pro maths_geo.py).
+/// Round interpolation using cosine.
 pub fn round_interpolate(value: f32, linear: f32, repeat: i32) -> f32 {
     let mut v = value.abs();
     let base_value = v;
@@ -766,7 +766,7 @@ pub fn round_interpolate(value: f32, linear: f32, repeat: i32) -> f32 {
     }
 }
 
-/// Get closest point between two skew lines (from Auto-Rig Pro maths_geo.py).
+/// Get closest point between two skew lines.
 /// Returns (point_on_line1, point_on_line2, distance).
 pub fn get_closest_point_between_lines(
     p1: Vec3,
@@ -797,7 +797,7 @@ pub fn get_closest_point_between_lines(
     Some((closest1, closest2, distance))
 }
 
-/// Get intersection of line and plane (from Auto-Rig Pro maths_geo.py).
+/// Get intersection of line and plane.
 /// Line: p + t*dir, Plane: point on plane + normal.
 pub fn get_line_plane_intersection(
     line_point: Vec3,
@@ -816,13 +816,13 @@ pub fn get_line_plane_intersection(
     Some(line_point + line_dir * t)
 }
 
-/// Project point onto line and return the factor (from Auto-Rig Pro maths_geo.py).
+/// Project point onto line and return the factor.
 /// Returns (factor_from_a, factor_from_b) where negative means outside the segment.
 pub fn get_point_projection_onto_line_factor(a: Vec3, b: Vec3, p: Vec3) -> (f32, f32) {
     ((p - a).dot(b - a), (p - b).dot(b - a))
 }
 
-/// Project point onto line segment (from Auto-Rig Pro maths_geo.py).
+/// Project point onto line segment.
 pub fn project_point_onto_line(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
     let ap = p - a;
     let ab = b - a;
@@ -833,7 +833,7 @@ pub fn project_point_onto_line(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
     a + ab * (ap.dot(ab) / ab_len_sq)
 }
 
-/// Project vector onto another vector (from Auto-Rig Pro maths_geo.py).
+/// Project vector onto another vector.
 pub fn project_vector_onto_vector(a: Vec3, b: Vec3) -> Vec3 {
     let b_len_sq = b.dot(b);
     if b_len_sq < MIN_BONE_LENGTH {
@@ -843,7 +843,7 @@ pub fn project_vector_onto_vector(a: Vec3, b: Vec3) -> Vec3 {
     b * temp
 }
 
-/// Catmull-Rom spline interpolation (from Auto-Rig Pro maths_geo.py).
+/// Catmull-Rom spline interpolation.
 /// Returns points along the spline from p1 to p2.
 pub fn catmull_rom_spline(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, num_points: usize) -> Vec<Vec3> {
     let mut result = Vec::with_capacity(num_points);
@@ -870,7 +870,7 @@ pub fn catmull_rom_spline(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, num_points: us
     result
 }
 
-/// Generate Catmull-Rom curve through a series of points (from Auto-Rig Pro maths_geo.py).
+/// Generate Catmull-Rom curve through a series of points.
 pub fn generate_catrom_curve(points: &[Vec3], num_points: usize, closed: bool) -> Vec<Vec3> {
     let n = points.len();
     if n < 2 {
@@ -912,7 +912,7 @@ pub fn generate_catrom_curve(points: &[Vec3], num_points: usize, closed: bool) -
     curve
 }
 
-/// Rotate point around axis by angle (from Auto-Rig Pro maths_geo.py).
+/// Rotate point around axis by angle.
 pub fn rotate_point(point: Vec3, axis: Vec3, origin: Vec3, angle: f32) -> Vec3 {
     let axis_n = axis.normalized();
     let q = Quat::from_axis_angle(axis_n, angle);

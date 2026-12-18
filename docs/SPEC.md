@@ -111,7 +111,7 @@ their original English forms.
 
 | Decision | Choice | Justification | Source |
 |---|---|---|---|
-| **Repository / distribution** | **Standalone Rust crate + CLI** (GPL-3.0-or-later), decoupled from `lampiao` (Rust renderer) | Keeps the release cycle, headless CI (`cargo test`), and library reuse independent, and avoids licensing friction with the private `lampiao` repo. The implementation language is Rust (decided 2026-12-05), so the core is host-independent data/geometry logic | requirement + architecture decision |
+| **Repository / distribution** | **Standalone Rust crate + CLI** (PolyForm-Noncommercial-1.0.0), decoupled from `lampiao` (Rust renderer) | Keeps the release cycle, headless CI (`cargo test`), and library reuse independent, and avoids licensing friction with the private `lampiao` repo. The implementation language is Rust (decided 2026-12-05), so the core is host-independent data/geometry logic | requirement + architecture decision |
 | **Ecosystem integration** | Dedicated export profile **`lampiao_gltf`** | The rig feeds lampiao (incl. `py/lampiao_blender.py` and `src/anim.rs` consumers) through clean `.glb`/`.gltf` artifacts + JSON manifests, with no code coupling | requirement |
 | **Process** | Pure Rust library + `arp-clone` CLI; a host (Blender) realizes bones/constraints/drivers/UI from the derived data | Rust cannot run inside Blender as a `bpy` addon; the clean split is: this crate derives *what* the rig is, hosts realize *where* it lives. Skinning heat/voxel ops and mesh export channels are host operations (§12) | decision |
 | **Dependencies** | **None** — std only (`Vec3`/`Quat`/`Mat4`, JSON, GLB writing implemented in-crate) | Builds and tests fully offline; no ABI or version risk | requirement ("pure") |
@@ -714,7 +714,7 @@ check_rig -> duplicate armature (deform + cc_ bones only)
 Because this crate lives in its **own repository**, integration with
 lampiao happens exclusively through a glTF 2.0 artifact contract (`.glb` /
 `.gltf` + JSON sidecar) via a dedicated profile. The retired name
-`dumal_gltf` (DuMalEngine, discontinued) is accepted as a deprecated alias
+`dumal_gltf` is accepted as a deprecated alias
 and resolves to `lampiao_gltf` (`export_profiles::DEPRECATED_ALIASES`).
 
 #### 9.4.1 Profile `lampiao_gltf` (`export_profiles::lampiao_gltf`)
@@ -942,7 +942,7 @@ action slots) remain the guide for converting **[NC]** items into
 
 ## 18. Unconfirmed items and conclusion
 
-The **standalone GPL-3.0-or-later Rust core** with the
+The **standalone PolyForm-Noncommercial-1.0.0 Rust core** with the
 **`lampiao_gltf`** export profile keeps the rig logic clean, modular, and
 reusable from any host, while offering first-class integration with
 **lampiao** — without coupling rig development to its Rust render core. Deliberate deviations, all marked [I] above:
