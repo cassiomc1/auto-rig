@@ -74,6 +74,7 @@ src/
   garment_fit.rs            push garments out of the body and lower layers
   pose_points.rs            joint points per frame -> bone rotations + GLB clip
   remap.rs                  auto-mapping (synonyms) + world-delta retarget
+  bone_regions.rs           bone organization by body region with role classification
   quickrig.rs               existing-skeleton detection + name conversion
   export_profiles.rs        lampiao_gltf / unity / ue / godot /
                             vrm_humanoid / mixamo / universal / unreal_psk
