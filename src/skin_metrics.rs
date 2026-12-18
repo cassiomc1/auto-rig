@@ -130,11 +130,28 @@ pub struct VoxelGrid {
 }
 
 impl VoxelGrid {
-    fn index(&self, x: usize, y: usize, z: usize) -> usize {
+    pub fn index(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.dims[1] + y) * self.dims[0] + x
     }
 
-    fn cell_of(&self, p: Vec3) -> Option<[usize; 3]> {
+    pub fn coords_of(&self, idx: usize) -> [usize; 3] {
+        let xy = self.dims[0] * self.dims[1];
+        let z = idx / xy;
+        let rem = idx % xy;
+        let y = rem / self.dims[0];
+        let x = rem % self.dims[0];
+        [x, y, z]
+    }
+
+    pub fn cell_center(&self, x: usize, y: usize, z: usize) -> Vec3 {
+        Vec3::new(
+            self.origin.x + (x as f32 + 0.5) * self.cell,
+            self.origin.y + (y as f32 + 0.5) * self.cell,
+            self.origin.z + (z as f32 + 0.5) * self.cell,
+        )
+    }
+
+    pub fn cell_of(&self, p: Vec3) -> Option<[usize; 3]> {
         let rel = [
             (p.x - self.origin.x) / self.cell,
             (p.y - self.origin.y) / self.cell,
@@ -162,6 +179,83 @@ impl VoxelGrid {
     /// i.e. the mesh behaved as watertight at this resolution.
     pub fn has_interior(&self) -> bool {
         self.solid_cells > self.surface_cells
+    }
+
+    /// Multi-source BFS clearance (meters) from exterior cells into solid cells.
+    /// Exterior cells have clearance `0.0`; deeper interior cells have larger clearance.
+    pub fn interior_clearance(&self) -> Vec<f32> {
+        let total = self.solid.len();
+        let mut steps = vec![u32::MAX; total];
+        let mut queue = VecDeque::new();
+        for (idx, step) in steps.iter_mut().enumerate() {
+            if !self.solid[idx] {
+                *step = 0;
+                queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            let [x, y, z] = self.coords_of(idx);
+            let next_d = steps[idx].saturating_add(1);
+            let neighbors = [
+                (x.wrapping_sub(1), y, z),
+                (x + 1, y, z),
+                (x, y.wrapping_sub(1), z),
+                (x, y + 1, z),
+                (x, y, z.wrapping_sub(1)),
+                (x, y, z + 1),
+            ];
+            for (nx, ny, nz) in neighbors {
+                if nx >= self.dims[0] || ny >= self.dims[1] || nz >= self.dims[2] {
+                    continue;
+                }
+                let nidx = self.index(nx, ny, nz);
+                if next_d < steps[nidx] {
+                    steps[nidx] = next_d;
+                    queue.push_back(nidx);
+                }
+            }
+        }
+        steps
+            .into_iter()
+            .map(|s| {
+                if s == u32::MAX {
+                    0.0
+                } else {
+                    s as f32 * self.cell
+                }
+            })
+            .collect()
+    }
+
+    /// Nearest solid cell to `p`, returning `(cell_coords, world_center, distance)`.
+    pub fn nearest_solid_cell(&self, p: Vec3) -> Option<([usize; 3], Vec3, f32)> {
+        if self.solid_cells == 0 {
+            return None;
+        }
+        if let Some(c) = self.cell_of(p) {
+            if self.solid[self.index(c[0], c[1], c[2])] {
+                let center = self.cell_center(c[0], c[1], c[2]);
+                return Some((c, center, (center - p).length()));
+            }
+        }
+        let mut best: Option<([usize; 3], Vec3, f32)> = None;
+        let mut best_d2 = f32::INFINITY;
+        for z in 0..self.dims[2] {
+            for y in 0..self.dims[1] {
+                for x in 0..self.dims[0] {
+                    if !self.solid[self.index(x, y, z)] {
+                        continue;
+                    }
+                    let center = self.cell_center(x, y, z);
+                    let d2 = (center - p).length_squared();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some(([x, y, z], center, d2.sqrt()));
+                    }
+                }
+            }
+        }
+        best
     }
 }
 
@@ -959,6 +1053,609 @@ pub fn evaluate_skinning_json(args: &Json) -> Result<Json, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic Metric-Guided Rig & Skin Refiner (`refine-rig`, no ML)
+// ---------------------------------------------------------------------------
+
+/// Configuration for deterministic containment and skin deformation refinement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefineConfig {
+    pub voxel_resolution: usize,
+    pub max_containment_iters: usize,
+    pub min_bone_inside: f64,
+    pub pull_step: f32,
+    pub max_skin_iters: usize,
+    pub max_stretch: f64,
+    pub pose_angle: f32,
+    pub smooth_strength: f32,
+    pub max_influences: usize,
+    pub clean_threshold: f32,
+}
+
+impl Default for RefineConfig {
+    fn default() -> Self {
+        Self {
+            voxel_resolution: 48,
+            max_containment_iters: 8,
+            min_bone_inside: 0.95,
+            pull_step: 0.5,
+            max_skin_iters: 12,
+            max_stretch: 1.35,
+            pose_angle: std::f32::consts::FRAC_PI_4,
+            smooth_strength: 0.5,
+            max_influences: 4,
+            clean_threshold: 0.01,
+        }
+    }
+}
+
+/// Before/after quantitative report produced by [`refine_rig`].
+#[derive(Debug, Clone)]
+pub struct RefineReport {
+    pub containment_before: ContainmentReport,
+    pub containment_after: ContainmentReport,
+    pub containment_iterations: usize,
+    pub worst_stretch_before: Option<f64>,
+    pub worst_stretch_after: Option<f64>,
+    pub active_support_before: Option<ActiveSupport>,
+    pub active_support_after: Option<ActiveSupport>,
+    pub skin_iterations: usize,
+    pub bones: Vec<MetricBone>,
+    pub weights: Option<Vec<VertexWeights>>,
+}
+
+impl RefineReport {
+    pub fn to_json(&self) -> Json {
+        let v3 = |p: Vec3| {
+            Json::Arr(vec![
+                num(f64::from(p.x)),
+                num(f64::from(p.y)),
+                num(f64::from(p.z)),
+            ])
+        };
+        let bones_json = Json::Arr(
+            self.bones
+                .iter()
+                .map(|b| {
+                    obj(vec![
+                        ("name", Json::s(&b.name)),
+                        (
+                            "parent",
+                            b.parent.as_deref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("head", v3(b.head)),
+                        ("tail", v3(b.tail)),
+                    ])
+                })
+                .collect(),
+        );
+        let mut fields = vec![
+            ("containment_before", self.containment_before.to_json()),
+            ("containment_after", self.containment_after.to_json()),
+            (
+                "containment_iterations",
+                num(self.containment_iterations as f64),
+            ),
+            (
+                "worst_stretch_before",
+                self.worst_stretch_before.map(num).unwrap_or(Json::Null),
+            ),
+            (
+                "worst_stretch_after",
+                self.worst_stretch_after.map(num).unwrap_or(Json::Null),
+            ),
+            (
+                "active_support_before",
+                self.active_support_before
+                    .as_ref()
+                    .map(ActiveSupport::to_json)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "active_support_after",
+                self.active_support_after
+                    .as_ref()
+                    .map(ActiveSupport::to_json)
+                    .unwrap_or(Json::Null),
+            ),
+            ("skin_iterations", num(self.skin_iterations as f64)),
+            ("bones", bones_json),
+        ];
+        if let Some(ws) = &self.weights {
+            fields.push((
+                "weights",
+                Json::Arr(
+                    ws.iter()
+                        .map(|vw| {
+                            Json::Arr(
+                                vw.iter()
+                                    .map(|(bn, w)| {
+                                        Json::Arr(vec![Json::s(bn), num(f64::from(*w))])
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        obj(fields)
+    }
+}
+
+fn nearest_point_in_slice(p: Vec3, candidates: &[Vec3]) -> Option<Vec3> {
+    candidates
+        .iter()
+        .copied()
+        .min_by(|a, b| (*a - p).length_squared().total_cmp(&(*b - p).length_squared()))
+}
+
+fn valid_bone_lengths(bones: &[MetricBone], min_lengths: &[f32]) -> bool {
+    bones
+        .iter()
+        .zip(min_lengths)
+        .all(|(b, &min_l)| (b.tail - b.head).length() >= min_l)
+}
+
+/// Iteratively pull bone endpoints/samples that fall outside the solid voxel mesh
+/// toward the nearest interior voxel centroid with damped line search while preserving
+/// parent-child connectivity and non-zero bone lengths.
+pub fn refine_bones_containment(
+    mesh: &MetricMesh,
+    bones: &[MetricBone],
+    cfg: &RefineConfig,
+) -> Result<(Vec<MetricBone>, ContainmentReport, ContainmentReport, usize), String> {
+    if bones.is_empty() {
+        return Err("refine_bones_containment requires at least one bone".into());
+    }
+    if !(0.0..=1.0).contains(&cfg.pull_step) || !cfg.pull_step.is_finite() || cfg.pull_step <= 0.0 {
+        return Err("pull_step must be in (0, 1]".into());
+    }
+    let grid = voxelize_solid(&mesh.positions, &mesh.triangles, cfg.voxel_resolution)?;
+    let clearance = grid.interior_clearance();
+    // Prefer strictly interior voxels (clearance >= 1.5 cells) so pulled joints sit solidly inside.
+    let mut interior_pts: Vec<Vec3> = Vec::new();
+    let mut solid_pts: Vec<Vec3> = Vec::new();
+    for (idx, &is_solid) in grid.solid.iter().enumerate() {
+        if !is_solid {
+            continue;
+        }
+        let [x, y, z] = grid.coords_of(idx);
+        let c = grid.cell_center(x, y, z);
+        solid_pts.push(c);
+        if clearance[idx] >= grid.cell * 1.5 {
+            interior_pts.push(c);
+        }
+    }
+    let targets = if interior_pts.is_empty() {
+        &solid_pts
+    } else {
+        &interior_pts
+    };
+    if targets.is_empty() {
+        return Err("mesh produced no solid voxels for containment refinement".into());
+    }
+
+    let before = bone_containment(&grid, cfg.voxel_resolution, bones);
+    let mut current = bones.to_vec();
+    let mut cur_report = before.clone();
+    let min_lengths: Vec<f32> = bones
+        .iter()
+        .map(|b| ((b.tail - b.head).length() * 0.2).max(crate::mathx::MIN_BONE_LENGTH * 2.0))
+        .collect();
+
+    // Record initially connected parent.tail == child.head pairs so we move them together.
+    let name_to_idx: HashMap<&str, usize> = bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.as_str(), i))
+        .collect();
+    let mut connected_children: Vec<Vec<usize>> = vec![Vec::new(); bones.len()];
+    let mut head_connected_to_parent: Vec<Option<usize>> = vec![None; bones.len()];
+    for (i, b) in bones.iter().enumerate() {
+        if let Some(p) = b.parent.as_deref() {
+            if let Some(&pi) = name_to_idx.get(p) {
+                if (bones[pi].tail - b.head).length() <= 1e-3 {
+                    connected_children[pi].push(i);
+                    head_connected_to_parent[i] = Some(pi);
+                }
+            }
+        }
+    }
+
+    let mut iters = 0usize;
+    let steps = [cfg.pull_step, cfg.pull_step * 0.5, cfg.pull_step * 0.25];
+    for _ in 0..cfg.max_containment_iters {
+        if cur_report.min_inside >= cfg.min_bone_inside {
+            break;
+        }
+        let mut improved_any = false;
+        for i in 0..current.len() {
+            if cur_report.bones[i].inside_fraction >= cfg.min_bone_inside {
+                continue;
+            }
+            // Pull head if independent (not locked to a parent tail) and outside mesh.
+            if head_connected_to_parent[i].is_none() && !grid.contains(current[i].head) {
+                if let Some(tgt) = nearest_point_in_slice(current[i].head, targets) {
+                    let orig = current[i].head;
+                    for &alpha in &steps {
+                        let mut cand = current.clone();
+                        cand[i].head = orig.lerp(tgt, alpha);
+                        if !valid_bone_lengths(&cand, &min_lengths) {
+                            continue;
+                        }
+                        let rep = bone_containment(&grid, cfg.voxel_resolution, &cand);
+                        let better = rep.mean_inside > cur_report.mean_inside + 1e-9
+                            || (rep.mean_inside + 1e-9 >= cur_report.mean_inside
+                                && rep.min_inside > cur_report.min_inside + 1e-9)
+                            || (rep.mean_inside + 1e-9 >= cur_report.mean_inside
+                                && (cand[i].head - tgt).length() < (orig - tgt).length()
+                                && !grid.contains(orig));
+                        if better {
+                            current = cand;
+                            cur_report = rep;
+                            improved_any = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Pull tail (together with any connected child heads) if outside mesh or bone has outside midpoints.
+            let tail_outside = !grid.contains(current[i].tail);
+            let bad_sample_target = if tail_outside {
+                nearest_point_in_slice(current[i].tail, targets)
+            } else {
+                // Find the first outside midpoint sample and pull the tail toward its interior target.
+                (0..BONE_SAMPLES)
+                    .map(|k| current[i].head.lerp(current[i].tail, (k as f32 + 0.5) / BONE_SAMPLES as f32))
+                    .find(|p| !grid.contains(*p))
+                    .and_then(|p| nearest_point_in_slice(p, targets))
+            };
+            if let Some(tgt) = bad_sample_target {
+                let orig = current[i].tail;
+                for &alpha in &steps {
+                    let mut cand = current.clone();
+                    let moved = orig.lerp(tgt, alpha);
+                    cand[i].tail = moved;
+                    for &ci in &connected_children[i] {
+                        cand[ci].head = moved;
+                    }
+                    if !valid_bone_lengths(&cand, &min_lengths) {
+                        continue;
+                    }
+                    let rep = bone_containment(&grid, cfg.voxel_resolution, &cand);
+                    let better = rep.mean_inside > cur_report.mean_inside + 1e-9
+                        || (rep.mean_inside + 1e-9 >= cur_report.mean_inside
+                            && rep.min_inside > cur_report.min_inside + 1e-9)
+                        || (tail_outside
+                            && rep.mean_inside + 1e-9 >= cur_report.mean_inside
+                            && (moved - tgt).length() < (orig - tgt).length());
+                    if better {
+                        current = cand;
+                        cur_report = rep;
+                        improved_any = true;
+                        break;
+                    }
+                }
+            }
+        }
+        iters += 1;
+        if !improved_any {
+            break;
+        }
+    }
+
+    Ok((current, before, cur_report, iters))
+}
+
+fn evaluate_hot_edges(
+    positions: &[Vec3],
+    edges: &[[usize; 2]],
+    weights: &[VertexWeights],
+    bones: &[MetricBone],
+    poses: &[TestPose],
+    max_stretch: f64,
+) -> (Vec<[usize; 2]>, f64) {
+    let mut edge_worst = vec![1.0f64; edges.len()];
+    for pose in poses {
+        let Some(bone) = bones.iter().find(|b| b.name == pose.bone) else {
+            continue;
+        };
+        let posed = pose_positions(positions, weights, bones, bone, pose);
+        for (ei, &[a, b]) in edges.iter().enumerate() {
+            let rest = f64::from((positions[a] - positions[b]).length());
+            if rest <= 1e-9 {
+                continue;
+            }
+            let now = f64::from((posed[a] - posed[b]).length()).max(1e-12);
+            let ratio = (now / rest).max(rest / now);
+            if ratio > edge_worst[ei] {
+                edge_worst[ei] = ratio;
+            }
+        }
+    }
+    let mut hot = Vec::new();
+    let mut excess_sum = 0.0f64;
+    for (ei, &s) in edge_worst.iter().enumerate() {
+        if s > max_stretch {
+            hot.push(edges[ei]);
+            excess_sum += s - max_stretch;
+        }
+    }
+    let mean_excess = if edges.is_empty() {
+        0.0
+    } else {
+        excess_sum / edges.len() as f64
+    };
+    (hot, mean_excess)
+}
+
+fn smooth_vertex_subset(
+    weights: &[VertexWeights],
+    adj: &[Vec<usize>],
+    targets: &HashSet<usize>,
+    strength: f32,
+    clean_threshold: f32,
+    max_influences: usize,
+) -> Vec<VertexWeights> {
+    let mut out = weights.to_vec();
+    let alpha = f64::from(strength.clamp(0.0, 1.0));
+    for &v in targets {
+        if adj[v].is_empty() {
+            continue;
+        }
+        let mut acc: HashMap<&str, f64> = HashMap::new();
+        for (name, w) in &weights[v] {
+            if w.is_finite() && *w > 0.0 {
+                *acc.entry(name.as_str()).or_insert(0.0) += (1.0 - alpha) * f64::from(*w);
+            }
+        }
+        let inv_deg = alpha / adj[v].len() as f64;
+        for &nb in &adj[v] {
+            for (name, w) in &weights[nb] {
+                if w.is_finite() && *w > 0.0 {
+                    *acc.entry(name.as_str()).or_insert(0.0) += inv_deg * f64::from(*w);
+                }
+            }
+        }
+        let mut blended: VertexWeights = acc
+            .into_iter()
+            .map(|(n, val)| (n.to_string(), val as f32))
+            .collect();
+        blended.sort_by(|a, b| a.0.cmp(&b.0));
+        let cleaned = crate::skin::clean(&blended, clean_threshold);
+        let limited = crate::skin::limit_total_continuous(&cleaned, max_influences);
+        out[v] = crate::skin::normalize(&limited);
+    }
+    out
+}
+
+/// Output of [`refine_skin_smoothness`].
+#[derive(Debug, Clone)]
+pub struct SkinRefineResult {
+    pub weights: Vec<VertexWeights>,
+    pub stretch_before: StretchReport,
+    pub stretch_after: StretchReport,
+    pub support_before: ActiveSupport,
+    pub support_after: ActiveSupport,
+    pub iterations: usize,
+}
+
+/// Iteratively smooth skin weights exclusively around high-stretch edges under
+/// [`default_test_poses`], enforcing [`crate::skin::limit_total_continuous`] and
+/// normalization, and accepting each iteration only when stretch improves.
+pub fn refine_skin_smoothness(
+    mesh: &MetricMesh,
+    bones: &[MetricBone],
+    weights: &[VertexWeights],
+    cfg: &RefineConfig,
+) -> Result<SkinRefineResult, String> {
+    if weights.len() != mesh.positions.len() {
+        return Err(format!(
+            "weights ({}) must match positions ({})",
+            weights.len(),
+            mesh.positions.len()
+        ));
+    }
+    if !(1..=32).contains(&cfg.max_influences) {
+        return Err("max_influences must be in 1..=32".into());
+    }
+    if !cfg.max_stretch.is_finite() || cfg.max_stretch < 1.0 {
+        return Err("max_stretch must be finite and >= 1.0".into());
+    }
+    let edges = triangle_edges(&mesh.triangles);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); mesh.positions.len()];
+    for &[a, b] in &edges {
+        adj[a].push(b);
+        adj[b].push(a);
+    }
+    let poses = default_test_poses(bones, cfg.pose_angle);
+    let stretch_before = deformation_stretch(&mesh.positions, &edges, weights, bones, &poses)?;
+    let support_before = active_support(weights, ACTIVE_WEIGHT, cfg.max_influences);
+
+    let mut current: Vec<VertexWeights> = weights
+        .iter()
+        .map(|w| crate::skin::normalize(&crate::skin::limit_total_continuous(w, cfg.max_influences)))
+        .collect();
+    let mut cur_stretch = deformation_stretch(&mesh.positions, &edges, &current, bones, &poses)?;
+    let (_, mut cur_excess) =
+        evaluate_hot_edges(&mesh.positions, &edges, &current, bones, &poses, cfg.max_stretch);
+    let mut iters = 0usize;
+
+    let strengths = [
+        cfg.smooth_strength,
+        cfg.smooth_strength * 0.5,
+        cfg.smooth_strength * 0.25,
+    ];
+
+    for _ in 0..cfg.max_skin_iters {
+        if cur_stretch.max_stretch <= cfg.max_stretch {
+            break;
+        }
+        let (hot_edges, _) =
+            evaluate_hot_edges(&mesh.positions, &edges, &current, bones, &poses, cfg.max_stretch);
+        if hot_edges.is_empty() {
+            break;
+        }
+        let mut hot_verts = HashSet::new();
+        for [a, b] in hot_edges {
+            hot_verts.insert(a);
+            hot_verts.insert(b);
+        }
+        let mut accepted = false;
+        for &s in &strengths {
+            let cand = smooth_vertex_subset(
+                &current,
+                &adj,
+                &hot_verts,
+                s,
+                cfg.clean_threshold,
+                cfg.max_influences,
+            );
+            let cand_stretch = deformation_stretch(&mesh.positions, &edges, &cand, bones, &poses)?;
+            let (_, cand_excess) =
+                evaluate_hot_edges(&mesh.positions, &edges, &cand, bones, &poses, cfg.max_stretch);
+            let improves = cand_stretch.max_stretch < cur_stretch.max_stretch - 1e-6
+                || (cand_stretch.max_stretch <= cur_stretch.max_stretch + 1e-6
+                    && cand_excess < cur_excess - 1e-8);
+            if improves {
+                current = cand;
+                cur_stretch = cand_stretch;
+                cur_excess = cand_excess;
+                accepted = true;
+                break;
+            }
+        }
+        iters += 1;
+        if !accepted {
+            break;
+        }
+    }
+
+    let support_after = active_support(&current, ACTIVE_WEIGHT, cfg.max_influences);
+    Ok(SkinRefineResult {
+        weights: current,
+        stretch_before,
+        stretch_after: cur_stretch,
+        support_before,
+        support_after,
+        iterations: iters,
+    })
+}
+
+/// Run combined deterministic containment + skin smoothness refinement.
+pub fn refine_rig(
+    mesh: &MetricMesh,
+    bones: &[MetricBone],
+    weights: Option<&[VertexWeights]>,
+    cfg: &RefineConfig,
+) -> Result<RefineReport, String> {
+    let (refined_bones, containment_before, containment_after, containment_iterations) =
+        refine_bones_containment(mesh, bones, cfg)?;
+    let (
+        refined_weights,
+        worst_stretch_before,
+        worst_stretch_after,
+        active_support_before,
+        active_support_after,
+        skin_iterations,
+    ) = match weights {
+        Some(ws) => {
+            let sr = refine_skin_smoothness(mesh, &refined_bones, ws, cfg)?;
+            (
+                Some(sr.weights),
+                Some(sr.stretch_before.max_stretch),
+                Some(sr.stretch_after.max_stretch),
+                Some(sr.support_before),
+                Some(sr.support_after),
+                sr.iterations,
+            )
+        }
+        None => (None, None, None, None, None, 0),
+    };
+    Ok(RefineReport {
+        containment_before,
+        containment_after,
+        containment_iterations,
+        worst_stretch_before,
+        worst_stretch_after,
+        active_support_before,
+        active_support_after,
+        skin_iterations,
+        bones: refined_bones,
+        weights: refined_weights,
+    })
+}
+
+/// JSON adapter for CLI `refine-rig` and MCP `refine_rig`.
+pub fn refine_rig_json(args: &Json) -> Result<Json, String> {
+    if args.as_obj().is_none() {
+        return Err("refine_rig expects a JSON object".into());
+    }
+    let mesh = parse_mesh(args.get("mesh").ok_or("missing 'mesh'")?)?;
+    let bones = if let Some(b) = args.get("bones") {
+        parse_bones(b, "bones")?
+    } else if let Some(rig_v) = args.get("rig") {
+        let rig = crate::rigdef::RigDef::from_json(rig_v)?;
+        crate::audit::metric_bones(&rig)
+    } else if let Some(preset) = args.get("preset").and_then(Json::as_str) {
+        let rig = crate::presets::by_name(preset, "character1")?;
+        crate::audit::metric_bones(&rig)
+    } else {
+        return Err("provide 'bones', 'rig', or 'preset'".into());
+    };
+    let weights = match args.get("weights") {
+        None | Some(Json::Null) => None,
+        Some(w) => Some(parse_weights(w)?),
+    };
+    let mut cfg = RefineConfig::default();
+    if let Some(v) = args.get("voxel_resolution").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (8.0..=256.0).contains(&v) {
+            cfg.voxel_resolution = v as usize;
+        } else {
+            return Err("voxel_resolution must be an integer in 8..=256".into());
+        }
+    }
+    if let Some(v) = args.get("max_containment_iters").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (0.0..=64.0).contains(&v) {
+            cfg.max_containment_iters = v as usize;
+        } else {
+            return Err("max_containment_iters must be an integer in 0..=64".into());
+        }
+    }
+    if let Some(v) = args.get("max_skin_iters").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (0.0..=64.0).contains(&v) {
+            cfg.max_skin_iters = v as usize;
+        } else {
+            return Err("max_skin_iters must be an integer in 0..=64".into());
+        }
+    }
+    if let Some(v) = args.get("max_stretch").and_then(Json::as_f64) {
+        cfg.max_stretch = v;
+    }
+    if let Some(v) = args.get("min_bone_inside").and_then(Json::as_f64) {
+        cfg.min_bone_inside = v;
+    }
+    if let Some(v) = args.get("pull_step").and_then(Json::as_f64) {
+        cfg.pull_step = v as f32;
+    }
+    if let Some(v) = args.get("smooth_strength").and_then(Json::as_f64) {
+        cfg.smooth_strength = v as f32;
+    }
+    if let Some(v) = args.get("pose_angle").and_then(Json::as_f64) {
+        cfg.pose_angle = v as f32;
+    }
+    if let Some(v) = args.get("max_influences").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (1.0..=32.0).contains(&v) {
+            cfg.max_influences = v as usize;
+        } else {
+            return Err("max_influences must be an integer in 1..=32".into());
+        }
+    }
+    let report = refine_rig(&mesh, &bones, weights.as_deref(), &cfg)?;
+    Ok(report.to_json())
+}
+
+// ---------------------------------------------------------------------------
 // small helpers
 // ---------------------------------------------------------------------------
 
@@ -1265,5 +1962,99 @@ mod tests {
         );
         let bad = crate::json::parse(r#"{"thresholds": {"voxel_resolution": 3}}"#).unwrap();
         assert!(evaluate_skinning_json(&bad).is_err());
+    }
+
+    #[test]
+    fn refine_bones_containment_pulls_outside_joint_inside_mesh() {
+        let mesh = box_mesh(Vec3::new(-0.4, -0.4, 0.0), Vec3::new(0.4, 0.4, 2.0));
+        // Second bone's tail sticks well outside the box (+X = 1.2).
+        let bones = vec![
+            bone("root", None, Vec3::new(0.0, 0.0, 0.2), Vec3::new(0.0, 0.0, 1.0)),
+            bone("tip", Some("root"), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.2, 0.0, 1.6)),
+        ];
+        let cfg = RefineConfig {
+            voxel_resolution: 24,
+            max_containment_iters: 10,
+            min_bone_inside: 0.95,
+            pull_step: 0.8,
+            ..RefineConfig::default()
+        };
+        let (refined, before, after, iters) = refine_bones_containment(&mesh, &bones, &cfg).unwrap();
+        assert!(iters > 0);
+        assert!(
+            after.mean_inside > before.mean_inside + 0.1,
+            "before={} after={}",
+            before.mean_inside,
+            after.mean_inside
+        );
+        // Connectivity preserved: root.tail == tip.head
+        assert!((refined[0].tail - refined[1].head).length() < 1e-5);
+        assert!(refined[1].tail.x < bones[1].tail.x);
+    }
+
+    #[test]
+    fn refine_skin_smoothness_reduces_hard_seam_stretch() {
+        // Vertical tube from z = 0..2 with 9 rings, bent at z = 1.0.
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let rings = 8usize;
+        let segs = 8usize;
+        let radius = 0.25f32;
+        for r in 0..=rings {
+            let z = 2.0 * r as f32 / rings as f32;
+            for s in 0..segs {
+                let a = std::f32::consts::TAU * s as f32 / segs as f32;
+                positions.push(Vec3::new(radius * a.cos(), radius * a.sin(), z));
+            }
+        }
+        for r in 0..rings {
+            for s in 0..segs {
+                let s1 = (s + 1) % segs;
+                let a = r * segs + s;
+                let b = r * segs + s1;
+                let c = (r + 1) * segs + s1;
+                let d = (r + 1) * segs + s;
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+        }
+        let mesh = MetricMesh {
+            positions,
+            triangles,
+        };
+        let bones = vec![
+            bone("lower", None, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            bone("upper", Some("lower"), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 2.0)),
+        ];
+        // Deliberately hard binary seam right at z = 1.0 -> causes high edge stretch on bend!
+        let weights: Vec<VertexWeights> = mesh
+            .positions
+            .iter()
+            .map(|p| {
+                if p.z < 1.0 {
+                    vec![("lower".to_string(), 1.0)]
+                } else {
+                    vec![("upper".to_string(), 1.0)]
+                }
+            })
+            .collect();
+        let cfg = RefineConfig {
+            max_skin_iters: 12,
+            max_stretch: 1.05,
+            pose_angle: std::f32::consts::FRAC_PI_2,
+            smooth_strength: 0.6,
+            ..RefineConfig::default()
+        };
+        let res = refine_skin_smoothness(&mesh, &bones, &weights, &cfg).unwrap();
+        assert!(res.iterations > 0);
+        assert!(
+            res.stretch_after.max_stretch < res.stretch_before.max_stretch,
+            "before={} after={}",
+            res.stretch_before.max_stretch,
+            res.stretch_after.max_stretch
+        );
+        assert_eq!(res.weights.len(), mesh.positions.len());
+        assert_eq!(res.support_after.uncovered.len(), 0);
+        assert_eq!(res.support_after.over_limit.len(), 0);
     }
 }

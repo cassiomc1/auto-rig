@@ -679,6 +679,103 @@ pub fn bird(name: &str) -> RigDef {
     rig
 }
 
+/// Lightweight 2D planar stickman / cutout preset (14 bones in the XZ plane, y = 0).
+///
+/// Bones strictly satisfy the topological invariant `parent_index < bone_index` so
+/// single-pass forward kinematics and 2D linear blend skinning work without sorting.
+pub fn stickman_2d(name: &str) -> RigDef {
+    let mut b = Builder::new();
+    // Spine and head chain (indices 0..=5).
+    b.add(
+        "root_ref.x",
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 0.08),
+        None,
+        "spine",
+    );
+    b.add(
+        "pelvis_ref.x",
+        v(0.0, 0.0, 0.90),
+        v(0.0, 0.0, 1.02),
+        Some("root_ref.x"),
+        "spine",
+    );
+    b.add(
+        "spine_ref.x",
+        v(0.0, 0.0, 1.02),
+        v(0.0, 0.0, 1.24),
+        Some("pelvis_ref.x"),
+        "spine",
+    );
+    b.add(
+        "chest_ref.x",
+        v(0.0, 0.0, 1.24),
+        v(0.0, 0.0, 1.44),
+        Some("spine_ref.x"),
+        "spine",
+    );
+    b.add(
+        "neck_ref.x",
+        v(0.0, 0.0, 1.44),
+        v(0.0, 0.0, 1.54),
+        Some("chest_ref.x"),
+        "head",
+    );
+    b.add(
+        "head_ref.x",
+        v(0.0, 0.0, 1.54),
+        v(0.0, 0.0, 1.78),
+        Some("neck_ref.x"),
+        "head",
+    );
+
+    // Planar arms in XZ (y = 0, indices 6..=9).
+    b.add_pair(
+        "arm_u_ref.l",
+        v(0.16, 0.0, 1.40),
+        v(0.42, 0.0, 1.38),
+        Some("chest_ref.x"),
+        "arm",
+    );
+    b.add_pair(
+        "arm_l_ref.l",
+        v(0.42, 0.0, 1.38),
+        v(0.68, 0.0, 1.34),
+        Some("arm_u_ref.l"),
+        "arm",
+    );
+
+    // Planar legs in XZ (y = 0, indices 10..=13).
+    b.add_pair(
+        "leg_u_ref.l",
+        v(0.10, 0.0, 0.90),
+        v(0.12, 0.0, 0.48),
+        Some("pelvis_ref.x"),
+        "leg",
+    );
+    b.add_pair(
+        "leg_l_ref.l",
+        v(0.12, 0.0, 0.48),
+        v(0.12, 0.0, 0.02),
+        Some("leg_u_ref.l"),
+        "leg",
+    );
+
+    let mut rig = RigDef::new(name, "stickman_2d");
+    rig.bones = b.bones;
+    rig.facial.enabled = false;
+    rig.facial.features.clear();
+    rig.limbs = vec![
+        limb("Spine", "spine", 3),
+        limb("Head", "head", 1),
+        limb("Arm L", "arm", 1),
+        limb("Arm R", "arm", 1),
+        limb("Leg L", "leg", 1),
+        limb("Leg R", "leg", 1),
+    ];
+    rig
+}
+
 /// Empty preset: only `root_ref.x` (plus host-side `c_pos`/`c_traj`).
 pub fn empty(name: &str) -> RigDef {
     let mut rig = RigDef::new(name, "empty");
@@ -699,14 +796,15 @@ pub fn by_name(preset: &str, name: &str) -> Result<RigDef, String> {
         "dog" => Ok(dog(name)),
         "horse" => Ok(horse(name)),
         "bird" => Ok(bird(name)),
+        "stickman_2d" => Ok(stickman_2d(name)),
         "empty" => Ok(empty(name)),
         other => Err(format!(
-            "unknown preset '{other}' (expected human|dog|horse|bird|empty)"
+            "unknown preset '{other}' (expected human|dog|horse|bird|stickman_2d|empty)"
         )),
     }
 }
 
-pub const PRESET_NAMES: [&str; 5] = ["human", "dog", "horse", "bird", "empty"];
+pub const PRESET_NAMES: [&str; 6] = ["human", "dog", "horse", "bird", "stickman_2d", "empty"];
 
 #[cfg(test)]
 mod tests {
@@ -772,7 +870,33 @@ mod tests {
         assert_eq!(dog("t").bones.len(), 34);
         assert_eq!(horse("t").bones.len(), 36);
         assert_eq!(bird("t").bones.len(), 34);
+        assert_eq!(stickman_2d("t").bones.len(), 14);
         assert_eq!(empty("t").bones.len(), 1);
+    }
+
+    #[test]
+    fn stickman_2d_is_planar_and_topologically_ordered() {
+        let rig = stickman_2d("hero2d");
+        assert!(rig.validate().is_empty(), "{:?}", rig.validate());
+        assert!(rig.is_topologically_ordered());
+        for b in &rig.bones {
+            assert_eq!(b.head.y, 0.0, "{} head not in XZ plane", b.name);
+            assert_eq!(b.tail.y, 0.0, "{} tail not in XZ plane", b.name);
+        }
+        let deform = crate::skeleton::derive_deform_bones(&rig);
+        assert_eq!(deform.len(), 14);
+        let idx: std::collections::HashMap<&str, usize> = deform
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+        for (i, b) in deform.iter().enumerate() {
+            if let Some(p) = &b.parent {
+                assert!(idx[p.as_str()] < i, "deform bone {} violates parent < idx", b.name);
+            }
+        }
+        let report = crate::audit::audit_rig(&rig, None);
+        assert_eq!(report.score, 100, "{:?}", report.gates);
     }
 
     #[test]

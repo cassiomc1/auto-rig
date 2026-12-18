@@ -513,6 +513,472 @@ pub fn simulate_spring_chain_json(args: &Json) -> Result<Json, String> {
     ]))
 }
 
+// ---------------------------------------------------------------------------
+// Secondary Spring-Chain Detection (VRoid / VRM / Mixamo / ARP / Generic)
+// ---------------------------------------------------------------------------
+
+/// Secondary physics chain category with tailored default Verlet parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpringCategory {
+    Hair,
+    Skirt,
+    Cape,
+    Tail,
+    Ear,
+    Ribbon,
+    Breast,
+    Coat,
+}
+
+impl SpringCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hair => "hair",
+            Self::Skirt => "skirt",
+            Self::Cape => "cape",
+            Self::Tail => "tail",
+            Self::Ear => "ear",
+            Self::Ribbon => "ribbon",
+            Self::Breast => "breast",
+            Self::Coat => "coat",
+        }
+    }
+
+    /// Recommended physical defaults `(stiffness, damping, gravity, node_radius)` for this category.
+    pub fn default_physics(self) -> SpringPhysicsDefaults {
+        match self {
+            Self::Hair => SpringPhysicsDefaults {
+                stiffness: 0.18,
+                damping: 0.14,
+                gravity: Vec3::new(0.0, 0.0, -9.81),
+                node_radius: 0.025,
+            },
+            Self::Skirt => SpringPhysicsDefaults {
+                stiffness: 0.28,
+                damping: 0.18,
+                gravity: Vec3::new(0.0, 0.0, -9.81),
+                node_radius: 0.04,
+            },
+            Self::Cape => SpringPhysicsDefaults {
+                stiffness: 0.12,
+                damping: 0.10,
+                gravity: Vec3::new(0.0, 0.0, -9.81),
+                node_radius: 0.035,
+            },
+            Self::Tail => SpringPhysicsDefaults {
+                stiffness: 0.32,
+                damping: 0.15,
+                gravity: Vec3::new(0.0, 0.0, -6.5),
+                node_radius: 0.03,
+            },
+            Self::Ear => SpringPhysicsDefaults {
+                stiffness: 0.40,
+                damping: 0.20,
+                gravity: Vec3::new(0.0, 0.0, -5.0),
+                node_radius: 0.02,
+            },
+            Self::Ribbon => SpringPhysicsDefaults {
+                stiffness: 0.10,
+                damping: 0.08,
+                gravity: Vec3::new(0.0, 0.0, -8.0),
+                node_radius: 0.015,
+            },
+            Self::Breast => SpringPhysicsDefaults {
+                stiffness: 0.55,
+                damping: 0.28,
+                gravity: Vec3::new(0.0, 0.0, -4.5),
+                node_radius: 0.045,
+            },
+            Self::Coat => SpringPhysicsDefaults {
+                stiffness: 0.24,
+                damping: 0.16,
+                gravity: Vec3::new(0.0, 0.0, -9.81),
+                node_radius: 0.035,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringPhysicsDefaults {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub gravity: Vec3,
+    pub node_radius: f32,
+}
+
+/// Minimal bone descriptor for part classification and spring-chain detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpringBoneInput {
+    pub name: String,
+    pub parent: Option<String>,
+}
+
+/// One detected root-to-tip secondary spring-bone chain with category physics defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedSpringChain {
+    pub name: String,
+    pub category: SpringCategory,
+    pub side: String,
+    pub anchor_parent: Option<String>,
+    pub bones: Vec<String>,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub gravity: Vec3,
+    pub node_radius: f32,
+}
+
+impl DetectedSpringChain {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("name".into(), Json::s(&self.name)),
+            ("category".into(), Json::s(self.category.as_str())),
+            ("side".into(), Json::s(&self.side)),
+            (
+                "anchor_parent".into(),
+                self.anchor_parent
+                    .as_deref()
+                    .map(Json::s)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "bones".into(),
+                Json::Arr(self.bones.iter().map(|b| Json::s(b)).collect()),
+            ),
+            ("bone_count".into(), Json::num(self.bones.len() as f64)),
+            ("stiffness".into(), Json::num(f64::from(self.stiffness))),
+            ("damping".into(), Json::num(f64::from(self.damping))),
+            (
+                "gravity".into(),
+                Json::Arr(vec![
+                    Json::num(f64::from(self.gravity.x)),
+                    Json::num(f64::from(self.gravity.y)),
+                    Json::num(f64::from(self.gravity.z)),
+                ]),
+            ),
+            ("node_radius".into(), Json::num(f64::from(self.node_radius))),
+        ])
+    }
+}
+
+/// Classify a bone name into a secondary [`SpringCategory`], or `None` for primary rigid skeleton bones.
+pub fn classify_spring_category(bone_name: &str) -> Option<SpringCategory> {
+    let lower = bone_name.to_ascii_lowercase();
+    let local = lower.rsplit(':').next().unwrap_or(&lower);
+    if [
+        "hair", "bang", "ponytail", "ahoge", "braid", "twin", "sidehair", "backhair", "fronthair",
+    ]
+    .iter()
+    .any(|k| local.contains(k))
+    {
+        return Some(SpringCategory::Hair);
+    }
+    if ["skirt", "dress", "kilt"].iter().any(|k| local.contains(k)) {
+        return Some(SpringCategory::Skirt);
+    }
+    if ["cape", "cloak", "mantle", "scarf"].iter().any(|k| local.contains(k)) {
+        return Some(SpringCategory::Cape);
+    }
+    if local.contains("tail") {
+        return Some(SpringCategory::Tail);
+    }
+    if ["ribbon", "tassel", "necktie", "bow_tie", "tie_"]
+        .iter()
+        .any(|k| local.contains(k))
+        || local.ends_with("_tie")
+        || local == "tie"
+    {
+        return Some(SpringCategory::Ribbon);
+    }
+    if ["breast", "bust", "boob", "oppai", "chest_sec"]
+        .iter()
+        .any(|k| local.contains(k))
+    {
+        return Some(SpringCategory::Breast);
+    }
+    if ["coat", "jacket", "robe", "sleeve_flap", "trench"]
+        .iter()
+        .any(|k| local.contains(k))
+    {
+        return Some(SpringCategory::Coat);
+    }
+    // Check `ear` after excluding `forearm`, `heart`, `bear`, `gear`, `wear`.
+    let ear_false_positive = ["forearm", "heart", "gear", "wear", "bear", "shear"]
+        .iter()
+        .any(|k| local.contains(k));
+    if !ear_false_positive
+        && (local.starts_with("ear")
+            || local.contains("_ear")
+            || local.contains(".ear")
+            || local.contains("cat_ear")
+            || local.contains("kemono_ear"))
+    {
+        return Some(SpringCategory::Ear);
+    }
+    // Fallback for VRoid `J_Sec_*` bones with custom names.
+    if local.starts_with("j_sec_") {
+        return Some(SpringCategory::Ribbon);
+    }
+    None
+}
+
+fn split_numeric_suffix(name: &str) -> (String, u32) {
+    let (base, side) = crate::naming::split_side(name);
+    let trimmed = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &base[trimmed.len()..];
+    let num = digits.parse::<u32>().unwrap_or(0);
+    let stem = trimmed.trim_end_matches(['_', '-', '.']);
+    (format!("{stem}{side}"), num)
+}
+
+fn build_chain_record(
+    category: SpringCategory,
+    anchor_parent: Option<String>,
+    bones: Vec<String>,
+) -> DetectedSpringChain {
+    let phys = category.default_physics();
+    let root_name = bones.first().cloned().unwrap_or_else(|| category.as_str().into());
+    let side = crate::naming::infer_side(&root_name).to_string();
+    DetectedSpringChain {
+        name: crate::naming::sanitize_name(&root_name).to_ascii_lowercase(),
+        category,
+        side,
+        anchor_parent,
+        bones,
+        stiffness: phys.stiffness,
+        damping: phys.damping,
+        gravity: phys.gravity,
+        node_radius: phys.node_radius,
+    }
+}
+
+/// Automatically detect VRoid, VRM, Mixamo, ARP, and generic secondary spring-bone chains
+/// (`hair`, `skirt`, `cape`, `tail`, `ear`, `ribbon`, `breast`, `coat`), grouped in strict
+/// root-to-tip order with per-category physics defaults.
+pub fn detect_secondary_spring_chains(bones: &[SpringBoneInput]) -> Vec<DetectedSpringChain> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let mut sec_cat: HashMap<&str, SpringCategory> = HashMap::new();
+    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut has_any_parent = false;
+    for b in bones {
+        parent_of.insert(b.name.as_str(), b.parent.as_deref());
+        if b.parent.is_some() {
+            has_any_parent = true;
+        }
+        if let Some(cat) = classify_spring_category(&b.name) {
+            sec_cat.insert(b.name.as_str(), cat);
+        }
+    }
+    if sec_cat.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chains: Vec<DetectedSpringChain> = Vec::new();
+
+    if has_any_parent {
+        // Hierarchy-based grouping: walk root->tip and split branches into individual chains.
+        let mut sec_children: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut roots: Vec<&str> = Vec::new();
+        for b in bones {
+            if !sec_cat.contains_key(b.name.as_str()) {
+                continue;
+            }
+            match b.parent.as_deref() {
+                Some(p) if sec_cat.contains_key(p) => {
+                    sec_children.entry(p).or_default().push(b.name.as_str());
+                }
+                _ => roots.push(b.name.as_str()),
+            }
+        }
+        for list in sec_children.values_mut() {
+            list.sort_unstable();
+        }
+        roots.sort_unstable();
+
+        let mut visited: HashSet<&str> = HashSet::new();
+        for root in roots {
+            if !visited.insert(root) {
+                continue;
+            }
+            let cat = sec_cat[root];
+            let anchor = parent_of.get(root).and_then(|p| *p).map(ToString::to_string);
+            // Traverse down; if a node branches, keep the first child on this chain and start
+            // new chains for sibling branches anchored at the branch point.
+            let mut work: Vec<(Option<String>, Vec<String>, &str)> =
+                vec![(anchor, vec![root.to_string()], root)];
+            while let Some((anc, mut path, mut cur)) = work.pop() {
+                loop {
+                    let nexts: Vec<&str> = sec_children
+                        .get(cur)
+                        .map(|v| {
+                            v.iter()
+                                .copied()
+                                .filter(|c| !visited.contains(c))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if nexts.is_empty() {
+                        break;
+                    }
+                    let first = nexts[0];
+                    for &branch in nexts.iter().skip(1) {
+                        if visited.insert(branch) {
+                            work.push((Some(cur.to_string()), vec![branch.to_string()], branch));
+                        }
+                    }
+                    if visited.insert(first) {
+                        path.push(first.to_string());
+                        cur = first;
+                    } else {
+                        break;
+                    }
+                }
+                chains.push(build_chain_record(cat, anc, path));
+            }
+        }
+    } else {
+        // Flat bone-name list without parents: group by (category, stem) and order by numeric suffix.
+        let mut groups: BTreeMap<(SpringCategory, String), Vec<(u32, String)>> = BTreeMap::new();
+        for b in bones {
+            if let Some(&cat) = sec_cat.get(b.name.as_str()) {
+                let (stem, num) = split_numeric_suffix(&b.name);
+                groups
+                    .entry((cat, stem))
+                    .or_default()
+                    .push((num, b.name.clone()));
+            }
+        }
+        for ((cat, _), mut items) in groups {
+            items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let names: Vec<String> = items.into_iter().map(|(_, n)| n).collect();
+            chains.push(build_chain_record(cat, None, names));
+        }
+    }
+
+    chains.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    chains
+}
+
+/// Convenience helper: detect secondary spring chains directly from a `RigDef`'s deform bones.
+pub fn detect_secondary_spring_chains_from_rig(
+    rig: &crate::rigdef::RigDef,
+) -> Vec<DetectedSpringChain> {
+    let inputs: Vec<SpringBoneInput> = crate::skeleton::derive_deform_bones(rig)
+        .into_iter()
+        .map(|b| SpringBoneInput {
+            name: b.name,
+            parent: b.parent,
+        })
+        .collect();
+    detect_secondary_spring_chains(&inputs)
+}
+
+/// Parse bone descriptors from `bones` (`["name", ...]` or `[{name, parent?}, ...]`), `rig`, or `preset`.
+pub fn parse_spring_bone_inputs(args: &Json) -> Result<Vec<SpringBoneInput>, String> {
+    if let Some(bones_v) = args.get("bones") {
+        let arr = bones_v
+            .as_arr()
+            .ok_or("bones must be an array of bone names or {name, parent?} objects")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            if let Some(s) = item.as_str() {
+                out.push(SpringBoneInput {
+                    name: s.to_string(),
+                    parent: None,
+                });
+            } else if item.as_obj().is_some() {
+                let name = item
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| format!("bones[{i}].name must be a string"))?
+                    .to_string();
+                let parent = item
+                    .get("parent")
+                    .and_then(Json::as_str)
+                    .map(ToString::to_string);
+                out.push(SpringBoneInput { name, parent });
+            } else {
+                return Err(format!("bones[{i}] must be a string or {{name, parent?}}"));
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(rig_v) = args.get("rig") {
+        let rig = crate::rigdef::RigDef::from_json(rig_v)?;
+        return Ok(crate::skeleton::derive_deform_bones(&rig)
+            .into_iter()
+            .map(|b| SpringBoneInput {
+                name: b.name,
+                parent: b.parent,
+            })
+            .collect());
+    }
+    if let Some(preset) = args.get("preset").and_then(Json::as_str) {
+        let rig = crate::presets::by_name(preset, "character1")?;
+        return Ok(crate::skeleton::derive_deform_bones(&rig)
+            .into_iter()
+            .map(|b| SpringBoneInput {
+                name: b.name,
+                parent: b.parent,
+            })
+            .collect());
+    }
+    if let Some(arr) = args.as_arr() {
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            if let Some(s) = item.as_str() {
+                out.push(SpringBoneInput {
+                    name: s.to_string(),
+                    parent: None,
+                });
+            } else if item.as_obj().is_some() {
+                let name = item
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| format!("bones[{i}].name must be a string"))?
+                    .to_string();
+                let parent = item
+                    .get("parent")
+                    .and_then(Json::as_str)
+                    .map(ToString::to_string);
+                out.push(SpringBoneInput { name, parent });
+            } else {
+                return Err(format!("item[{i}] must be a string or {{name, parent?}}"));
+            }
+        }
+        return Ok(out);
+    }
+    Err("provide 'bones', 'rig', or 'preset'".into())
+}
+
+/// JSON adapter for CLI `detect-springs` and MCP `detect_spring_chains`.
+pub fn detect_spring_chains_json(args: &Json) -> Result<Json, String> {
+    let inputs = parse_spring_bone_inputs(args)?;
+    let chains = detect_secondary_spring_chains(&inputs);
+    let mut by_category: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for c in &chains {
+        *by_category.entry(c.category.as_str()).or_insert(0) += 1;
+    }
+    Ok(Json::obj(vec![
+        ("bone_count".into(), Json::num(inputs.len() as f64)),
+        ("chain_count".into(), Json::num(chains.len() as f64)),
+        (
+            "by_category".into(),
+            Json::obj(
+                by_category
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Json::num(v as f64)))
+                    .collect(),
+            ),
+        ),
+        (
+            "chains".into(),
+            Json::Arr(chains.iter().map(DetectedSpringChain::to_json).collect()),
+        ),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +1004,37 @@ mod tests {
             simulate_spring_chain(&offsets[0], &root, s.stiffness, s.damping, s.gravity, s.dt);
         assert_eq!(ext.frames, base);
         assert_eq!(ext.contacts, 0);
+    }
+
+    #[test]
+    fn detects_vroid_and_arp_secondary_spring_chains_root_to_tip() {
+        let bones = vec![
+            SpringBoneInput { name: "J_Bip_C_Hips".into(), parent: None },
+            SpringBoneInput { name: "J_Bip_C_Head".into(), parent: Some("J_Bip_C_Hips".into()) },
+            SpringBoneInput { name: "J_Sec_Hair1_01".into(), parent: Some("J_Bip_C_Head".into()) },
+            SpringBoneInput { name: "J_Sec_Hair1_02".into(), parent: Some("J_Sec_Hair1_01".into()) },
+            SpringBoneInput { name: "J_Sec_Hair1_03".into(), parent: Some("J_Sec_Hair1_02".into()) },
+            SpringBoneInput { name: "J_Sec_L_SkirtBack_01".into(), parent: Some("J_Bip_C_Hips".into()) },
+            SpringBoneInput { name: "J_Sec_L_SkirtBack_02".into(), parent: Some("J_Sec_L_SkirtBack_01".into()) },
+            SpringBoneInput { name: "J_Sec_R_Bust1".into(), parent: Some("J_Bip_C_Hips".into()) },
+            SpringBoneInput { name: "Cape_01".into(), parent: Some("J_Bip_C_Hips".into()) },
+            SpringBoneInput { name: "Cape_02".into(), parent: Some("Cape_01".into()) },
+        ];
+        let chains = detect_secondary_spring_chains(&bones);
+        assert_eq!(chains.len(), 4, "{chains:?}");
+        let hair = chains.iter().find(|c| c.category == SpringCategory::Hair).unwrap();
+        assert_eq!(hair.anchor_parent.as_deref(), Some("J_Bip_C_Head"));
+        assert_eq!(hair.bones, vec!["J_Sec_Hair1_01", "J_Sec_Hair1_02", "J_Sec_Hair1_03"]);
+        let skirt = chains.iter().find(|c| c.category == SpringCategory::Skirt).unwrap();
+        assert_eq!(skirt.side, "l");
+        assert_eq!(skirt.bones, vec!["J_Sec_L_SkirtBack_01", "J_Sec_L_SkirtBack_02"]);
+        let bust = chains.iter().find(|c| c.category == SpringCategory::Breast).unwrap();
+        assert!(bust.stiffness > hair.stiffness);
+
+        // ARP dog preset has tail + ears.
+        let dog_chains = detect_secondary_spring_chains_from_rig(&crate::presets::dog("rex"));
+        assert!(dog_chains.iter().any(|c| c.category == SpringCategory::Tail && c.bones.len() == 4));
+        assert!(dog_chains.iter().filter(|c| c.category == SpringCategory::Ear).count() == 2);
     }
 
     #[test]

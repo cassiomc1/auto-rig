@@ -73,6 +73,18 @@ pub fn write_skeleton(
     actions: &[ActionRange],
     out: &str,
 ) -> Result<SkeletonExport, String> {
+    write_skeleton_with_foot_plants(rig, profile, actions, &[], out)
+}
+
+/// Write a skeleton GLB and its sidecar manifest including optional `foot_plants`
+/// contact timestamps for footstep SFX synchronization in Lampiao / Imaginai.
+pub fn write_skeleton_with_foot_plants(
+    rig: &RigDef,
+    profile: &ExportProfile,
+    actions: &[ActionRange],
+    foot_plants: &[crate::kinematics::FootPlant],
+    out: &str,
+) -> Result<SkeletonExport, String> {
     let errors = rig.validate();
     if !errors.is_empty() {
         return Err(format!("rig invalid: {}", errors.join("; ")));
@@ -110,7 +122,7 @@ pub fn write_skeleton(
         return Err("skeleton export needs at least one deform bone".into());
     }
     let glb = encode_skeleton(rig, profile, &bones);
-    let manifest = manifest_for_bones(rig, profile, actions, file, &bones);
+    let manifest = manifest_for_bones(rig, profile, actions, foot_plants, file, &bones);
     std::fs::write(path, &glb).map_err(|e| format!("cannot write '{out}': {e}"))?;
     std::fs::write(&manifest_path, crate::json::stringify(&manifest))
         .map_err(|e| format!("cannot write '{manifest_path}': {e}"))?;
@@ -329,18 +341,29 @@ fn encode_skeleton(rig: &RigDef, profile: &ExportProfile, bones: &[SkeletonBone]
 }
 
 /// Ecosystem sidecar manifest (lampiao bridge):
-/// profile, bone count, rest bounds, and animation ranges. The lampiao
-/// bridge hook (`py/lampiao_blender.py`) consumes exactly this shape.
+/// profile, bone count, rest bounds, animation ranges, and optional `foot_plants`.
 pub fn sidecar_manifest(
     rig: &RigDef,
     profile: &ExportProfile,
     actions: &[ActionRange],
     glb_file_name: &str,
 ) -> Json {
+    sidecar_manifest_with_foot_plants(rig, profile, actions, &[], glb_file_name)
+}
+
+/// Sidecar manifest carrying exact `foot_plants` timestamps for SFX synchronization.
+pub fn sidecar_manifest_with_foot_plants(
+    rig: &RigDef,
+    profile: &ExportProfile,
+    actions: &[ActionRange],
+    foot_plants: &[crate::kinematics::FootPlant],
+    glb_file_name: &str,
+) -> Json {
     manifest_for_bones(
         rig,
         profile,
         actions,
+        foot_plants,
         glb_file_name,
         &derive_deform_bones(rig),
     )
@@ -350,6 +373,7 @@ fn manifest_for_bones(
     rig: &RigDef,
     profile: &ExportProfile,
     actions: &[ActionRange],
+    foot_plants: &[crate::kinematics::FootPlant],
     glb_file_name: &str,
     bones: &[SkeletonBone],
 ) -> Json {
@@ -391,6 +415,15 @@ fn manifest_for_bones(
             ),
         ),
         (
+            "foot_plants".to_string(),
+            Json::Arr(
+                foot_plants
+                    .iter()
+                    .map(crate::kinematics::FootPlant::to_json)
+                    .collect(),
+            ),
+        ),
+        (
             "joints".to_string(),
             Json::Arr(
                 bones
@@ -400,6 +433,375 @@ fn manifest_for_bones(
             ),
         ),
     ])
+}
+
+/// Export a planar 2D [`crate::skin::MorphRig`] together with a skinned 2D stickman/cutout mesh
+/// to a self-contained glTF 2.0 `.glb` compatible with `lampiao_gltf`.
+///
+/// The mesh vertices are embedded into glTF Y-up space (`(u, v, 0)` where `v` is vertical)
+/// with `POSITION` (`min`/`max`), `JOINTS_0` (`UNSIGNED_SHORT` VEC4), `WEIGHTS_0` (`FLOAT` VEC4),
+/// triangle `indices`, and a single skin with inverse bind matrices in topological bone order.
+pub fn morph_rig_glb(
+    rig: &crate::skin::MorphRig,
+    vertices_2d: &[[f32; 2]],
+    triangles: &[[u32; 3]],
+    weights: &[crate::skin::VertexWeights],
+    profile: &ExportProfile,
+) -> Result<Vec<u8>, String> {
+    rig.validate()?;
+    if vertices_2d.is_empty() {
+        return Err("morph_rig_glb requires at least one vertex".into());
+    }
+    if triangles.is_empty() {
+        return Err("morph_rig_glb requires at least one triangle".into());
+    }
+    if vertices_2d.len() != weights.len() {
+        return Err(format!(
+            "vertex count ({}) does not match weights count ({})",
+            vertices_2d.len(),
+            weights.len()
+        ));
+    }
+    for (ti, tri) in triangles.iter().enumerate() {
+        for &idx in tri {
+            if idx as usize >= vertices_2d.len() {
+                return Err(format!(
+                    "triangles[{ti}] vertex index {idx} out of range (len {})",
+                    vertices_2d.len()
+                ));
+            }
+        }
+    }
+
+    let to_gltf_pos = |p: [f32; 2]| Vec3::new(p[0], p[1], 0.0);
+    let bone_count = rig.bones.len();
+    let idx_of: std::collections::HashMap<&str, u16> = rig
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.as_str(), i as u16))
+        .collect();
+
+    // Build joint nodes in strict topological order (parent < i).
+    let mut children = vec![Vec::new(); bone_count];
+    let mut world_quats = Vec::with_capacity(bone_count);
+    let mut world_heads = Vec::with_capacity(bone_count);
+    for (i, b) in rig.bones.iter().enumerate() {
+        if let Some(p) = b.parent {
+            children[p].push(Json::num(i as f64));
+        }
+        let h = to_gltf_pos(b.rest_head);
+        let t = to_gltf_pos(b.rest_tail);
+        let (x, y, z) = bone_frame(h, t, Vec3::new(0.0, 0.0, 1.0));
+        world_quats.push(frame_to_quat(x, y, z));
+        world_heads.push(h);
+    }
+
+    let mut nodes: Vec<Json> = Vec::with_capacity(bone_count + 1);
+    let mut scene_roots: Vec<Json> = Vec::new();
+    for (i, b) in rig.bones.iter().enumerate() {
+        let (translation, rotation) = match b.parent {
+            Some(pi) => {
+                let t = world_quats[pi]
+                    .conjugate()
+                    .to_mat4()
+                    .mul_vec3(world_heads[i] - world_heads[pi]);
+                let local_q = world_quats[pi].conjugate().mul(world_quats[i]).normalized();
+                (t, local_q)
+            }
+            None => (world_heads[i], world_quats[i]),
+        };
+        let clean_name = rename_for_profile(profile, &b.name);
+        let mut node_pairs = vec![
+            ("name".to_string(), Json::s(&clean_name)),
+            ("translation".to_string(), vec3_json(translation)),
+            (
+                "rotation".to_string(),
+                Json::Arr(
+                    rotation
+                        .to_array()
+                        .iter()
+                        .map(|v| Json::num(*v as f64))
+                        .collect(),
+                ),
+            ),
+            (
+                "scale".to_string(),
+                Json::Arr(vec![Json::num(1.0), Json::num(1.0), Json::num(1.0)]),
+            ),
+        ];
+        if !children[i].is_empty() {
+            node_pairs.push((
+                "children".to_string(),
+                Json::Arr(std::mem::take(&mut children[i])),
+            ));
+        }
+        if b.parent.is_none() {
+            scene_roots.push(Json::num(i as f64));
+        }
+        nodes.push(Json::obj(node_pairs));
+    }
+
+    // Skinned mesh node sits at scene root with skin 0.
+    let mesh_node_idx = bone_count;
+    nodes.push(Json::obj(vec![
+        ("name".to_string(), Json::s(&format!("{}_mesh", rig.name))),
+        ("mesh".to_string(), Json::num(0.0)),
+        ("skin".to_string(), Json::num(0.0)),
+    ]));
+    scene_roots.push(Json::num(mesh_node_idx as f64));
+
+    // Pack binary buffer views (all 4-byte aligned):
+    // 0: inverseBindMatrices (MAT4 f32 * bone_count)
+    // 1: POSITION (VEC3 f32 * v_count)
+    // 2: JOINTS_0 (VEC4 u16 * v_count)
+    // 3: WEIGHTS_0 (VEC4 f32 * v_count)
+    // 4: indices (SCALAR u32 * tri_count * 3)
+    let mut bin: Vec<u8> = Vec::new();
+
+    // View 0: IBMs
+    let ibm_off = bin.len();
+    for (i, b) in rig.bones.iter().enumerate() {
+        let h = world_heads[i];
+        let t = to_gltf_pos(b.rest_tail);
+        let (x, y, z) = bone_frame(h, t, Vec3::new(0.0, 0.0, 1.0));
+        let world = crate::mathx::Mat4::from_rows([
+            [x.x, y.x, z.x, h.x],
+            [x.y, y.y, z.y, h.y],
+            [x.z, y.z, z.z, h.z],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        let ibm = world.inverse();
+        for v in ibm.to_column_major_array() {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let ibm_len = bin.len() - ibm_off;
+
+    // View 1: POSITION
+    let pos_off = bin.len();
+    let mut pos_min = [f32::INFINITY; 3];
+    let mut pos_max = [f32::NEG_INFINITY; 3];
+    for (vi, &[x, y]) in vertices_2d.iter().enumerate() {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("vertices[{vi}] must be finite"));
+        }
+        let p = [x, y, 0.0f32];
+        for d in 0..3 {
+            pos_min[d] = pos_min[d].min(p[d]);
+            pos_max[d] = pos_max[d].max(p[d]);
+            bin.extend_from_slice(&p[d].to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_off;
+
+    // View 2 & 3: JOINTS_0 and WEIGHTS_0
+    let mut joints_bytes: Vec<u8> = Vec::with_capacity(vertices_2d.len() * 8);
+    let mut weights_bytes: Vec<u8> = Vec::with_capacity(vertices_2d.len() * 16);
+    for (vi, vw) in weights.iter().enumerate() {
+        let limited = crate::skin::limit_total(vw, 4);
+        let mut j4 = [0u16; 4];
+        let mut w4 = [0.0f32; 4];
+        for (slot, (bname, w)) in limited.iter().take(4).enumerate() {
+            let &ji = idx_of
+                .get(bname.as_str())
+                .ok_or_else(|| format!("vertex {vi} weight references unknown bone '{bname}'"))?;
+            j4[slot] = ji;
+            w4[slot] = *w;
+        }
+        if w4.iter().sum::<f32>() <= 0.0 {
+            w4[0] = 1.0;
+        }
+        for j in j4 {
+            joints_bytes.extend_from_slice(&j.to_le_bytes());
+        }
+        for w in w4 {
+            weights_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let joints_off = bin.len();
+    bin.extend_from_slice(&joints_bytes);
+    let joints_len = joints_bytes.len();
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let weights_off = bin.len();
+    bin.extend_from_slice(&weights_bytes);
+    let weights_len = weights_bytes.len();
+
+    // View 4: indices
+    let idx_off = bin.len();
+    for tri in triangles {
+        for &idx in tri {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    let idx_len = bin.len() - idx_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let joints_arr: Vec<Json> = (0..bone_count).map(|i| Json::num(i as f64)).collect();
+    let skeleton_root = scene_roots.first().cloned().unwrap_or(Json::num(0.0));
+    let v_count = vertices_2d.len() as f64;
+    let i_count = (triangles.len() * 3) as f64;
+
+    let doc = Json::obj(vec![
+        (
+            "asset".to_string(),
+            Json::obj(vec![
+                ("version".to_string(), Json::s("2.0")),
+                ("generator".to_string(), Json::s("arp-clone (Rust)")),
+                (
+                    "extras".to_string(),
+                    Json::obj(vec![
+                        ("arpc_profile".to_string(), Json::s(&profile.name)),
+                        ("arpc_engine".to_string(), Json::s(&profile.engine)),
+                        ("arpc_rig_type".to_string(), Json::s(&profile.rig_type)),
+                        ("arpc_preset".to_string(), Json::s("stickman_2d")),
+                        ("arpc_rig_name".to_string(), Json::s(&rig.name)),
+                        ("arpc_planar".to_string(), Json::s(rig.plane.as_str())),
+                    ]),
+                ),
+            ]),
+        ),
+        ("scene".to_string(), Json::num(0.0)),
+        (
+            "scenes".to_string(),
+            Json::Arr(vec![Json::obj(vec![
+                ("nodes".to_string(), Json::Arr(scene_roots)),
+                ("name".to_string(), Json::s(&rig.name)),
+            ])]),
+        ),
+        ("nodes".to_string(), Json::Arr(nodes)),
+        (
+            "meshes".to_string(),
+            Json::Arr(vec![Json::obj(vec![
+                ("name".to_string(), Json::s(&format!("{}_mesh", rig.name))),
+                (
+                    "primitives".to_string(),
+                    Json::Arr(vec![Json::obj(vec![
+                        (
+                            "attributes".to_string(),
+                            Json::obj(vec![
+                                ("POSITION".to_string(), Json::num(1.0)),
+                                ("JOINTS_0".to_string(), Json::num(2.0)),
+                                ("WEIGHTS_0".to_string(), Json::num(3.0)),
+                            ]),
+                        ),
+                        ("indices".to_string(), Json::num(4.0)),
+                    ])]),
+                ),
+            ])]),
+        ),
+        (
+            "skins".to_string(),
+            Json::Arr(vec![Json::obj(vec![
+                ("name".to_string(), Json::s(&rig.name)),
+                ("joints".to_string(), Json::Arr(joints_arr)),
+                ("skeleton".to_string(), skeleton_root),
+                ("inverseBindMatrices".to_string(), Json::num(0.0)),
+            ])]),
+        ),
+        (
+            "accessors".to_string(),
+            Json::Arr(vec![
+                Json::obj(vec![
+                    ("bufferView".to_string(), Json::num(0.0)),
+                    ("componentType".to_string(), Json::num(5126.0)),
+                    ("count".to_string(), Json::num(bone_count as f64)),
+                    ("type".to_string(), Json::s("MAT4")),
+                ]),
+                Json::obj(vec![
+                    ("bufferView".to_string(), Json::num(1.0)),
+                    ("componentType".to_string(), Json::num(5126.0)),
+                    ("count".to_string(), Json::num(v_count)),
+                    ("type".to_string(), Json::s("VEC3")),
+                    (
+                        "min".to_string(),
+                        Json::Arr(pos_min.iter().map(|&x| Json::num(x as f64)).collect()),
+                    ),
+                    (
+                        "max".to_string(),
+                        Json::Arr(pos_max.iter().map(|&x| Json::num(x as f64)).collect()),
+                    ),
+                ]),
+                Json::obj(vec![
+                    ("bufferView".to_string(), Json::num(2.0)),
+                    ("componentType".to_string(), Json::num(5123.0)),
+                    ("count".to_string(), Json::num(v_count)),
+                    ("type".to_string(), Json::s("VEC4")),
+                ]),
+                Json::obj(vec![
+                    ("bufferView".to_string(), Json::num(3.0)),
+                    ("componentType".to_string(), Json::num(5126.0)),
+                    ("count".to_string(), Json::num(v_count)),
+                    ("type".to_string(), Json::s("VEC4")),
+                ]),
+                Json::obj(vec![
+                    ("bufferView".to_string(), Json::num(4.0)),
+                    ("componentType".to_string(), Json::num(5125.0)),
+                    ("count".to_string(), Json::num(i_count)),
+                    ("type".to_string(), Json::s("SCALAR")),
+                ]),
+            ]),
+        ),
+        (
+            "bufferViews".to_string(),
+            Json::Arr(vec![
+                Json::obj(vec![
+                    ("buffer".to_string(), Json::num(0.0)),
+                    ("byteOffset".to_string(), Json::num(ibm_off as f64)),
+                    ("byteLength".to_string(), Json::num(ibm_len as f64)),
+                ]),
+                Json::obj(vec![
+                    ("buffer".to_string(), Json::num(0.0)),
+                    ("byteOffset".to_string(), Json::num(pos_off as f64)),
+                    ("byteLength".to_string(), Json::num(pos_len as f64)),
+                ]),
+                Json::obj(vec![
+                    ("buffer".to_string(), Json::num(0.0)),
+                    ("byteOffset".to_string(), Json::num(joints_off as f64)),
+                    ("byteLength".to_string(), Json::num(joints_len as f64)),
+                ]),
+                Json::obj(vec![
+                    ("buffer".to_string(), Json::num(0.0)),
+                    ("byteOffset".to_string(), Json::num(weights_off as f64)),
+                    ("byteLength".to_string(), Json::num(weights_len as f64)),
+                ]),
+                Json::obj(vec![
+                    ("buffer".to_string(), Json::num(0.0)),
+                    ("byteOffset".to_string(), Json::num(idx_off as f64)),
+                    ("byteLength".to_string(), Json::num(idx_len as f64)),
+                ]),
+            ]),
+        ),
+        (
+            "buffers".to_string(),
+            Json::Arr(vec![Json::obj(vec![(
+                "byteLength".to_string(),
+                Json::num(bin.len() as f64),
+            )])]),
+        ),
+    ]);
+
+    let mut json_bytes = crate::json::stringify(&doc).into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\x00");
+    out.extend_from_slice(&bin);
+    Ok(out)
 }
 
 /// Structural validation report for a GLB 2.0 binary.
@@ -912,5 +1314,61 @@ mod tests {
         let bad = validate_glb_bytes(b"not a glb", GlbValidationMode::Standard);
         assert!(!bad.valid);
         assert!(!bad.errors.is_empty());
+    }
+
+    #[test]
+    fn manifest_includes_foot_plants_for_sfx_sync() {
+        let rig = presets::human("walker");
+        let cycle = crate::kinematics::generate_procedural_cycle(
+            &rig,
+            &crate::kinematics::CycleConfig::default(),
+        )
+        .unwrap();
+        assert!(!cycle.foot_plants.is_empty());
+        let m = sidecar_manifest_with_foot_plants(
+            &rig,
+            &export_profiles::lampiao_gltf(),
+            &[ActionRange {
+                name: "Walk".into(),
+                frame_start: 0,
+                frame_end: 60,
+            }],
+            &cycle.foot_plants,
+            "walker.glb",
+        );
+        let fp = m.get("foot_plants").and_then(Json::as_arr).unwrap();
+        assert_eq!(fp.len(), cycle.foot_plants.len());
+        let back = crate::kinematics::FootPlant::from_json(&fp[0]).unwrap();
+        assert_eq!(back, cycle.foot_plants[0]);
+    }
+
+    #[test]
+    fn morph_rig_glb_exports_valid_lampiao_skinned_cutout() {
+        let rig_def = presets::stickman_2d("stick_hero");
+        let morph =
+            crate::skin::MorphRig::from_rig_def(&rig_def, crate::skin::PlanarPlane::Xz, 0.25)
+                .unwrap();
+        let verts = vec![
+            [-0.2, 0.0],
+            [0.2, 0.0],
+            [0.2, 1.78],
+            [-0.2, 1.78],
+        ];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let weights = morph.bind_2d_lbs(&verts, 4).unwrap();
+        let glb = morph_rig_glb(
+            &morph,
+            &verts,
+            &tris,
+            &weights,
+            &export_profiles::lampiao_gltf(),
+        )
+        .unwrap();
+        let report = validate_glb_bytes(&glb, GlbValidationMode::StrictLampiao);
+        assert!(report.valid, "errors: {:?}", report.errors);
+        assert_eq!(report.profile.as_deref(), Some("lampiao_gltf"));
+        assert_eq!(report.mesh_count, 1);
+        assert_eq!(report.skin_count, 1);
+        assert_eq!(report.joint_names.len(), 14);
     }
 }
