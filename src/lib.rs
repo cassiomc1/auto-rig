@@ -17,6 +17,7 @@
 
 pub mod anim_contract;
 pub mod audit;
+pub mod bone_regions;
 pub mod clothing;
 pub mod delivery;
 pub mod export_profiles;

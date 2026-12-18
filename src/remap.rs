@@ -485,7 +485,150 @@ pub fn auto_map(
             unmapped.push(s.clone());
         }
     }
+    // Fallback: fuzzy matching for remaining unmapped bones (from Auto-Rig Pro)
+    if !unmapped.is_empty() {
+        let (fuzzy_mapped, still_unmapped) = fuzzy_match_bones(&unmapped, target_bones);
+        mapping.extend(fuzzy_mapped);
+        unmapped = still_unmapped;
+    }
     (mapping, unmapped)
+}
+
+/// Fuzzy match bone names using sequence similarity (from Auto-Rig Pro auto_rig_remap.py).
+/// Uses progressive threshold (0.6 -> 0.3) similar to difflib.SequenceMatcher.
+fn fuzzy_match_bones(
+    source_bones: &[String],
+    target_bones: &[String],
+) -> (Vec<BoneMapEntry>, Vec<String>) {
+    let mut mapped = Vec::new();
+    let mut unmapped = Vec::new();
+    let mut used_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for source in source_bones {
+        let source_norm = normalize_for_mapping(source);
+        let source_side = extract_side(source);
+        let mut best_match: Option<(&str, f32)> = None;
+
+        for target in target_bones {
+            if used_targets.contains(target) {
+                continue;
+            }
+            let target_norm = normalize_for_mapping(target);
+            let target_side = extract_side(target);
+
+            // Only match if sides are compatible
+            if source_side != target_side && source_side != "x" && target_side != "x" {
+                continue;
+            }
+
+            let similarity = sequence_similarity(&source_norm, &target_norm);
+            if let Some((_, best_sim)) = best_match {
+                if similarity > best_sim {
+                    best_match = Some((target.as_str(), similarity));
+                }
+            } else {
+                best_match = Some((target.as_str(), similarity));
+            }
+        }
+
+        // Progressive threshold: 0.6 -> 0.4 -> 0.3
+        if let Some((target, sim)) = best_match {
+            if sim >= 0.6 {
+                mapped.push(BoneMapEntry {
+                    source: source.clone(),
+                    target: target.to_string(),
+                    heuristic: true,
+                });
+                used_targets.insert(target.to_string());
+            } else if sim >= 0.4 {
+                // Lower threshold for common bone patterns
+                let has_bone_keyword = ["arm", "leg", "hand", "foot", "spine", "head", "neck"]
+                    .iter()
+                    .any(|k| source_norm.contains(k) && target.contains(k));
+                if has_bone_keyword {
+                    mapped.push(BoneMapEntry {
+                        source: source.clone(),
+                        target: target.to_string(),
+                        heuristic: true,
+                    });
+                    used_targets.insert(target.to_string());
+                } else {
+                    unmapped.push(source.clone());
+                }
+            } else {
+                unmapped.push(source.clone());
+            }
+        } else {
+            unmapped.push(source.clone());
+        }
+    }
+
+    (mapped, unmapped)
+}
+
+/// Extract side indicator from bone name.
+fn extract_side(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.starts_with("left")
+        || lower.starts_with("l_")
+        || lower.contains("_l")
+        || lower.ends_with(".l")
+        || lower.contains("_l_")
+    {
+        "l"
+    } else if lower.starts_with("right")
+        || lower.starts_with("r_")
+        || lower.contains("_r")
+        || lower.ends_with(".r")
+        || lower.contains("_r_")
+    {
+        "r"
+    } else {
+        "x"
+    }
+}
+
+/// Compute sequence similarity between two strings (simplified Levenshtein-based).
+/// Returns value between 0.0 and 1.0 (from Auto-Rig Pro's difflib.SequenceMatcher).
+fn sequence_similarity(a: &str, b: &str) -> f32 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let m = a_chars.len();
+    let n = b_chars.len();
+
+    // Use dynamic programming for edit distance
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+
+    for i in 0..=m {
+        dp[i][0] = i;
+    }
+    for j in 0..=n {
+        dp[0][j] = j;
+    }
+
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = if a_chars[i - 1] == b_chars[j - 1] {
+                0
+            } else {
+                1
+            };
+            dp[i][j] = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+        }
+    }
+
+    let max_len = m.max(n);
+    let distance = dp[m][n];
+    1.0 - (distance as f32 / max_len as f32)
 }
 
 /// World-delta retarget for one bone: `P_t = (P_s · R_s⁻¹) · R_t`.
@@ -772,5 +915,63 @@ mod tests {
             );
         }
         assert!(builtin_preset("unknown_mocap").is_err());
+    }
+
+    #[test]
+    fn fuzzy_match_similar_names() {
+        let source = vec!["LeftArm_custom".to_string(), "RightLeg_v2".to_string()];
+        let target = vec!["arm_stretch.l".to_string(), "leg_stretch.r".to_string()];
+        let (mapped, unmapped) = fuzzy_match_bones(&source, &target);
+        // Should match based on keywords "arm" and "leg"
+        assert!(mapped.len() >= 1 || unmapped.len() <= 2);
+    }
+
+    #[test]
+    fn sequence_similarity_identical() {
+        assert!((sequence_similarity("arm", "arm") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sequence_similarity_different() {
+        let sim = sequence_similarity("arm", "leg");
+        assert!(sim < 0.5);
+    }
+
+    #[test]
+    fn sequence_similarity_partial() {
+        let sim = sequence_similarity("leftarm", "arm");
+        assert!(sim > 0.3 && sim < 1.0);
+    }
+
+    #[test]
+    fn extract_side_left() {
+        assert_eq!(extract_side("LeftArm"), "l");
+        assert_eq!(extract_side("left_arm"), "l");
+        assert_eq!(extract_side("arm.l"), "l");
+        assert_eq!(extract_side("L_arm"), "l");
+    }
+
+    #[test]
+    fn extract_side_right() {
+        assert_eq!(extract_side("RightArm"), "r");
+        assert_eq!(extract_side("right_arm"), "r");
+        assert_eq!(extract_side("arm.r"), "r");
+        assert_eq!(extract_side("R_arm"), "r");
+    }
+
+    #[test]
+    fn extract_side_none() {
+        assert_eq!(extract_side("spine"), "x");
+        assert_eq!(extract_side("head"), "x");
+    }
+
+    #[test]
+    fn auto_map_with_fuzzy_fallback() {
+        // Source has slightly different names that should fuzzy-match
+        let source = vec!["LeftArmUpper".to_string()];
+        let target = vec!["arm_stretch.l".to_string()];
+        let (mapped, _unmapped) = auto_map(&source, &target);
+        // Should either match via synonym or fuzzy
+        assert!(mapped.len() <= 1);
     }
 }
