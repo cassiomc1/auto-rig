@@ -666,7 +666,15 @@ pub fn classify_spring_category(bone_name: &str) -> Option<SpringCategory> {
     let lower = bone_name.to_ascii_lowercase();
     let local = lower.rsplit(':').next().unwrap_or(&lower);
     if [
-        "hair", "bang", "ponytail", "ahoge", "braid", "twin", "sidehair", "backhair", "fronthair",
+        "hair",
+        "bang",
+        "ponytail",
+        "ahoge",
+        "braid",
+        "twin",
+        "sidehair",
+        "backhair",
+        "fronthair",
     ]
     .iter()
     .any(|k| local.contains(k))
@@ -676,7 +684,10 @@ pub fn classify_spring_category(bone_name: &str) -> Option<SpringCategory> {
     if ["skirt", "dress", "kilt"].iter().any(|k| local.contains(k)) {
         return Some(SpringCategory::Skirt);
     }
-    if ["cape", "cloak", "mantle", "scarf"].iter().any(|k| local.contains(k)) {
+    if ["cape", "cloak", "mantle", "scarf"]
+        .iter()
+        .any(|k| local.contains(k))
+    {
         return Some(SpringCategory::Cape);
     }
     if local.contains("tail") {
@@ -737,7 +748,10 @@ fn build_chain_record(
     bones: Vec<String>,
 ) -> DetectedSpringChain {
     let phys = category.default_physics();
-    let root_name = bones.first().cloned().unwrap_or_else(|| category.as_str().into());
+    let root_name = bones
+        .first()
+        .cloned()
+        .unwrap_or_else(|| category.as_str().into());
     let side = crate::naming::infer_side(&root_name).to_string();
     DetectedSpringChain {
         name: crate::naming::sanitize_name(&root_name).to_ascii_lowercase(),
@@ -801,7 +815,10 @@ pub fn detect_secondary_spring_chains(bones: &[SpringBoneInput]) -> Vec<Detected
                 continue;
             }
             let cat = sec_cat[root];
-            let anchor = parent_of.get(root).and_then(|p| *p).map(ToString::to_string);
+            let anchor = parent_of
+                .get(root)
+                .and_then(|p| *p)
+                .map(ToString::to_string);
             // Traverse down; if a node branches, keep the first child on this chain and start
             // new chains for sibling branches anchored at the branch point.
             let mut work: Vec<(Option<String>, Vec<String>, &str)> =
@@ -810,12 +827,7 @@ pub fn detect_secondary_spring_chains(bones: &[SpringBoneInput]) -> Vec<Detected
                 loop {
                     let nexts: Vec<&str> = sec_children
                         .get(cur)
-                        .map(|v| {
-                            v.iter()
-                                .copied()
-                                .filter(|c| !visited.contains(c))
-                                .collect()
-                        })
+                        .map(|v| v.iter().copied().filter(|c| !visited.contains(c)).collect())
                         .unwrap_or_default();
                     if nexts.is_empty() {
                         break;
@@ -855,7 +867,11 @@ pub fn detect_secondary_spring_chains(bones: &[SpringBoneInput]) -> Vec<Detected
         }
     }
 
-    chains.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    chains.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     chains
 }
 
@@ -1009,32 +1025,85 @@ mod tests {
     #[test]
     fn detects_vroid_and_arp_secondary_spring_chains_root_to_tip() {
         let bones = vec![
-            SpringBoneInput { name: "J_Bip_C_Hips".into(), parent: None },
-            SpringBoneInput { name: "J_Bip_C_Head".into(), parent: Some("J_Bip_C_Hips".into()) },
-            SpringBoneInput { name: "J_Sec_Hair1_01".into(), parent: Some("J_Bip_C_Head".into()) },
-            SpringBoneInput { name: "J_Sec_Hair1_02".into(), parent: Some("J_Sec_Hair1_01".into()) },
-            SpringBoneInput { name: "J_Sec_Hair1_03".into(), parent: Some("J_Sec_Hair1_02".into()) },
-            SpringBoneInput { name: "J_Sec_L_SkirtBack_01".into(), parent: Some("J_Bip_C_Hips".into()) },
-            SpringBoneInput { name: "J_Sec_L_SkirtBack_02".into(), parent: Some("J_Sec_L_SkirtBack_01".into()) },
-            SpringBoneInput { name: "J_Sec_R_Bust1".into(), parent: Some("J_Bip_C_Hips".into()) },
-            SpringBoneInput { name: "Cape_01".into(), parent: Some("J_Bip_C_Hips".into()) },
-            SpringBoneInput { name: "Cape_02".into(), parent: Some("Cape_01".into()) },
+            SpringBoneInput {
+                name: "J_Bip_C_Hips".into(),
+                parent: None,
+            },
+            SpringBoneInput {
+                name: "J_Bip_C_Head".into(),
+                parent: Some("J_Bip_C_Hips".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_Hair1_01".into(),
+                parent: Some("J_Bip_C_Head".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_Hair1_02".into(),
+                parent: Some("J_Sec_Hair1_01".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_Hair1_03".into(),
+                parent: Some("J_Sec_Hair1_02".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_L_SkirtBack_01".into(),
+                parent: Some("J_Bip_C_Hips".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_L_SkirtBack_02".into(),
+                parent: Some("J_Sec_L_SkirtBack_01".into()),
+            },
+            SpringBoneInput {
+                name: "J_Sec_R_Bust1".into(),
+                parent: Some("J_Bip_C_Hips".into()),
+            },
+            SpringBoneInput {
+                name: "Cape_01".into(),
+                parent: Some("J_Bip_C_Hips".into()),
+            },
+            SpringBoneInput {
+                name: "Cape_02".into(),
+                parent: Some("Cape_01".into()),
+            },
         ];
         let chains = detect_secondary_spring_chains(&bones);
         assert_eq!(chains.len(), 4, "{chains:?}");
-        let hair = chains.iter().find(|c| c.category == SpringCategory::Hair).unwrap();
+        let hair = chains
+            .iter()
+            .find(|c| c.category == SpringCategory::Hair)
+            .unwrap();
         assert_eq!(hair.anchor_parent.as_deref(), Some("J_Bip_C_Head"));
-        assert_eq!(hair.bones, vec!["J_Sec_Hair1_01", "J_Sec_Hair1_02", "J_Sec_Hair1_03"]);
-        let skirt = chains.iter().find(|c| c.category == SpringCategory::Skirt).unwrap();
+        assert_eq!(
+            hair.bones,
+            vec!["J_Sec_Hair1_01", "J_Sec_Hair1_02", "J_Sec_Hair1_03"]
+        );
+        let skirt = chains
+            .iter()
+            .find(|c| c.category == SpringCategory::Skirt)
+            .unwrap();
         assert_eq!(skirt.side, "l");
-        assert_eq!(skirt.bones, vec!["J_Sec_L_SkirtBack_01", "J_Sec_L_SkirtBack_02"]);
-        let bust = chains.iter().find(|c| c.category == SpringCategory::Breast).unwrap();
+        assert_eq!(
+            skirt.bones,
+            vec!["J_Sec_L_SkirtBack_01", "J_Sec_L_SkirtBack_02"]
+        );
+        let bust = chains
+            .iter()
+            .find(|c| c.category == SpringCategory::Breast)
+            .unwrap();
         assert!(bust.stiffness > hair.stiffness);
 
         // ARP dog preset has tail + ears.
         let dog_chains = detect_secondary_spring_chains_from_rig(&crate::presets::dog("rex"));
-        assert!(dog_chains.iter().any(|c| c.category == SpringCategory::Tail && c.bones.len() == 4));
-        assert!(dog_chains.iter().filter(|c| c.category == SpringCategory::Ear).count() == 2);
+        assert!(dog_chains
+            .iter()
+            .any(|c| c.category == SpringCategory::Tail && c.bones.len() == 4));
+        assert!(
+            dog_chains
+                .iter()
+                .filter(|c| c.category == SpringCategory::Ear)
+                .count()
+                == 2
+        );
     }
 
     #[test]

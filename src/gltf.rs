@@ -1348,12 +1348,7 @@ mod tests {
         let morph =
             crate::skin::MorphRig::from_rig_def(&rig_def, crate::skin::PlanarPlane::Xz, 0.25)
                 .unwrap();
-        let verts = vec![
-            [-0.2, 0.0],
-            [0.2, 0.0],
-            [0.2, 1.78],
-            [-0.2, 1.78],
-        ];
+        let verts = vec![[-0.2, 0.0], [0.2, 0.0], [0.2, 1.78], [-0.2, 1.78]];
         let tris = vec![[0, 1, 2], [0, 2, 3]];
         let weights = morph.bind_2d_lbs(&verts, 4).unwrap();
         let glb = morph_rig_glb(

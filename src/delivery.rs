@@ -603,12 +603,9 @@ mod tests {
     #[test]
     fn delivery_check_validates_manifest_foot_plants_on_stickman_glb() {
         let rig_def = crate::presets::stickman_2d("stick");
-        let morph = crate::skin::MorphRig::from_rig_def(
-            &rig_def,
-            crate::skin::PlanarPlane::Xz,
-            0.25,
-        )
-        .unwrap();
+        let morph =
+            crate::skin::MorphRig::from_rig_def(&rig_def, crate::skin::PlanarPlane::Xz, 0.25)
+                .unwrap();
         let verts = vec![[-0.2, 0.0], [0.2, 0.0], [0.2, 1.78], [-0.2, 1.78]];
         let tris = vec![[0, 1, 2], [0, 2, 3]];
         let weights = morph.bind_2d_lbs(&verts, 4).unwrap();
