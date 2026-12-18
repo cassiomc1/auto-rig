@@ -764,9 +764,7 @@ impl ProceduralCycle {
                 Json::Arr(
                     self.frames
                         .iter()
-                        .map(|f| {
-                            Json::obj(f.iter().map(|(k, p)| (k.clone(), v3(*p))).collect())
-                        })
+                        .map(|f| Json::obj(f.iter().map(|(k, p)| (k.clone(), v3(*p))).collect()))
                         .collect(),
                 ),
             ),
@@ -842,11 +840,7 @@ struct RigDimensions {
 }
 
 fn measure_rig(rig: &crate::rigdef::RigDef) -> RigDimensions {
-    let find_bone = |candidates: &[&str]| {
-        candidates
-            .iter()
-            .find_map(|&n| rig.bone(n))
-    };
+    let find_bone = |candidates: &[&str]| candidates.iter().find_map(|&n| rig.bone(n));
     let bone_len = |b: Option<&crate::rigdef::RefBone>, fallback: f64| -> f64 {
         b.map(|r| f64::from((r.tail - r.head).length()))
             .filter(|l| l.is_finite() && *l > 0.02)
@@ -875,9 +869,7 @@ fn measure_rig(rig: &crate::rigdef::RigDef) -> RigDimensions {
         .filter(|x| *x > 0.04)
         .unwrap_or(0.19);
     let pelvis_z = pelvis.map(|b| f64::from(b.head.z)).unwrap_or(0.95);
-    let neck_z = neck
-        .map(|b| f64::from(b.head.z))
-        .unwrap_or(pelvis_z + 0.48);
+    let neck_z = neck.map(|b| f64::from(b.head.z)).unwrap_or(pelvis_z + 0.48);
     let pelvis_to_chest = (neck_z - pelvis_z - 0.04).clamp(0.20, 0.90);
     let chest_to_neck = neck
         .map(|b| f64::from((b.tail - b.head).length()))
@@ -972,8 +964,9 @@ pub fn generate_procedural_cycle(
     let mut prev_stance = [true, true]; // [left, right]
 
     let max_stance_horiz = 0.5 * stance_ratio * stride_length;
-    let max_pelvis_z_for_stance =
-        ((0.95 * leg_len).powi(2) - max_stance_horiz.powi(2)).max(0.15 * leg_len * leg_len).sqrt();
+    let max_pelvis_z_for_stance = ((0.95 * leg_len).powi(2) - max_stance_horiz.powi(2))
+        .max(0.15 * leg_len * leg_len)
+        .sqrt();
     let base_pelvis_z = match cfg.kind {
         CycleKind::Walk => (0.91 * leg_len).min(max_pelvis_z_for_stance),
         CycleKind::Run => (0.86 * leg_len).min(max_pelvis_z_for_stance),
@@ -1009,7 +1002,12 @@ pub fn generate_procedural_cycle(
             CycleKind::Walk => {
                 let bob = -0.022 * leg_len * (2.0 * tau_u).cos() * speed_ratio;
                 let sway = 0.025 * dim.hip_half_w * tau_u.sin() * speed_ratio;
-                (sway, -dist, cfg.ground_z + base_pelvis_z + bob, -0.03 * speed_ratio)
+                (
+                    sway,
+                    -dist,
+                    cfg.ground_z + base_pelvis_z + bob,
+                    -0.03 * speed_ratio,
+                )
             }
             CycleKind::Run => {
                 let bob = 0.045 * leg_len * (2.0 * tau_u).sin().abs() * speed_ratio;
@@ -1040,7 +1038,12 @@ pub fn generate_procedural_cycle(
 
         let pelvis = Vec3::new(pelvis_x as f32, pelvis_y as f32, pelvis_z as f32);
         let root = Vec3::new(pelvis.x, pelvis.y, cfg.ground_z as f32);
-        let spine = pelvis + Vec3::new(0.0, (torso_lean_y * 0.4) as f32, (dim.pelvis_to_chest * 0.45) as f32);
+        let spine = pelvis
+            + Vec3::new(
+                0.0,
+                (torso_lean_y * 0.4) as f32,
+                (dim.pelvis_to_chest * 0.45) as f32,
+            );
         let chest = pelvis + Vec3::new(0.0, torso_lean_y as f32, dim.pelvis_to_chest as f32);
         let neck = chest + Vec3::new(0.0, (torso_lean_y * 0.2) as f32, dim.chest_to_neck as f32);
         let head_nod_y = match cfg.kind {
@@ -1082,11 +1085,16 @@ pub fn generate_procedural_cycle(
                     let k = us.floor();
                     let f = us - k;
                     let anchor_s = (k - phase_shift + 0.5 * stance_ratio) * stride_length;
-                    let next_anchor_s = (k + 1.0 - phase_shift + 0.5 * stance_ratio) * stride_length;
+                    let next_anchor_s =
+                        (k + 1.0 - phase_shift + 0.5 * stance_ratio) * stride_length;
                     if f < stance_ratio {
                         // Mathematically planted: anchor_s depends only on integer k, zero XY slide.
                         (
-                            Vec3::new((sgn * dim.hip_half_w) as f32, -anchor_s as f32, cfg.ground_z as f32),
+                            Vec3::new(
+                                (sgn * dim.hip_half_w) as f32,
+                                -anchor_s as f32,
+                                cfg.ground_z as f32,
+                            ),
                             true,
                         )
                     } else {
@@ -1094,13 +1102,15 @@ pub fn generate_procedural_cycle(
                         let alpha = quintic(swing_t);
                         let s_foot = anchor_s + (next_anchor_s - anchor_s) * alpha;
                         // Fast toe-off and crisp heel-strike clearance avoids ground scuffing.
-                        let lift = step_height * (std::f64::consts::PI * swing_t).sin().max(0.0).powf(0.55);
+                        let lift = step_height
+                            * (std::f64::consts::PI * swing_t).sin().max(0.0).powf(0.55);
                         let raw_foot = Vec3::new(
                             (sgn * dim.hip_half_w) as f32,
                             -s_foot as f32,
                             (cfg.ground_z + lift) as f32,
                         );
-                        let safe_foot = soft_ik_adjust(hip, raw_foot, (0.96 * leg_len) as f32, 0.05);
+                        let safe_foot =
+                            soft_ik_adjust(hip, raw_foot, (0.96 * leg_len) as f32, 0.05);
                         (safe_foot, false)
                     }
                 }
@@ -1114,21 +1124,19 @@ pub fn generate_procedural_cycle(
                 foot_plants.push(FootPlant {
                     time: t,
                     frame: fi as u32,
-                    side: if side_idx == 0 { "l".into() } else { "r".into() },
+                    side: if side_idx == 0 {
+                        "l".into()
+                    } else {
+                        "r".into()
+                    },
                     pos: [f64::from(foot.x), f64::from(foot.y), f64::from(foot.z)],
                 });
             }
             prev_stance[side_idx] = in_stance;
 
             let pole = hip + Vec3::new(0.0, -0.8, -0.2);
-            let knee = two_bone_ik(
-                hip,
-                pole,
-                foot,
-                dim.upper_leg as f32,
-                dim.lower_leg as f32,
-            )
-            .unwrap_or_else(|| hip.lerp(foot, 0.5) + Vec3::new(0.0, -0.05, 0.0));
+            let knee = two_bone_ik(hip, pole, foot, dim.upper_leg as f32, dim.lower_leg as f32)
+                .unwrap_or_else(|| hip.lerp(foot, 0.5) + Vec3::new(0.0, -0.05, 0.0));
             knee_pos[side_idx] = knee;
             foot_pos[side_idx] = foot;
         }
@@ -1146,7 +1154,13 @@ pub fn generate_procedural_cycle(
             let raw_hand = match cfg.kind {
                 CycleKind::Walk => {
                     // Counter-phase arm swing relative to ipsilateral leg.
-                    let swing = (tau_u + if side_idx == 0 { std::f64::consts::PI } else { 0.0 }).sin()
+                    let swing = (tau_u
+                        + if side_idx == 0 {
+                            std::f64::consts::PI
+                        } else {
+                            0.0
+                        })
+                    .sin()
                         * speed_ratio;
                     shoulder
                         + Vec3::new(
@@ -1156,7 +1170,13 @@ pub fn generate_procedural_cycle(
                         )
                 }
                 CycleKind::Run => {
-                    let swing = (tau_u + if side_idx == 0 { std::f64::consts::PI } else { 0.0 }).sin()
+                    let swing = (tau_u
+                        + if side_idx == 0 {
+                            std::f64::consts::PI
+                        } else {
+                            0.0
+                        })
+                    .sin()
                         * speed_ratio;
                     shoulder
                         + Vec3::new(
@@ -1194,7 +1214,11 @@ pub fn generate_procedural_cycle(
                     }
                 }
                 CycleKind::Talk => {
-                    let rate = if side_idx == 0 { talk_rate_l } else { talk_rate_r };
+                    let rate = if side_idx == 0 {
+                        talk_rate_l
+                    } else {
+                        talk_rate_r
+                    };
                     let p = t * rate * std::f64::consts::TAU + phase_jitter + side_idx as f64 * 1.1;
                     shoulder
                         + Vec3::new(

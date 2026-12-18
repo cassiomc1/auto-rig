@@ -892,7 +892,11 @@ mod tests {
             .collect();
         for (i, b) in deform.iter().enumerate() {
             if let Some(p) = &b.parent {
-                assert!(idx[p.as_str()] < i, "deform bone {} violates parent < idx", b.name);
+                assert!(
+                    idx[p.as_str()] < i,
+                    "deform bone {} violates parent < idx",
+                    b.name
+                );
             }
         }
         let report = crate::audit::audit_rig(&rig, None);

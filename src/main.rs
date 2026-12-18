@@ -1109,7 +1109,9 @@ fn main() {
                 "fabrik" => kinematics::solve_fabrik_json(&input),
                 "bind-geodesic" => arp_clone::skin::bind_geodesic_json(&input),
                 "bind-voxel-geodesic" => arp_clone::skin::bind_voxel_geodesic_json(&input),
-                "bind-volumetric-geodesic" => arp_clone::skin::bind_volumetric_geodesic_json(&input),
+                "bind-volumetric-geodesic" => {
+                    arp_clone::skin::bind_volumetric_geodesic_json(&input)
+                }
                 "refine-rig" => arp_clone::skin_metrics::refine_rig_json(&input),
                 _ => skeletonize::extract_mst_skeleton_json(&input),
             }
@@ -1221,10 +1223,7 @@ fn main() {
                 None => arp_clone::skin::PlanarPlane::Xz,
                 Some(p) => arp_clone::skin::PlanarPlane::parse(p).unwrap_or_else(|e| fail(&e)),
             };
-            let radius = spec
-                .get("radius")
-                .and_then(Json::as_f64)
-                .unwrap_or(0.0) as f32;
+            let radius = spec.get("radius").and_then(Json::as_f64).unwrap_or(0.0) as f32;
             let mut morph = if let Some(mr) = spec.get("morph_rig") {
                 arp_clone::skin::MorphRig::from_json(mr).unwrap_or_else(|e| fail(&e))
             } else {
@@ -1253,7 +1252,9 @@ fn main() {
                         v.as_f64()
                             .filter(|x| x.is_finite())
                             .map(|x| x as f32)
-                            .unwrap_or_else(|| fail(&format!("local_angles_rad[{i}] must be a finite number")))
+                            .unwrap_or_else(|| {
+                                fail(&format!("local_angles_rad[{i}] must be a finite number"))
+                            })
                     })
                     .collect();
                 let root_t = match spec.get("root_translation").and_then(Json::as_arr) {
@@ -1272,32 +1273,28 @@ fn main() {
                 .and_then(Json::as_f64)
                 .map(|n| n as usize)
                 .unwrap_or(4);
-            let vertices: Vec<[f32; 2]> = spec
-                .get("vertices")
-                .and_then(Json::as_arr)
-                .map(|arr| {
-                    arr.iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let pair = v
-                                .as_arr()
-                                .filter(|a| a.len() == 2)
-                                .unwrap_or_else(|| fail(&format!("vertices[{i}] must be [u, v]")));
-                            let x = pair[0]
-                                .as_f64()
-                                .filter(|n| n.is_finite())
-                                .unwrap_or_else(|| fail(&format!("vertices[{i}][0] must be finite")))
-                                as f32;
-                            let y = pair[1]
-                                .as_f64()
-                                .filter(|n| n.is_finite())
-                                .unwrap_or_else(|| fail(&format!("vertices[{i}][1] must be finite")))
-                                as f32;
-                            [x, y]
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let vertices: Vec<[f32; 2]> =
+                spec.get("vertices")
+                    .and_then(Json::as_arr)
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let pair =
+                                    v.as_arr().filter(|a| a.len() == 2).unwrap_or_else(|| {
+                                        fail(&format!("vertices[{i}] must be [u, v]"))
+                                    });
+                                let x = pair[0].as_f64().filter(|n| n.is_finite()).unwrap_or_else(
+                                    || fail(&format!("vertices[{i}][0] must be finite")),
+                                ) as f32;
+                                let y = pair[1].as_f64().filter(|n| n.is_finite()).unwrap_or_else(
+                                    || fail(&format!("vertices[{i}][1] must be finite")),
+                                ) as f32;
+                                [x, y]
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             let weights = morph
                 .bind_2d_lbs(&vertices, max_inf)
                 .unwrap_or_else(|e| fail(&e));
@@ -1328,7 +1325,9 @@ fn main() {
                     Json::Arr(
                         deformed
                             .iter()
-                            .map(|p| Json::Arr(vec![Json::num(p[0] as f64), Json::num(p[1] as f64)]))
+                            .map(|p| {
+                                Json::Arr(vec![Json::num(p[0] as f64), Json::num(p[1] as f64)])
+                            })
                             .collect(),
                     ),
                 ),
@@ -1368,7 +1367,10 @@ fn main() {
                 fields.push(("glb_path".into(), Json::s(glb_out)));
                 fields.push(("glb_bytes".into(), Json::num(glb.len() as f64)));
             }
-            emit(&arp_clone::json::stringify(&Json::obj(fields)), args.flag("out"));
+            emit(
+                &arp_clone::json::stringify(&Json::obj(fields)),
+                args.flag("out"),
+            );
         }
         "classify" => {
             let path = args.pos(0, "points.json path");

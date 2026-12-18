@@ -671,8 +671,7 @@ fn seg_dist_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f64 {
     if len2 <= 1e-18 {
         return (f64::from(p[0]) - f64::from(a[0])).hypot(f64::from(p[1]) - f64::from(a[1]));
     }
-    let t = (((f64::from(p[0]) - f64::from(a[0])) * dx
-        + (f64::from(p[1]) - f64::from(a[1])) * dy)
+    let t = (((f64::from(p[0]) - f64::from(a[0])) * dx + (f64::from(p[1]) - f64::from(a[1])) * dy)
         / len2)
         .clamp(0.0, 1.0);
     let qx = f64::from(a[0]) + t * dx;
@@ -705,9 +704,9 @@ impl MorphRig {
             let parent = match &b.parent {
                 None => None,
                 Some(pname) => {
-                    let &pi = idx_of
-                        .get(pname.as_str())
-                        .ok_or_else(|| format!("bone '{}' references missing parent '{pname}'", b.name))?;
+                    let &pi = idx_of.get(pname.as_str()).ok_or_else(|| {
+                        format!("bone '{}' references missing parent '{pname}'", b.name)
+                    })?;
                     if pi >= i {
                         return Err(format!(
                             "topological invariant violated: bone '{}' (index {i}) has parent '{}' (index {pi} >= {i})",
@@ -780,7 +779,10 @@ impl MorphRig {
                 return Err(format!("bone '{}' has near-zero rest length", b.name));
             }
             if !b.weight.is_finite() || b.weight <= 0.0 {
-                return Err(format!("bone '{}' weight must be positive and finite", b.name));
+                return Err(format!(
+                    "bone '{}' weight must be positive and finite",
+                    b.name
+                ));
             }
             if !b.influence_radius.is_finite() || b.influence_radius <= 0.0 {
                 return Err(format!(
@@ -1112,7 +1114,11 @@ impl MorphRig {
                 Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 => {
                     Some(*n as usize)
                 }
-                _ => return Err(format!("bones[{i}].parent must be a non-negative integer or null")),
+                _ => {
+                    return Err(format!(
+                        "bones[{i}].parent must be a non-negative integer or null"
+                    ))
+                }
             };
             let weight = b.get("weight").and_then(Json::as_f64).unwrap_or(1.0) as f32;
             let len = (rest_tail[0] - rest_head[0]).hypot(rest_tail[1] - rest_head[1]);
@@ -1256,7 +1262,10 @@ fn distances_to_vertex_weights(
     if finite.is_empty() {
         return None;
     }
-    finite.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| bones[a.0].name.cmp(&bones[b.0].name)));
+    finite.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| bones[a.0].name.cmp(&bones[b.0].name))
+    });
     let min_d = finite[0].1;
     let raw: Vec<(String, f64)> = finite
         .into_iter()
@@ -1743,7 +1752,11 @@ fn parse_geodesic_bones_json(args: &crate::json::Json) -> Result<Vec<GeodesicBon
     Err("provide 'bones', 'rig', or 'preset'".into())
 }
 
-fn binding_to_json(method: &str, vertex_count: usize, result: GeodesicBinding) -> crate::json::Json {
+fn binding_to_json(
+    method: &str,
+    vertex_count: usize,
+    result: GeodesicBinding,
+) -> crate::json::Json {
     use crate::json::Json;
     Json::obj(vec![
         ("method".into(), Json::s(method)),
@@ -1823,11 +1836,17 @@ pub fn bind_voxel_geodesic_json(args: &crate::json::Json) -> Result<crate::json:
         cfg.link_dis = v;
     }
     let result = bind_voxel_geodesic(&mesh.positions, &mesh.triangles, &bones, &cfg)?;
-    Ok(binding_to_json("voxel_geodesic", mesh.positions.len(), result))
+    Ok(binding_to_json(
+        "voxel_geodesic",
+        mesh.positions.len(),
+        result,
+    ))
 }
 
 /// JSON adapter for [`bind_volumetric_geodesic`] (CLI `bind-volumetric-geodesic`, MCP `bind_volumetric_geodesic`).
-pub fn bind_volumetric_geodesic_json(args: &crate::json::Json) -> Result<crate::json::Json, String> {
+pub fn bind_volumetric_geodesic_json(
+    args: &crate::json::Json,
+) -> Result<crate::json::Json, String> {
     use crate::json::Json;
     if args.as_obj().is_none() {
         return Err("bind_volumetric_geodesic expects a JSON object".into());
@@ -2321,8 +2340,16 @@ mod tests {
             }
         }
         // Build simple cutout vertices around arm_u.l (index 6) and arm_l.l (index 8).
-        let arm_u_idx = morph.bones.iter().position(|b| b.name == "arm_u.l").unwrap();
-        let arm_l_idx = morph.bones.iter().position(|b| b.name == "arm_l.l").unwrap();
+        let arm_u_idx = morph
+            .bones
+            .iter()
+            .position(|b| b.name == "arm_u.l")
+            .unwrap();
+        let arm_l_idx = morph
+            .bones
+            .iter()
+            .position(|b| b.name == "arm_l.l")
+            .unwrap();
         let verts = vec![
             morph.bones[arm_u_idx].rest_head,
             morph.bones[arm_u_idx].rest_tail,
@@ -2382,7 +2409,10 @@ mod tests {
                 },
             ],
         };
-        assert!(bad.validate().unwrap_err().contains("topological invariant"));
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .contains("topological invariant"));
     }
 
     fn append_box(
@@ -2434,10 +2464,30 @@ mod tests {
         // 0.04 m outside the left leg (bridged by link_dis=0.08) and a far shell at x=5.0.
         let mut pos = Vec::new();
         let mut tris = Vec::new();
-        let left_base = append_box(&mut pos, &mut tris, Vec3::new(0.08, -0.15, 0.0), Vec3::new(0.38, 0.15, 1.0));
-        let right_base = append_box(&mut pos, &mut tris, Vec3::new(-0.38, -0.15, 0.0), Vec3::new(-0.08, 0.15, 1.0));
-        let armor_base = append_box(&mut pos, &mut tris, Vec3::new(0.42, -0.10, 0.3), Vec3::new(0.50, 0.10, 0.7));
-        let far_base = append_box(&mut pos, &mut tris, Vec3::new(1.30, -0.10, 0.3), Vec3::new(1.50, 0.10, 0.7));
+        let left_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(0.08, -0.15, 0.0),
+            Vec3::new(0.38, 0.15, 1.0),
+        );
+        let right_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(-0.38, -0.15, 0.0),
+            Vec3::new(-0.08, 0.15, 1.0),
+        );
+        let armor_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(0.42, -0.10, 0.3),
+            Vec3::new(0.50, 0.10, 0.7),
+        );
+        let far_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(1.30, -0.10, 0.3),
+            Vec3::new(1.50, 0.10, 0.7),
+        );
         let bones = vec![
             GeodesicBone {
                 name: "leg.l".into(),
@@ -2477,8 +2527,18 @@ mod tests {
         // by the inner faces of both boxes, so right leg vertices must belong cleanly to leg.r.
         let mut pos = Vec::new();
         let mut tris = Vec::new();
-        let left_base = append_box(&mut pos, &mut tris, Vec3::new(0.10, -0.15, 0.0), Vec3::new(0.40, 0.15, 1.0));
-        let right_base = append_box(&mut pos, &mut tris, Vec3::new(-0.40, -0.15, 0.0), Vec3::new(-0.10, 0.15, 1.0));
+        let left_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(0.10, -0.15, 0.0),
+            Vec3::new(0.40, 0.15, 1.0),
+        );
+        let right_base = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(-0.40, -0.15, 0.0),
+            Vec3::new(-0.10, 0.15, 1.0),
+        );
         let bones = vec![
             GeodesicBone {
                 name: "leg.l".into(),

@@ -465,7 +465,15 @@ pub fn classify_anatomical_part(bone_name: &str) -> AnatomicalPart {
 
     // Secondary / physics categories first so `J_Sec_L_Hair_01` or `Skirt_01` are never misclassified.
     if [
-        "hair", "bang", "ponytail", "ahoge", "braid", "twin", "sidehair", "backhair", "fronthair",
+        "hair",
+        "bang",
+        "ponytail",
+        "ahoge",
+        "braid",
+        "twin",
+        "sidehair",
+        "backhair",
+        "fronthair",
     ]
     .iter()
     .any(|k| local.contains(k))
@@ -508,8 +516,18 @@ pub fn classify_anatomical_part(bone_name: &str) -> AnatomicalPart {
 
     // Hand / fingers (check before arm so `LeftHandThumb1` / `hand_ref.l` classify as Hand).
     let is_hand = [
-        "hand", "wrist", "palm", "thumb", "index", "middle", "ring", "pinky", "little", "finger",
-        "metacarpal", "carpal",
+        "hand",
+        "wrist",
+        "palm",
+        "thumb",
+        "index",
+        "middle",
+        "ring",
+        "pinky",
+        "little",
+        "finger",
+        "metacarpal",
+        "carpal",
     ]
     .iter()
     .any(|k| local.contains(k));
@@ -691,7 +709,10 @@ mod tests {
     #[test]
     fn anatomical_part_classification_and_canonical_order() {
         assert_eq!(classify_anatomical_part("root.x"), AnatomicalPart::Body);
-        assert_eq!(classify_anatomical_part("J_Bip_C_Head"), AnatomicalPart::Head);
+        assert_eq!(
+            classify_anatomical_part("J_Bip_C_Head"),
+            AnatomicalPart::Head
+        );
         assert_eq!(
             classify_anatomical_part("mixamorig:LeftArm"),
             AnatomicalPart::LeftArm
@@ -729,13 +750,7 @@ mod tests {
         let ordered = canonical_part_order(&mixed);
         assert_eq!(
             ordered,
-            vec![
-                "root.x",
-                "head.x",
-                "foot.r",
-                "J_Sec_Hair1_01",
-                "tail_01.x"
-            ]
+            vec!["root.x", "head.x", "foot.r", "J_Sec_Hair1_01", "tail_01.x"]
         );
     }
 }

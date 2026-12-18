@@ -3057,9 +3057,8 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
         "morph_rig_skin" => {
             let plane = match args.get("plane").and_then(Json::as_str) {
                 None => skin::PlanarPlane::Xz,
-                Some(p) => skin::PlanarPlane::parse(p).map_err(|e| {
-                    invalid_arg(e, "Pass 'plane' as 'xz' or 'xy'.")
-                })?,
+                Some(p) => skin::PlanarPlane::parse(p)
+                    .map_err(|e| invalid_arg(e, "Pass 'plane' as 'xz' or 'xy'."))?,
             };
             let radius = args.get("radius").and_then(Json::as_f64).unwrap_or(0.0) as f32;
             let mut morph = if let Some(mr) = args.get("morph_rig") {
@@ -3155,7 +3154,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
             }
             let max_inf = match args.get("max_influences") {
                 None | Some(Json::Null) => 4,
-                Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 && (1.0..=4.0).contains(n) => {
+                Some(Json::Num(n))
+                    if n.is_finite() && n.fract() == 0.0 && (1.0..=4.0).contains(n) =>
+                {
                     *n as usize
                 }
                 _ => {

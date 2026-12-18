@@ -1168,9 +1168,7 @@ impl RefineReport {
                         .map(|vw| {
                             Json::Arr(
                                 vw.iter()
-                                    .map(|(bn, w)| {
-                                        Json::Arr(vec![Json::s(bn), num(f64::from(*w))])
-                                    })
+                                    .map(|(bn, w)| Json::Arr(vec![Json::s(bn), num(f64::from(*w))]))
                                     .collect(),
                             )
                         })
@@ -1183,10 +1181,11 @@ impl RefineReport {
 }
 
 fn nearest_point_in_slice(p: Vec3, candidates: &[Vec3]) -> Option<Vec3> {
-    candidates
-        .iter()
-        .copied()
-        .min_by(|a, b| (*a - p).length_squared().total_cmp(&(*b - p).length_squared()))
+    candidates.iter().copied().min_by(|a, b| {
+        (*a - p)
+            .length_squared()
+            .total_cmp(&(*b - p).length_squared())
+    })
 }
 
 fn valid_bone_lengths(bones: &[MetricBone], min_lengths: &[f32]) -> bool {
@@ -1306,7 +1305,11 @@ pub fn refine_bones_containment(
             } else {
                 // Find the first outside midpoint sample and pull the tail toward its interior target.
                 (0..BONE_SAMPLES)
-                    .map(|k| current[i].head.lerp(current[i].tail, (k as f32 + 0.5) / BONE_SAMPLES as f32))
+                    .map(|k| {
+                        current[i]
+                            .head
+                            .lerp(current[i].tail, (k as f32 + 0.5) / BONE_SAMPLES as f32)
+                    })
                     .find(|p| !grid.contains(*p))
                     .and_then(|p| nearest_point_in_slice(p, targets))
             };
@@ -1474,11 +1477,19 @@ pub fn refine_skin_smoothness(
 
     let mut current: Vec<VertexWeights> = weights
         .iter()
-        .map(|w| crate::skin::normalize(&crate::skin::limit_total_continuous(w, cfg.max_influences)))
+        .map(|w| {
+            crate::skin::normalize(&crate::skin::limit_total_continuous(w, cfg.max_influences))
+        })
         .collect();
     let mut cur_stretch = deformation_stretch(&mesh.positions, &edges, &current, bones, &poses)?;
-    let (_, mut cur_excess) =
-        evaluate_hot_edges(&mesh.positions, &edges, &current, bones, &poses, cfg.max_stretch);
+    let (_, mut cur_excess) = evaluate_hot_edges(
+        &mesh.positions,
+        &edges,
+        &current,
+        bones,
+        &poses,
+        cfg.max_stretch,
+    );
     let mut iters = 0usize;
 
     let strengths = [
@@ -1491,8 +1502,14 @@ pub fn refine_skin_smoothness(
         if cur_stretch.max_stretch <= cfg.max_stretch {
             break;
         }
-        let (hot_edges, _) =
-            evaluate_hot_edges(&mesh.positions, &edges, &current, bones, &poses, cfg.max_stretch);
+        let (hot_edges, _) = evaluate_hot_edges(
+            &mesh.positions,
+            &edges,
+            &current,
+            bones,
+            &poses,
+            cfg.max_stretch,
+        );
         if hot_edges.is_empty() {
             break;
         }
@@ -1512,8 +1529,14 @@ pub fn refine_skin_smoothness(
                 cfg.max_influences,
             );
             let cand_stretch = deformation_stretch(&mesh.positions, &edges, &cand, bones, &poses)?;
-            let (_, cand_excess) =
-                evaluate_hot_edges(&mesh.positions, &edges, &cand, bones, &poses, cfg.max_stretch);
+            let (_, cand_excess) = evaluate_hot_edges(
+                &mesh.positions,
+                &edges,
+                &cand,
+                bones,
+                &poses,
+                cfg.max_stretch,
+            );
             let improves = cand_stretch.max_stretch < cur_stretch.max_stretch - 1e-6
                 || (cand_stretch.max_stretch <= cur_stretch.max_stretch + 1e-6
                     && cand_excess < cur_excess - 1e-8);
@@ -1969,8 +1992,18 @@ mod tests {
         let mesh = box_mesh(Vec3::new(-0.4, -0.4, 0.0), Vec3::new(0.4, 0.4, 2.0));
         // Second bone's tail sticks well outside the box (+X = 1.2).
         let bones = vec![
-            bone("root", None, Vec3::new(0.0, 0.0, 0.2), Vec3::new(0.0, 0.0, 1.0)),
-            bone("tip", Some("root"), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.2, 0.0, 1.6)),
+            bone(
+                "root",
+                None,
+                Vec3::new(0.0, 0.0, 0.2),
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+            bone(
+                "tip",
+                Some("root"),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.2, 0.0, 1.6),
+            ),
         ];
         let cfg = RefineConfig {
             voxel_resolution: 24,
@@ -1979,7 +2012,8 @@ mod tests {
             pull_step: 0.8,
             ..RefineConfig::default()
         };
-        let (refined, before, after, iters) = refine_bones_containment(&mesh, &bones, &cfg).unwrap();
+        let (refined, before, after, iters) =
+            refine_bones_containment(&mesh, &bones, &cfg).unwrap();
         assert!(iters > 0);
         assert!(
             after.mean_inside > before.mean_inside + 0.1,
@@ -2023,8 +2057,18 @@ mod tests {
             triangles,
         };
         let bones = vec![
-            bone("lower", None, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
-            bone("upper", Some("lower"), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 2.0)),
+            bone(
+                "lower",
+                None,
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+            bone(
+                "upper",
+                Some("lower"),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, 0.0, 2.0),
+            ),
         ];
         // Deliberately hard binary seam right at z = 1.0 -> causes high edge stretch on bend!
         let weights: Vec<VertexWeights> = mesh

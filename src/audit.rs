@@ -61,7 +61,10 @@ impl PartCoverageReport {
                     self.bones_by_part
                         .iter()
                         .map(|(k, list)| {
-                            (k.clone(), Json::Arr(list.iter().map(|s| Json::s(s)).collect()))
+                            (
+                                k.clone(),
+                                Json::Arr(list.iter().map(|s| Json::s(s)).collect()),
+                            )
                         })
                         .collect(),
                 ),
@@ -110,9 +113,7 @@ impl PartCoverageReport {
 /// Compute anatomical part coverage, per-part L/R symmetry, canonical ordering, and
 /// detected secondary spring chains for any bone list.
 pub fn audit_part_coverage(bones: &[crate::spring::SpringBoneInput]) -> PartCoverageReport {
-    use crate::naming::{
-        canonical_part_order_with_parents, part_coverage, AnatomicalPart,
-    };
+    use crate::naming::{canonical_part_order_with_parents, part_coverage, AnatomicalPart};
     let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();
     let grouped = part_coverage(&names);
     let mut counts_by_part = std::collections::BTreeMap::new();
@@ -1484,11 +1485,7 @@ pub fn audit_kinematic_clip(input: &KinematicClipInput) -> Result<KinematicAudit
                 let bend_len = bend[0].hypot(bend[1]).hypot(bend[2]);
                 let min_bend = 0.015 * max_reach.max(0.1);
                 if bend_len >= min_bend {
-                    let bend_dir = [
-                        bend[0] / bend_len,
-                        bend[1] / bend_len,
-                        bend[2] / bend_len,
-                    ];
+                    let bend_dir = [bend[0] / bend_len, bend[1] / bend_len, bend[2] / bend_len];
                     let h_raw = [
                         f64::from(limb.bend_hint.x),
                         f64::from(limb.bend_hint.y),
@@ -1740,11 +1737,9 @@ pub fn audit_clip_json(args: &Json) -> Result<Json, String> {
         .ok_or("frames must be a non-empty array of bone position maps")?;
     let mut frames = Vec::with_capacity(raw_frames.len());
     for (fi, f) in raw_frames.iter().enumerate() {
-        let map_obj = f
-            .get("bones")
-            .unwrap_or(f)
-            .as_obj()
-            .ok_or_else(|| format!("frames[{fi}] must be an object mapping bone names to [x,y,z]"))?;
+        let map_obj = f.get("bones").unwrap_or(f).as_obj().ok_or_else(|| {
+            format!("frames[{fi}] must be an object mapping bone names to [x,y,z]")
+        })?;
         let mut bones = std::collections::BTreeMap::new();
         for (bname, pos) in map_obj {
             bones.insert(
@@ -2379,7 +2374,9 @@ mod tests {
         assert!(report
             .issues
             .iter()
-            .any(|i| i.kind == KinematicIssueKind::VelocityJump && i.frame == 4 && i.bone == "hand.l"));
+            .any(|i| i.kind == KinematicIssueKind::VelocityJump
+                && i.frame == 4
+                && i.bone == "hand.l"));
         assert!(
             !report
                 .issues
@@ -2433,8 +2430,10 @@ mod tests {
 
         // Asymmetric custom bone list flags asymmetry in symmetry breakdown.
         let asym = classify_parts_json(
-            &crate::json::parse(r#"["root.x", "arm_stretch.l", "J_Sec_Hair1_01", "J_Sec_Hair1_02"]"#)
-                .unwrap(),
+            &crate::json::parse(
+                r#"["root.x", "arm_stretch.l", "J_Sec_Hair1_01", "J_Sec_Hair1_02"]"#,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(asym.get("all_parts_symmetric"), Some(&Json::Bool(false)));

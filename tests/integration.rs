@@ -1218,7 +1218,11 @@ fn cli_stickman_2d_generate_cycle_audit_clip_and_morph_rig_roundtrip() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 2. Generate procedural walk cycle + GLB + manifest with foot_plants.
     let out = Command::new(bin)
@@ -1240,11 +1244,14 @@ fn cli_stickman_2d_generate_cycle_audit_clip_and_morph_rig_roundtrip() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let manifest = arp_clone::json::parse(
-        &std::fs::read_to_string(dir.join("walk.manifest.json")).unwrap(),
-    )
-    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest =
+        arp_clone::json::parse(&std::fs::read_to_string(dir.join("walk.manifest.json")).unwrap())
+            .unwrap();
     assert!(
         manifest
             .get("foot_plants")
@@ -1264,7 +1271,10 @@ fn cli_stickman_2d_generate_cycle_audit_clip_and_morph_rig_roundtrip() {
         String::from_utf8_lossy(&audit_out.stderr)
     );
     let audit_doc = arp_clone::json::parse(&String::from_utf8(audit_out.stdout).unwrap()).unwrap();
-    assert_eq!(audit_doc.get("ok"), Some(&arp_clone::json::Json::Bool(true)));
+    assert_eq!(
+        audit_doc.get("ok"),
+        Some(&arp_clone::json::Json::Bool(true))
+    );
 
     // 4. MorphRig 2D LBS + Lampiao GLB export via CLI.
     std::fs::write(

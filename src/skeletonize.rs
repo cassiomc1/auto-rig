@@ -633,8 +633,7 @@ pub fn extract_mst_skeleton(
         for i in 0..n {
             if !in_tree[i]
                 && u_opt.is_none_or(|cur| {
-                    best_cost[i] < best_cost[cur]
-                        || (best_cost[i] == best_cost[cur] && i < cur)
+                    best_cost[i] < best_cost[cur] || (best_cost[i] == best_cost[cur] && i < cur)
                 })
             {
                 u_opt = Some(i);
@@ -1038,11 +1037,11 @@ mod tests {
         // Note: ankle-to-ankle distance (0.70) is shorter than hip->ankle (0.95), so an unpenalized
         // MST would shortcut across empty air between the ankles! With outside_penalty, MST must stay inside.
         let nodes = vec![
-            Vec3::new(0.0, 0.0, 1.1),   // deep torso center
-            Vec3::new(0.35, 0.0, 1.1),  // left hip
-            Vec3::new(0.35, 0.0, 0.15), // left ankle (leaf)
-            Vec3::new(-0.35, 0.0, 1.1), // right hip
-            Vec3::new(-0.35, 0.0, 0.15),// right ankle (leaf)
+            Vec3::new(0.0, 0.0, 1.1),    // deep torso center
+            Vec3::new(0.35, 0.0, 1.1),   // left hip
+            Vec3::new(0.35, 0.0, 0.15),  // left ankle (leaf)
+            Vec3::new(-0.35, 0.0, 1.1),  // right hip
+            Vec3::new(-0.35, 0.0, 0.15), // right ankle (leaf)
         ];
         let cfg = MstSkeletonConfig {
             name: "u_creature".into(),
@@ -1053,7 +1052,10 @@ mod tests {
         let res = extract_mst_skeleton(&mesh, Some(&nodes), &cfg).unwrap();
         assert!(res.rig.validate().is_empty(), "{:?}", res.rig.validate());
         assert!(res.rig.is_topologically_ordered());
-        assert_eq!(res.outside_edge_count, 0, "MST must not shortcut across air gap");
+        assert_eq!(
+            res.outside_edge_count, 0,
+            "MST must not shortcut across air gap"
+        );
         assert_eq!(res.leaf_count, 2);
         // Volumetric root must be the deep torso center at (0, 0, 1.1).
         assert!((res.rig.bones[0].head - Vec3::new(0.0, 0.0, 1.1)).length() < 1e-4);
