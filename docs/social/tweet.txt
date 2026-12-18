@@ -1,0 +1,8 @@
+If you’re not using Auto-Rig and Lampião yet, you’re falling behind. 🐎
+
+Rig a horse without placing a single marker. Render the shot without leaving your terminal. Both tools are built in Rust.
+
+https://github.com/cassiomc1/auto-rig
+https://github.com/cassiomc1/lampiao
+
+#RustLang #GameDev #3DArt
