@@ -466,6 +466,33 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
             }
         }
     }
+    // foot_plants (optional manifest array for footstep SFX synchronization)
+    let mut foot_plants_out: Vec<Json> = Vec::new();
+    if let Some(raw_fp) = want.manifest.as_ref().and_then(|m| m.get("foot_plants")) {
+        let Some(arr) = raw_fp.as_arr() else {
+            errors.push("manifest foot_plants must be an array".into());
+            // continue to build report
+            return Err("manifest foot_plants must be an array".into());
+        };
+        let mut prev_time: Option<f64> = None;
+        for (i, item) in arr.iter().enumerate() {
+            match crate::kinematics::FootPlant::from_json(item) {
+                Ok(fp) => {
+                    if let Some(pt) = prev_time {
+                        if fp.time + 1e-9 < pt {
+                            errors.push(format!(
+                                "foot_plants[{i}] time {:.4} precedes previous foot_plant {:.4}",
+                                fp.time, pt
+                            ));
+                        }
+                    }
+                    prev_time = Some(fp.time);
+                    foot_plants_out.push(fp.to_json());
+                }
+                Err(e) => errors.push(format!("foot_plants[{i}]: {e}")),
+            }
+        }
+    }
     let v3j = |v: [f64; 3]| Json::Arr(v.iter().map(|x| Json::num(*x)).collect());
     Ok(Json::obj(vec![
         ("ok".into(), Json::Bool(errors.is_empty())),
@@ -488,6 +515,7 @@ pub fn check(glb: &[u8], want: &Expected) -> Result<Json, String> {
             Json::Arr(clips.iter().map(|c| Json::s(c)).collect()),
         ),
         ("sockets".into(), Json::Arr(socket_rows)),
+        ("foot_plants".into(), Json::Arr(foot_plants_out)),
         (
             "errors".into(),
             Json::Arr(errors.iter().map(|e| Json::s(e)).collect()),
@@ -570,5 +598,66 @@ mod tests {
         );
         let x = apply(&w[1], [1.0, 0.0, 0.0], 0.0);
         assert!((x[2] + 2.0).abs() < 1e-5, "{x:?}");
+    }
+
+    #[test]
+    fn delivery_check_validates_manifest_foot_plants_on_stickman_glb() {
+        let rig_def = crate::presets::stickman_2d("stick");
+        let morph =
+            crate::skin::MorphRig::from_rig_def(&rig_def, crate::skin::PlanarPlane::Xz, 0.25)
+                .unwrap();
+        let verts = vec![[-0.2, 0.0], [0.2, 0.0], [0.2, 1.78], [-0.2, 1.78]];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let weights = morph.bind_2d_lbs(&verts, 4).unwrap();
+        let glb = crate::gltf::morph_rig_glb(
+            &morph,
+            &verts,
+            &tris,
+            &weights,
+            &crate::export_profiles::lampiao_gltf(),
+        )
+        .unwrap();
+        let cycle = crate::kinematics::generate_procedural_cycle(
+            &rig_def,
+            &crate::kinematics::CycleConfig::default(),
+        )
+        .unwrap();
+        let manifest = crate::gltf::sidecar_manifest_with_foot_plants(
+            &rig_def,
+            &crate::export_profiles::lampiao_gltf(),
+            &[],
+            &cycle.foot_plants,
+            "stick.glb",
+        );
+        let rep = check(
+            &glb,
+            &Expected {
+                manifest: Some(manifest),
+                contract: None,
+                height: Some(1.78),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.get("ok"), Some(&Json::Bool(true)), "{rep:?}");
+        assert_eq!(
+            rep.get("foot_plants").and_then(Json::as_arr).map(Vec::len),
+            Some(cycle.foot_plants.len())
+        );
+
+        // Out-of-order foot_plants fail delivery check.
+        let bad_manifest = crate::json::parse(
+            r#"{"foot_plants":[{"time":1.0,"frame":30,"side":"l","pos":[0,0,0]},{"time":0.5,"frame":15,"side":"r","pos":[0,0,0]}]}"#,
+        )
+        .unwrap();
+        let bad_rep = check(
+            &glb,
+            &Expected {
+                manifest: Some(bad_manifest),
+                contract: None,
+                height: Some(1.78),
+            },
+        )
+        .unwrap();
+        assert_eq!(bad_rep.get("ok"), Some(&Json::Bool(false)));
     }
 }

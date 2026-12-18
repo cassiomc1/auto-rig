@@ -473,6 +473,441 @@ pub fn normalize_to_a_pose(rig: &RigDef, arm_angle_deg: f32) -> NormalizedPoseRe
     }
 }
 
+// ---------------------------------------------------------------------------
+// Generic MST Skeleton Tree + Volumetric Root + Interior-Clipped Leaf Tails
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`extract_mst_skeleton`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MstSkeletonConfig {
+    pub name: String,
+    /// Voxel size used when deriving candidate nodes via [`extract_curve_skeleton`].
+    pub voxel_size: f32,
+    /// Resolution of the solid voxel grid (`voxelize_solid`) for interior checks & clearance.
+    pub voxel_resolution: usize,
+    /// Multiplicative cost penalty applied to the outside-mesh fraction of candidate MST edges.
+    pub outside_penalty: f64,
+    /// Number of interior sample points evaluated along each candidate MST edge.
+    pub edge_samples: usize,
+}
+
+impl Default for MstSkeletonConfig {
+    fn default() -> Self {
+        Self {
+            name: "creature".into(),
+            voxel_size: 0.08,
+            voxel_resolution: 40,
+            outside_penalty: 12.0,
+            edge_samples: 8,
+        }
+    }
+}
+
+/// Output of [`extract_mst_skeleton`].
+#[derive(Debug, Clone)]
+pub struct MstSkeletonResult {
+    pub rig: RigDef,
+    pub root_index: usize,
+    pub root_clearance: f32,
+    pub leaf_count: usize,
+    pub outside_edge_count: usize,
+}
+
+impl MstSkeletonResult {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("rig".into(), self.rig.to_json()),
+            ("bone_count".into(), Json::num(self.rig.bones.len() as f64)),
+            (
+                "topologically_ordered".into(),
+                Json::Bool(self.rig.is_topologically_ordered()),
+            ),
+            ("root_index".into(), Json::num(self.root_index as f64)),
+            (
+                "root_clearance".into(),
+                Json::num(f64::from(self.root_clearance)),
+            ),
+            ("leaf_count".into(), Json::num(self.leaf_count as f64)),
+            (
+                "outside_edge_count".into(),
+                Json::num(self.outside_edge_count as f64),
+            ),
+        ])
+    }
+}
+
+/// Build a topologically ordered hierarchical `RigDef` for arbitrary / `Generic` creatures
+/// using Prim's Minimum Spanning Tree with an outside-mesh edge penalty, volumetric + graph
+/// centrality root selection, and interior-clipped leaf bone tails.
+pub fn extract_mst_skeleton(
+    mesh: &crate::skin_metrics::MetricMesh,
+    nodes_override: Option<&[Vec3]>,
+    cfg: &MstSkeletonConfig,
+) -> Result<MstSkeletonResult, String> {
+    if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+        return Err("extract_mst_skeleton requires a non-empty triangle mesh".into());
+    }
+    if !cfg.outside_penalty.is_finite() || cfg.outside_penalty < 0.0 {
+        return Err("outside_penalty must be finite and non-negative".into());
+    }
+    if cfg.edge_samples == 0 || cfg.edge_samples > 64 {
+        return Err("edge_samples must be in 1..=64".into());
+    }
+    if !cfg.voxel_size.is_finite() || cfg.voxel_size <= 0.0 {
+        return Err("voxel_size must be positive and finite".into());
+    }
+
+    let grid = crate::skin_metrics::voxelize_solid(
+        &mesh.positions,
+        &mesh.triangles,
+        cfg.voxel_resolution,
+    )?;
+    let tri_mesh = crate::surface::TriMesh::new(mesh.positions.clone(), mesh.triangles.clone())?;
+    let bvh = crate::surface::Bvh::build(&tri_mesh);
+    let use_voxel_inside = grid.has_interior();
+    let is_inside = |p: Vec3| -> bool {
+        if use_voxel_inside {
+            grid.contains(p)
+        } else {
+            bvh.contains(p)
+        }
+    };
+
+    // 1. Collect & deduplicate candidate skeleton nodes.
+    let raw_nodes: Vec<Vec3> = match nodes_override {
+        Some(pts) => {
+            if pts.len() < 2 {
+                return Err("nodes must contain at least 2 finite positions".into());
+            }
+            for (i, p) in pts.iter().enumerate() {
+                if !p.is_finite() {
+                    return Err(format!("nodes[{i}] must be finite"));
+                }
+            }
+            pts.to_vec()
+        }
+        None => {
+            let cs = extract_curve_skeleton(&mesh.positions, cfg.voxel_size);
+            cs.nodes.into_iter().map(|n| n.position).collect()
+        }
+    };
+    let mut pts: Vec<Vec3> = Vec::new();
+    for p in raw_nodes {
+        if !pts.iter().any(|q| (*q - p).length() < 1e-3) {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 2 {
+        return Err("could not extract at least 2 distinct skeleton nodes from mesh".into());
+    }
+    let n = pts.len();
+
+    // 2. Prim's Minimum Spanning Tree with outside-mesh edge penalty.
+    let edge_metrics = |u: usize, v: usize| -> (f64, f64) {
+        let a = pts[u];
+        let b = pts[v];
+        let dist = f64::from((b - a).length());
+        let mut outside = 0usize;
+        for s in 1..=cfg.edge_samples {
+            let t = s as f32 / (cfg.edge_samples + 1) as f32;
+            if !is_inside(a.lerp(b, t)) {
+                outside += 1;
+            }
+        }
+        let out_frac = outside as f64 / cfg.edge_samples as f64;
+        let cost = dist * (1.0 + cfg.outside_penalty * out_frac);
+        (cost, out_frac)
+    };
+
+    let mut in_tree = vec![false; n];
+    let mut best_cost = vec![f64::INFINITY; n];
+    let mut best_parent: Vec<Option<usize>> = vec![None; n];
+    let mut best_out_frac = vec![0.0f64; n];
+    best_cost[0] = 0.0;
+
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut outside_edge_count = 0usize;
+
+    for _ in 0..n {
+        let mut u_opt: Option<usize> = None;
+        for i in 0..n {
+            if !in_tree[i]
+                && u_opt.is_none_or(|cur| {
+                    best_cost[i] < best_cost[cur] || (best_cost[i] == best_cost[cur] && i < cur)
+                })
+            {
+                u_opt = Some(i);
+            }
+        }
+        let Some(u) = u_opt else {
+            break;
+        };
+        in_tree[u] = true;
+        if let Some(p) = best_parent[u] {
+            let d = f64::from((pts[u] - pts[p]).length());
+            adj[p].push((u, d));
+            adj[u].push((p, d));
+            if best_out_frac[u] > 0.0 {
+                outside_edge_count += 1;
+            }
+        }
+        for v in 0..n {
+            if in_tree[v] {
+                continue;
+            }
+            let (cost, out_frac) = edge_metrics(u, v);
+            if cost < best_cost[v] {
+                best_cost[v] = cost;
+                best_parent[v] = Some(u);
+                best_out_frac[v] = out_frac;
+            }
+        }
+    }
+
+    // 3. Select root by volumetric clearance + tree closeness + tree betweenness centrality.
+    let clearance_grid = grid.interior_clearance();
+    let clearance: Vec<f64> = pts
+        .iter()
+        .map(|&p| {
+            if use_voxel_inside {
+                grid.cell_of(p)
+                    .map(|[x, y, z]| f64::from(clearance_grid[grid.index(x, y, z)]))
+                    .unwrap_or(0.0)
+            } else if is_inside(p) {
+                bvh.nearest(p).map_or(0.0, |h| f64::from(h.distance))
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    // Compute exact tree closeness & betweenness centrality via BFS from each node.
+    let mut closeness = vec![0.0f64; n];
+    let mut betweenness = vec![0.0f64; n];
+    for s in 0..n {
+        let mut dist = vec![f64::INFINITY; n];
+        let mut parent_bfs: Vec<Option<usize>> = vec![None; n];
+        let mut order = Vec::with_capacity(n);
+        let mut q = VecDeque::new();
+        dist[s] = 0.0;
+        q.push_back(s);
+        while let Some(u) = q.pop_front() {
+            order.push(u);
+            for &(v, w) in &adj[u] {
+                if !dist[v].is_finite() {
+                    dist[v] = dist[u] + w;
+                    parent_bfs[v] = Some(u);
+                    q.push_back(v);
+                }
+            }
+        }
+        let sum_d: f64 = dist.iter().filter(|d| d.is_finite()).sum();
+        closeness[s] = if sum_d > 1e-9 {
+            (n.saturating_sub(1) as f64) / sum_d
+        } else {
+            0.0
+        };
+        // Subtree sizes rooted at s give exact paths passing through every node v != s.
+        let mut subtree = vec![1usize; n];
+        for &u in order.iter().rev() {
+            if let Some(p) = parent_bfs[u] {
+                subtree[p] += subtree[u];
+                if p != s {
+                    betweenness[p] += subtree[u] as f64;
+                }
+            }
+        }
+    }
+
+    let max_clr = clearance.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+    let max_clo = closeness.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+    let max_btw = betweenness.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+
+    let mut root_orig = 0usize;
+    let mut best_score = f64::NEG_INFINITY;
+    for i in 0..n {
+        let score = 0.55 * (clearance[i] / max_clr)
+            + 0.25 * (closeness[i] / max_clo)
+            + 0.20 * (betweenness[i] / max_btw);
+        if score > best_score {
+            best_score = score;
+            root_orig = i;
+        }
+    }
+
+    // 4. BFS from chosen volumetric root to obtain strict topological order (parent < idx).
+    let mut bfs_order = Vec::with_capacity(n);
+    let mut parent_orig: Vec<Option<usize>> = vec![None; n];
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    visited[root_orig] = true;
+    queue.push_back(root_orig);
+    while let Some(u) = queue.pop_front() {
+        bfs_order.push(u);
+        let mut neighbors: Vec<usize> = adj[u].iter().map(|&(v, _)| v).collect();
+        neighbors.sort_unstable();
+        for v in neighbors {
+            if !visited[v] {
+                visited[v] = true;
+                parent_orig[v] = Some(u);
+                queue.push_back(v);
+            }
+        }
+    }
+
+    let mut new_id = vec![0usize; n];
+    for (idx, &orig) in bfs_order.iter().enumerate() {
+        new_id[orig] = idx;
+    }
+    let ordered_pos: Vec<Vec3> = bfs_order.iter().map(|&orig| pts[orig]).collect();
+    let ordered_parent: Vec<Option<usize>> = bfs_order
+        .iter()
+        .map(|&orig| parent_orig[orig].map(|p| new_id[p]))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, p_opt) in ordered_parent.iter().enumerate() {
+        if let Some(p) = p_opt {
+            children[*p].push(i);
+        }
+    }
+
+    // 5. Build RefBones with interior-clipped leaf tails.
+    let mesh_extent = tri_mesh.extent().max(0.05);
+    let min_tail = (mesh_extent * 0.03).max(crate::mathx::MIN_BONE_LENGTH * 4.0);
+    let bone_name = |i: usize| -> String {
+        if i == 0 {
+            "root_ref.x".to_string()
+        } else {
+            format!("bone_{i:02}_ref.x")
+        }
+    };
+
+    let mut rig = RigDef::new(&cfg.name, "empty");
+    rig.facial.enabled = false;
+    rig.facial.features.clear();
+    let mut leaf_count = 0usize;
+
+    for i in 0..n {
+        let head = ordered_pos[i];
+        let parent_name = ordered_parent[i].map(bone_name);
+        let tail = if children[i].len() == 1 {
+            ordered_pos[children[i][0]]
+        } else if children[i].len() > 1 {
+            // Point toward the centroid of children (fallback to first child if centroid collapses).
+            let mean = children[i]
+                .iter()
+                .fold(Vec3::new(0.0, 0.0, 0.0), |a, &c| a + ordered_pos[c])
+                * (1.0 / children[i].len() as f32);
+            if (mean - head).length() >= min_tail {
+                mean
+            } else {
+                ordered_pos[children[i][0]]
+            }
+        } else {
+            // Leaf bone tail: extend along parent -> leaf direction clipped to the interior boundary.
+            leaf_count += 1;
+            let (dir, parent_len) = match ordered_parent[i] {
+                Some(p) => {
+                    let v = head - ordered_pos[p];
+                    let l = v.length();
+                    if l > 1e-5 {
+                        (v * (1.0 / l), l)
+                    } else {
+                        (Vec3::new(0.0, 0.0, 1.0), min_tail * 2.0)
+                    }
+                }
+                None => (Vec3::new(0.0, 0.0, 1.0), min_tail * 2.0),
+            };
+            let desired = (parent_len * 0.5).max(min_tail);
+            // Ray-cast against mesh surface to clip tail strictly inside mesh interior.
+            let boundary_dist = bvh
+                .ray_filtered(head, dir, desired * 2.0, |_, t| t > 1e-4)
+                .map(|(_, t)| t);
+            let clipped = match boundary_dist {
+                Some(d) => desired.min((d * 0.85).max(crate::mathx::MIN_BONE_LENGTH * 2.0)),
+                None => desired,
+            };
+            head + dir * clipped.max(crate::mathx::MIN_BONE_LENGTH * 2.0)
+        };
+        let tail = if (tail - head).length() < crate::mathx::MIN_BONE_LENGTH * 2.0 {
+            head + Vec3::new(0.0, 0.0, min_tail)
+        } else {
+            tail
+        };
+        rig.bones.push(crate::rigdef::RefBone {
+            name: bone_name(i),
+            head,
+            tail,
+            parent: parent_name,
+            limb: "spine".into(),
+        });
+    }
+
+    let errs = rig.validate();
+    if !errs.is_empty() {
+        return Err(format!("generated MST rig invalid: {}", errs.join("; ")));
+    }
+
+    Ok(MstSkeletonResult {
+        rig,
+        root_index: 0,
+        root_clearance: clearance[root_orig] as f32,
+        leaf_count,
+        outside_edge_count,
+    })
+}
+
+/// JSON adapter for CLI `mst-skeleton` and MCP `extract_mst_skeleton`.
+pub fn extract_mst_skeleton_json(args: &Json) -> Result<Json, String> {
+    if args.as_obj().is_none() {
+        return Err("extract_mst_skeleton expects a JSON object".into());
+    }
+    let mesh = if let Some(m) = args.get("mesh") {
+        crate::skin_metrics::parse_mesh(m)?
+    } else {
+        crate::skin_metrics::parse_mesh(args)?
+    };
+    let nodes_override = match args.get("nodes") {
+        None | Some(Json::Null) => None,
+        Some(Json::Arr(arr)) => {
+            let mut pts = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                pts.push(crate::mathx::parse_vec3(item, &format!("nodes[{i}]"))?);
+            }
+            Some(pts)
+        }
+        _ => return Err("nodes must be an array of [x, y, z] coordinates".into()),
+    };
+    let mut cfg = MstSkeletonConfig::default();
+    if let Some(name) = args.get("name").and_then(Json::as_str) {
+        if !name.trim().is_empty() {
+            cfg.name = name.to_string();
+        }
+    }
+    if let Some(v) = args.get("voxel_size").and_then(Json::as_f64) {
+        cfg.voxel_size = v as f32;
+    }
+    if let Some(v) = args.get("voxel_resolution").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (8.0..=256.0).contains(&v) {
+            cfg.voxel_resolution = v as usize;
+        } else {
+            return Err("voxel_resolution must be an integer in 8..=256".into());
+        }
+    }
+    if let Some(v) = args.get("outside_penalty").and_then(Json::as_f64) {
+        cfg.outside_penalty = v;
+    }
+    if let Some(v) = args.get("edge_samples").and_then(Json::as_f64) {
+        if v.is_finite() && v.fract() == 0.0 && (1.0..=64.0).contains(&v) {
+            cfg.edge_samples = v as usize;
+        } else {
+            return Err("edge_samples must be an integer in 1..=64".into());
+        }
+    }
+    let res = extract_mst_skeleton(&mesh, nodes_override.as_deref(), &cfg)?;
+    Ok(res.to_json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +979,89 @@ mod tests {
         // At 45 deg A-pose, tail.z < head.z and tail.x > head.x
         assert!(b_after.tail.z < b_after.head.z);
         assert!(b_after.tail.x > b_after.head.x);
+    }
+
+    #[test]
+    fn mst_skeleton_avoids_air_shortcut_picks_deep_root_and_clips_leaf_tails() {
+        // Build a solid inverted-U creature (pelvis crossbar + left & right legs separated by air).
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let mut add_box = |lo: Vec3, hi: Vec3| {
+            let base = positions.len();
+            let c = |x: bool, y: bool, z: bool| {
+                Vec3::new(
+                    if x { hi.x } else { lo.x },
+                    if y { hi.y } else { lo.y },
+                    if z { hi.z } else { lo.z },
+                )
+            };
+            positions.extend_from_slice(&[
+                c(false, false, false),
+                c(true, false, false),
+                c(true, true, false),
+                c(false, true, false),
+                c(false, false, true),
+                c(true, false, true),
+                c(true, true, true),
+                c(false, true, true),
+            ]);
+            for [a, b, d] in [
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [2, 3, 7],
+                [2, 7, 6],
+                [1, 2, 6],
+                [1, 6, 5],
+                [0, 4, 7],
+                [0, 7, 3],
+            ] {
+                triangles.push([base + a, base + b, base + d]);
+            }
+        };
+        // Thick torso crossbar: x in [-0.6, 0.6], y in [-0.3, 0.3], z in [0.8, 1.4]
+        add_box(Vec3::new(-0.6, -0.3, 0.8), Vec3::new(0.6, 0.3, 1.4));
+        // Left leg: x in [0.15, 0.55], y in [-0.15, 0.15], z in [0.0, 0.85]
+        add_box(Vec3::new(0.15, -0.15, 0.0), Vec3::new(0.55, 0.15, 0.85));
+        // Right leg: x in [-0.55, -0.15], y in [-0.15, 0.15], z in [0.0, 0.85]
+        add_box(Vec3::new(-0.55, -0.15, 0.0), Vec3::new(-0.15, 0.15, 0.85));
+
+        let mesh = crate::skin_metrics::MetricMesh {
+            positions,
+            triangles,
+        };
+        // Explicit skeleton nodes: torso center, left hip, left ankle, right hip, right ankle.
+        // Note: ankle-to-ankle distance (0.70) is shorter than hip->ankle (0.95), so an unpenalized
+        // MST would shortcut across empty air between the ankles! With outside_penalty, MST must stay inside.
+        let nodes = vec![
+            Vec3::new(0.0, 0.0, 1.1),    // deep torso center
+            Vec3::new(0.35, 0.0, 1.1),   // left hip
+            Vec3::new(0.35, 0.0, 0.15),  // left ankle (leaf)
+            Vec3::new(-0.35, 0.0, 1.1),  // right hip
+            Vec3::new(-0.35, 0.0, 0.15), // right ankle (leaf)
+        ];
+        let cfg = MstSkeletonConfig {
+            name: "u_creature".into(),
+            voxel_resolution: 32,
+            outside_penalty: 20.0,
+            ..MstSkeletonConfig::default()
+        };
+        let res = extract_mst_skeleton(&mesh, Some(&nodes), &cfg).unwrap();
+        assert!(res.rig.validate().is_empty(), "{:?}", res.rig.validate());
+        assert!(res.rig.is_topologically_ordered());
+        assert_eq!(
+            res.outside_edge_count, 0,
+            "MST must not shortcut across air gap"
+        );
+        assert_eq!(res.leaf_count, 2);
+        // Volumetric root must be the deep torso center at (0, 0, 1.1).
+        assert!((res.rig.bones[0].head - Vec3::new(0.0, 0.0, 1.1)).length() < 1e-4);
+        // Leaf bone tails must be clipped inside z >= 0.0.
+        for b in &res.rig.bones {
+            assert!(b.tail.z >= 0.0, "leaf tail escaped below floor: {:?}", b);
+        }
     }
 }
