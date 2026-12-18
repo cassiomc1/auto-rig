@@ -1205,6 +1205,8 @@ impl Default for VoxelGeodesicConfig {
 /// Configuration for [`bind_volumetric_geodesic`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolumetricGeodesicConfig {
+    /// Maximum gap in meters to an entirely occluded shell. Zero disables linking.
+    pub link_dis: f64,
     pub max_influences: usize,
     pub falloff: VoxelFalloff,
     pub alpha: f64,
@@ -1214,6 +1216,7 @@ pub struct VolumetricGeodesicConfig {
 impl Default for VolumetricGeodesicConfig {
     fn default() -> Self {
         Self {
+            link_dis: 0.05,
             max_influences: 4,
             falloff: VoxelFalloff::Square,
             alpha: 2.0,
@@ -1468,56 +1471,7 @@ pub fn bind_voxel_geodesic(
                 adj[v].push((u, len));
             }
         }
-        let reached: Vec<usize> = (0..positions.len())
-            .filter(|&i| vert_dists[i].iter().any(|d| d.is_finite()))
-            .collect();
-        let unreached: Vec<usize> = (0..positions.len())
-            .filter(|&i| vert_dists[i].iter().all(|d| !d.is_finite()))
-            .collect();
-        if !reached.is_empty() && !unreached.is_empty() {
-            let mut bridged_seeds: Vec<usize> = Vec::new();
-            for &u in &unreached {
-                let mut best: Option<(usize, f64)> = None;
-                for &r in &reached {
-                    let d = f64::from((positions[u] - positions[r]).length());
-                    if d <= cfg.link_dis && best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((r, d));
-                    }
-                }
-                if let Some((r, d_link)) = best {
-                    let src = vert_dists[r].clone();
-                    for (dst, d_src) in vert_dists[u].iter_mut().zip(src) {
-                        if d_src.is_finite() {
-                            *dst = d_src + d_link;
-                        }
-                    }
-                    bridged_seeds.push(u);
-                }
-            }
-            // Propagate bridged distances across the remaining vertices of the disconnected shell.
-            if !bridged_seeds.is_empty() {
-                for (bi, _) in bones.iter().enumerate() {
-                    let mut heap = BinaryHeap::new();
-                    for &s in &bridged_seeds {
-                        if vert_dists[s][bi].is_finite() {
-                            heap.push(GeodesicVisit(vert_dists[s][bi], s));
-                        }
-                    }
-                    while let Some(GeodesicVisit(d, u)) = heap.pop() {
-                        if d > vert_dists[u][bi] {
-                            continue;
-                        }
-                        for &(v, elen) in &adj[u] {
-                            let nd = d + elen;
-                            if nd < vert_dists[v][bi] {
-                                vert_dists[v][bi] = nd;
-                                heap.push(GeodesicVisit(nd, v));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        bridge_shells(positions, &adj, &mut vert_dists, cfg.link_dis);
     }
 
     let mut weights = Vec::with_capacity(positions.len());
@@ -1553,6 +1507,89 @@ pub fn bind_voxel_geodesic(
     })
 }
 
+/// Borrow distances only from the initially reached surface. A new shell cannot
+/// seed another across a second gap. Propagation follows its triangle edges.
+fn bridge_shells(
+    positions: &[Vec3],
+    adj: &[Vec<(usize, f64)>],
+    vert_dists: &mut [Vec<f64>],
+    link_dis: f64,
+) {
+    use std::collections::BinaryHeap;
+    let reached: Vec<usize> = (0..positions.len())
+        .filter(|&i| vert_dists[i].iter().any(|d| d.is_finite()))
+        .collect();
+    let unreached: Vec<usize> = (0..positions.len())
+        .filter(|&i| vert_dists[i].iter().all(|d| !d.is_finite()))
+        .collect();
+    if !reached.is_empty() && !unreached.is_empty() {
+        // A radius query needs at most 27 buckets. Keep the original vertex
+        // index as a tie breaker so hash iteration cannot change the binding.
+        let cell = |p: Vec3| wide(p).map(|x| (x / link_dis).floor() as i64);
+        let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        for &r in &reached {
+            grid.entry(cell(positions[r])).or_default().push(r);
+        }
+        let mut bridged_seeds: Vec<usize> = Vec::new();
+        for &u in &unreached {
+            let mut best: Option<(usize, f64)> = None;
+            let [x, y, z] = cell(positions[u]);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let key = [
+                            x.saturating_add(dx),
+                            y.saturating_add(dy),
+                            z.saturating_add(dz),
+                        ];
+                        let Some(bucket) = grid.get(&key) else {
+                            continue;
+                        };
+                        for &r in bucket {
+                            let d = f64::from((positions[u] - positions[r]).length());
+                            if d <= link_dis && best.is_none_or(|(v, bd)| (d, r) < (bd, v)) {
+                                best = Some((r, d));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((r, d_link)) = best {
+                let src = vert_dists[r].clone();
+                for (dst, d_src) in vert_dists[u].iter_mut().zip(src) {
+                    if d_src.is_finite() {
+                        *dst = d_src + d_link;
+                    }
+                }
+                bridged_seeds.push(u);
+            }
+        }
+        // Propagate bridged distances across the remaining vertices of the disconnected shell.
+        if !bridged_seeds.is_empty() {
+            for bi in 0..vert_dists[0].len() {
+                let mut heap = BinaryHeap::new();
+                for &s in &bridged_seeds {
+                    if vert_dists[s][bi].is_finite() {
+                        heap.push(GeodesicVisit(vert_dists[s][bi], s));
+                    }
+                }
+                while let Some(GeodesicVisit(d, u)) = heap.pop() {
+                    if d > vert_dists[u][bi] {
+                        continue;
+                    }
+                    for &(v, elen) in &adj[u] {
+                        let nd = d + elen;
+                        if nd < vert_dists[v][bi] {
+                            vert_dists[v][bi] = nd;
+                            heap.push(GeodesicVisit(nd, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Visibility-gated volumetric geodesic skinning (clean-room ray-visibility + surface Dijkstra).
 ///
 /// For each bone segment, casts a visibility ray via [`crate::surface::Bvh::ray_filtered`]
@@ -1577,6 +1614,9 @@ pub fn bind_volumetric_geodesic(
     }
     if positions.is_empty() || triangles.is_empty() {
         return Err("volumetric geodesic binding requires a non-empty triangle mesh".into());
+    }
+    if !cfg.link_dis.is_finite() || cfg.link_dis < 0.0 {
+        return Err("link_dis must be non-negative and finite".into());
     }
     validate_geodesic_bones(bones)?;
 
@@ -1669,6 +1709,25 @@ pub fn bind_volumetric_geodesic(
 
         for (vi, &d) in dist.iter().enumerate() {
             vert_dists[vi][bi] = d;
+        }
+    }
+
+    if cfg.link_dis > 0.0 {
+        let missing = |rows: &[Vec<f64>]| {
+            rows.iter()
+                .filter(|row| row.iter().all(|d| !d.is_finite()))
+                .count()
+        };
+        let before = missing(&vert_dists);
+        if before > 0 {
+            bridge_shells(positions, &adj, &mut vert_dists, cfg.link_dis);
+            let repaired = before - missing(&vert_dists);
+            if repaired > 0 {
+                warnings.push(format!(
+                    "{repaired} vertices linked across occluded shells within {:.4} m",
+                    cfg.link_dis
+                ));
+            }
         }
     }
 
@@ -1873,6 +1932,9 @@ pub fn bind_volumetric_geodesic_json(
     }
     if let Some(v) = args.get("clean_threshold").and_then(Json::as_f64) {
         cfg.clean_threshold = v as f32;
+    }
+    if let Some(value) = args.get("link_dis") {
+        cfg.link_dis = value.as_f64().ok_or("link_dis must be numeric")?;
     }
     let result = bind_volumetric_geodesic(&mesh.positions, &mesh.triangles, &bones, &cfg)?;
     Ok(binding_to_json(
@@ -2519,6 +2581,53 @@ mod tests {
             // Far disconnected box beyond link_dis stays unweighted.
             assert!(res.unweighted_vertices.contains(&far_base));
         }
+    }
+
+    #[test]
+    fn volumetric_geodesic_repairs_only_nearby_occluded_shells() {
+        let mut pos = Vec::new();
+        let mut tris = Vec::new();
+        append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        let shell = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(1.03, 0.0, 0.0),
+            Vec3::new(1.12, 1.0, 1.0),
+        );
+        let remote = append_box(
+            &mut pos,
+            &mut tris,
+            Vec3::new(1.15, 0.0, 0.0),
+            Vec3::new(1.25, 1.0, 1.0),
+        );
+        let bones = [GeodesicBone {
+            name: "body".into(),
+            head: Vec3::new(0.5, 0.5, 0.1),
+            tail: Vec3::new(0.5, 0.5, 0.9),
+        }];
+        let mut cfg = VolumetricGeodesicConfig::default();
+        let linked = bind_volumetric_geodesic(&pos, &tris, &bones, &cfg).unwrap();
+        assert_eq!(
+            linked.unweighted_vertices,
+            (remote..pos.len()).collect::<Vec<_>>()
+        );
+        for row in &linked.weights[shell..remote] {
+            assert_eq!(row, &[("body".to_string(), 1.0)]);
+        }
+        cfg.link_dis = 0.0;
+        let strict = bind_volumetric_geodesic(&pos, &tris, &bones, &cfg).unwrap();
+        assert_eq!(
+            strict.unweighted_vertices,
+            (shell..pos.len()).collect::<Vec<_>>()
+        );
+        assert_eq!(strict.weights[..shell], linked.weights[..shell]);
+        cfg.link_dis = -0.1;
+        assert!(bind_volumetric_geodesic(&pos, &tris, &bones, &cfg).is_err());
     }
 
     #[test]

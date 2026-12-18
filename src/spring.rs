@@ -629,6 +629,25 @@ pub struct DetectedSpringChain {
 }
 
 impl DetectedSpringChain {
+    /// Secondary rotation envelope. A guide's first joint stays with the
+    /// skull. Short fringe must not swing through the face like a long braid.
+    pub fn hair_flex(&self) -> Vec<f32> {
+        if self.category != SpringCategory::Hair {
+            return vec![];
+        }
+        let short = ["bang", "fringe", "franja", "front"]
+            .iter()
+            .any(|s| self.name.contains(s));
+        let limit = if short { 0.36 } else { 1.0 };
+        let n = self.bones.len();
+        (0..n)
+            .map(|index| {
+                let t = index as f32 / n.saturating_sub(1).max(1) as f32;
+                limit * t * t * (3.0 - 2.0 * t)
+            })
+            .collect()
+    }
+
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
             ("name".into(), Json::s(&self.name)),
@@ -646,6 +665,15 @@ impl DetectedSpringChain {
                 Json::Arr(self.bones.iter().map(|b| Json::s(b)).collect()),
             ),
             ("bone_count".into(), Json::num(self.bones.len() as f64)),
+            (
+                "hair_flex".into(),
+                Json::Arr(
+                    self.hair_flex()
+                        .into_iter()
+                        .map(|v| Json::num(f64::from(v)))
+                        .collect(),
+                ),
+            ),
             ("stiffness".into(), Json::num(f64::from(self.stiffness))),
             ("damping".into(), Json::num(f64::from(self.damping))),
             (
@@ -663,10 +691,16 @@ impl DetectedSpringChain {
 
 /// Classify a bone name into a secondary [`SpringCategory`], or `None` for primary rigid skeleton bones.
 pub fn classify_spring_category(bone_name: &str) -> Option<SpringCategory> {
-    let lower = bone_name.to_ascii_lowercase();
+    let lower = bone_name.to_lowercase();
     let local = lower.rsplit(':').next().unwrap_or(&lower);
     if [
         "hair",
+        "cabelo",
+        "franja",
+        "tranca",
+        "trança", // pt-ok: accented rig label
+        "mecha",
+        "fringe",
         "bang",
         "ponytail",
         "ahoge",
@@ -678,6 +712,8 @@ pub fn classify_spring_category(bone_name: &str) -> Option<SpringCategory> {
     ]
     .iter()
     .any(|k| local.contains(k))
+        && !local.contains("chair")
+        && !local.contains("mechan")
     {
         return Some(SpringCategory::Hair);
     }
@@ -798,7 +834,7 @@ pub fn detect_secondary_spring_chains(bones: &[SpringBoneInput]) -> Vec<Detected
                 continue;
             }
             match b.parent.as_deref() {
-                Some(p) if sec_cat.contains_key(p) => {
+                Some(p) if sec_cat.get(p) == sec_cat.get(b.name.as_str()) => {
                     sec_children.entry(p).or_default().push(b.name.as_str());
                 }
                 _ => roots.push(b.name.as_str()),
@@ -999,6 +1035,43 @@ pub fn detect_spring_chains_json(args: &Json) -> Result<Json, String> {
 mod tests {
     use super::*;
     use crate::kinematics::simulate_spring_chain;
+
+    #[test]
+    fn hair_pins_roots_and_limits_fringe() {
+        assert_eq!(classify_spring_category("DeskChair"), None);
+        assert_eq!(classify_spring_category("MechanicalArm"), None);
+        use crate::naming::{classify_anatomical_part, AnatomicalPart};
+        assert_ne!(classify_anatomical_part("DeskChair"), AnatomicalPart::Hair);
+        assert_eq!(
+            classify_anatomical_part("Rig:TRANÇA_02"), // pt-ok: imported bone name
+            AnatomicalPart::Hair
+        );
+        assert_eq!(
+            classify_spring_category("Head:Mecha.L.003"),
+            Some(SpringCategory::Hair)
+        );
+        let bones: Vec<_> = ["Head", "Franja_1", "Franja_2", "Franja_3", "Ribbon_1"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| SpringBoneInput {
+                name: n.to_string(),
+                parent: if i == 0 {
+                    None
+                } else {
+                    Some(["Head", "Franja_1", "Franja_2", "Franja_3"][i - 1].to_string())
+                },
+            })
+            .collect();
+        let chains = detect_secondary_spring_chains(&bones);
+        let fringe = chains
+            .iter()
+            .find(|c| c.category == SpringCategory::Hair)
+            .unwrap();
+        assert_eq!(fringe.hair_flex(), vec![0., 0.18, 0.36]);
+        assert!(chains
+            .iter()
+            .any(|c| c.anchor_parent.as_deref() == Some("Franja_3")));
+    }
 
     fn hanging_chain() -> (Vec<Vec<Vec3>>, Vec<Vec3>) {
         let offsets = vec![vec![Vec3::new(0.0, 0.0, -0.2); 4]];

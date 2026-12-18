@@ -1485,6 +1485,7 @@ pub fn tools_list() -> Json {
                     ("falloff", prop_str("Weight falloff kernel: square | exp (default: square)")),
                     ("alpha", prop_num("Falloff exponent/rate (default: 2.0)")),
                     ("clean_threshold", prop_num("Small-weight cleanup threshold (default: 0.01)")),
+                    ("link_dis", prop_num("Maximum gap to a fully occluded shell, in meters (default 0.05, 0 disables)")),
                 ],
                 &[],
             ),
@@ -1541,6 +1542,15 @@ pub fn tools_list() -> Json {
                 ],
                 &[],
             ),
+        ),
+        tool_def(
+            "generate_hair_bones",
+            "Create ordered hair bones and normalized guide bindings from root-to-tip paths, with optional HairDeck chain predictions.",
+            schema_obj(vec![
+                ("anchor_parent", prop_str("Name of the existing head bone")),
+                ("guides", obj(vec![("type", Json::s("array")), ("description", Json::s("Objects with path: xyz points, optional segments, fringe and normalized samples"))])),
+                ("predictions", obj(vec![("type", Json::s("array")), ("description", Json::s("Optional chains in the same rest space"))])),
+            ], &["anchor_parent", "guides"]),
         ),
         tool_def(
             "detect_spring_chains",
@@ -3273,6 +3283,9 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
             audit::classify_parts_json(args).map_err(|e| classify_module_error("audit", e))
         }
 
+        "generate_hair_bones" => {
+            crate::hair::generate(args).map_err(|e| classify_module_error("hair", e))
+        }
         "detect_spring_chains" => {
             spring::detect_spring_chains_json(args).map_err(|e| classify_module_error("spring", e))
         }

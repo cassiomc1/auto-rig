@@ -71,6 +71,7 @@ USAGE:
   arp-clone refine-rig <spec.json> [--out FILE]
   arp-clone mst-skeleton <mesh.json> [--out FILE]
   arp-clone classify-parts [<bones_or_rig.json>] [--preset P] [--out FILE]
+  arp-clone generate-hair-bones <guides.json> [--out FILE]
   arp-clone detect-springs [<bones_or_rig.json>] [--preset P] [--out FILE]
   arp-clone face-shapes <face.json> [--out FILE]
   arp-clone transfer-weights <garment.json> [--out FILE]
@@ -1126,6 +1127,12 @@ fn main() {
             if audit_failed || unweighted {
                 exit(1);
             }
+        }
+        "generate-hair-bones" => {
+            let path = args.pos(0, "hair guide JSON");
+            let input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let result = arp_clone::hair::generate(&input).unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&result), args.flag("out"));
         }
         "classify-parts" | "detect-springs" => {
             let input = if let Some(preset) = args.flag("preset") {

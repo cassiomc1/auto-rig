@@ -25,6 +25,7 @@ pub mod facial;
 pub mod garment_fit;
 pub mod glb_anim;
 pub mod gltf;
+pub mod hair;
 pub mod json;
 pub mod kinematics;
 pub mod mathx;
