@@ -115,6 +115,26 @@ impl RigDef {
         self.bones.iter().find(|b| b.name == name)
     }
 
+    /// True when every bone with a parent appears strictly after its parent (`parent_index < bone_index`),
+    /// enabling deterministic single-pass forward traversal.
+    pub fn is_topologically_ordered(&self) -> bool {
+        let index_of: HashMap<&str, usize> = self
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+        for (i, b) in self.bones.iter().enumerate() {
+            if let Some(parent) = &b.parent {
+                match index_of.get(parent.as_str()) {
+                    Some(&pi) if pi < i => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// Validate hierarchy, bone geometry, and unit scale; an empty list means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();

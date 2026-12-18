@@ -20,6 +20,165 @@ use crate::skin_metrics::{
 };
 use std::collections::HashSet;
 
+/// Left/right count balance for a paired anatomical region (arms, hands, legs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartSymmetry {
+    pub pair: String,
+    pub left_count: usize,
+    pub right_count: usize,
+    pub symmetric: bool,
+}
+
+/// Per-part anatomical coverage breakdown, L/R symmetry per part, canonical ordering,
+/// and detected secondary spring chains.
+#[derive(Debug, Clone)]
+pub struct PartCoverageReport {
+    pub total_bones: usize,
+    pub counts_by_part: std::collections::BTreeMap<String, usize>,
+    pub bones_by_part: std::collections::BTreeMap<String, Vec<String>>,
+    pub symmetry: Vec<PartSymmetry>,
+    pub all_parts_symmetric: bool,
+    pub canonical_order: Vec<String>,
+    pub spring_chains: Vec<crate::spring::DetectedSpringChain>,
+}
+
+impl PartCoverageReport {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("total_bones".into(), Json::num(self.total_bones as f64)),
+            (
+                "counts_by_part".into(),
+                Json::obj(
+                    self.counts_by_part
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), Json::num(v as f64)))
+                        .collect(),
+                ),
+            ),
+            (
+                "bones_by_part".into(),
+                Json::obj(
+                    self.bones_by_part
+                        .iter()
+                        .map(|(k, list)| {
+                            (
+                                k.clone(),
+                                Json::Arr(list.iter().map(|s| Json::s(s)).collect()),
+                            )
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "symmetry".into(),
+                Json::Arr(
+                    self.symmetry
+                        .iter()
+                        .map(|s| {
+                            Json::obj(vec![
+                                ("pair".into(), Json::s(&s.pair)),
+                                ("left_count".into(), Json::num(s.left_count as f64)),
+                                ("right_count".into(), Json::num(s.right_count as f64)),
+                                ("symmetric".into(), Json::Bool(s.symmetric)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "all_parts_symmetric".into(),
+                Json::Bool(self.all_parts_symmetric),
+            ),
+            (
+                "canonical_order".into(),
+                Json::Arr(self.canonical_order.iter().map(|s| Json::s(s)).collect()),
+            ),
+            (
+                "spring_chain_count".into(),
+                Json::num(self.spring_chains.len() as f64),
+            ),
+            (
+                "spring_chains".into(),
+                Json::Arr(
+                    self.spring_chains
+                        .iter()
+                        .map(crate::spring::DetectedSpringChain::to_json)
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+}
+
+/// Compute anatomical part coverage, per-part L/R symmetry, canonical ordering, and
+/// detected secondary spring chains for any bone list.
+pub fn audit_part_coverage(bones: &[crate::spring::SpringBoneInput]) -> PartCoverageReport {
+    use crate::naming::{canonical_part_order_with_parents, part_coverage, AnatomicalPart};
+    let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();
+    let grouped = part_coverage(&names);
+    let mut counts_by_part = std::collections::BTreeMap::new();
+    let mut bones_by_part = std::collections::BTreeMap::new();
+    for part in AnatomicalPart::ALL {
+        let list = grouped.get(&part).cloned().unwrap_or_default();
+        counts_by_part.insert(part.as_str().to_string(), list.len());
+        if !list.is_empty() {
+            bones_by_part.insert(part.as_str().to_string(), list);
+        }
+    }
+    let count_of = |part: AnatomicalPart| grouped.get(&part).map_or(0, Vec::len);
+    let symmetry = [
+        ("arm", AnatomicalPart::LeftArm, AnatomicalPart::RightArm),
+        ("hand", AnatomicalPart::LeftHand, AnatomicalPart::RightHand),
+        ("leg", AnatomicalPart::LeftLeg, AnatomicalPart::RightLeg),
+    ]
+    .into_iter()
+    .map(|(pair, l, r)| {
+        let lc = count_of(l);
+        let rc = count_of(r);
+        PartSymmetry {
+            pair: pair.to_string(),
+            left_count: lc,
+            right_count: rc,
+            symmetric: lc == rc,
+        }
+    })
+    .collect::<Vec<_>>();
+    let all_parts_symmetric = symmetry.iter().all(|s| s.symmetric);
+    let pairs: Vec<(String, Option<String>)> = bones
+        .iter()
+        .map(|b| (b.name.clone(), b.parent.clone()))
+        .collect();
+    let canonical_order = canonical_part_order_with_parents(&pairs);
+    let spring_chains = crate::spring::detect_secondary_spring_chains(bones);
+    PartCoverageReport {
+        total_bones: bones.len(),
+        counts_by_part,
+        bones_by_part,
+        symmetry,
+        all_parts_symmetric,
+        canonical_order,
+        spring_chains,
+    }
+}
+
+/// Convenience helper: run [`audit_part_coverage`] on a `RigDef`'s derived deform bones.
+pub fn audit_rig_parts(rig: &RigDef) -> PartCoverageReport {
+    let inputs: Vec<crate::spring::SpringBoneInput> = derive_deform_bones(rig)
+        .into_iter()
+        .map(|b| crate::spring::SpringBoneInput {
+            name: b.name,
+            parent: b.parent,
+        })
+        .collect();
+    audit_part_coverage(&inputs)
+}
+
+/// JSON adapter for CLI `classify-parts` and MCP `classify_rig_parts`.
+pub fn classify_parts_json(args: &Json) -> Result<Json, String> {
+    let inputs = crate::spring::parse_spring_bone_inputs(args)?;
+    Ok(audit_part_coverage(&inputs).to_json())
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditGate {
     pub id: String,
@@ -34,6 +193,7 @@ pub struct AuditReport {
     pub total: usize,
     pub gates: Vec<AuditGate>,
     pub recommendations: Vec<String>,
+    pub part_coverage: PartCoverageReport,
 }
 
 impl AuditReport {
@@ -61,6 +221,7 @@ impl AuditReport {
                 "recommendations".into(),
                 Json::Arr(self.recommendations.iter().map(|s| Json::s(s)).collect()),
             ),
+            ("part_coverage".into(), self.part_coverage.to_json()),
         ])
     }
 }
@@ -275,12 +436,14 @@ pub fn audit_rig_with(rig: &RigDef, inputs: &AuditInputs) -> AuditReport {
     } else {
         ((100.0 * passed as f32 / total as f32).round()) as u32
     };
+    let part_coverage = audit_rig_parts(rig);
     AuditReport {
         score,
         passed,
         total,
         gates,
         recommendations: recs,
+        part_coverage,
     }
 }
 
@@ -959,6 +1122,644 @@ fn animation_angular_velocity(a: [f64; 4], b: [f64; 4], dt: f64) -> [f64; 3] {
     std::array::from_fn(|i| (d[i] / len) * angle / dt)
 }
 
+// ---------------------------------------------------------------------------
+// Kinematic Clip Auditor (foot sliding, joint inversion, IK over-reach, jumps)
+// ---------------------------------------------------------------------------
+
+/// Category of physical anomaly detected in an evaluated/retargeted clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KinematicIssueKind {
+    FootSliding,
+    JointInversion,
+    IkOverReach,
+    VelocityJump,
+}
+
+impl KinematicIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FootSliding => "foot_sliding",
+            Self::JointInversion => "joint_inversion",
+            Self::IkOverReach => "ik_over_reach",
+            Self::VelocityJump => "velocity_jump",
+        }
+    }
+}
+
+/// Severity of a kinematic clip issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Warning,
+    Error,
+}
+
+impl IssueSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Limb anatomical role (leg vs arm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimbKind {
+    Leg,
+    Arm,
+}
+
+impl LimbKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "leg" => Ok(Self::Leg),
+            "arm" => Ok(Self::Arm),
+            other => Err(format!("unknown limb kind '{other}' (expected leg|arm)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Leg => "leg",
+            Self::Arm => "arm",
+        }
+    }
+}
+
+/// Metadata for a two-bone limb chain (hip->knee->foot or shoulder->elbow->hand).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimbChainMeta {
+    pub name: String,
+    pub kind: LimbKind,
+    pub root_bone: String,
+    pub mid_bone: String,
+    pub end_bone: String,
+    /// Optional explicit IK target bone name; falls back to `end_bone` when `None`.
+    pub target_bone: Option<String>,
+    pub upper_len: f64,
+    pub lower_len: f64,
+    /// Expected bend direction (world space or facing plane); e.g. `[0, -1, 0]` for knees, `[0, 1, 0]` for elbows.
+    pub bend_hint: Vec3,
+}
+
+impl LimbChainMeta {
+    pub fn to_json(&self) -> Json {
+        let mut fields = vec![
+            ("name".into(), Json::s(&self.name)),
+            ("kind".into(), Json::s(self.kind.as_str())),
+            ("root_bone".into(), Json::s(&self.root_bone)),
+            ("mid_bone".into(), Json::s(&self.mid_bone)),
+            ("end_bone".into(), Json::s(&self.end_bone)),
+            ("upper_len".into(), Json::num(self.upper_len)),
+            ("lower_len".into(), Json::num(self.lower_len)),
+            (
+                "bend_hint".into(),
+                Json::Arr(vec![
+                    Json::num(self.bend_hint.x as f64),
+                    Json::num(self.bend_hint.y as f64),
+                    Json::num(self.bend_hint.z as f64),
+                ]),
+            ),
+        ];
+        if let Some(t) = &self.target_bone {
+            fields.push(("target_bone".into(), Json::s(t)));
+        }
+        Json::obj(fields)
+    }
+}
+
+/// Thresholds and timing configuration for [`audit_kinematic_clip`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KinematicAuditConfig {
+    pub fps: f64,
+    pub ground_z: f64,
+    /// Height above `ground_z` within which a foot is considered in stance contact (meters).
+    pub stance_height_threshold: f64,
+    /// Maximum allowed horizontal XY displacement per frame during stance (meters/frame).
+    pub foot_slide_threshold: f64,
+    /// Maximum allowed reach beyond `upper_len + lower_len` (meters).
+    pub over_reach_tolerance: f64,
+    /// Dot product threshold between actual bend direction and `bend_hint` below which inversion is reported.
+    pub inversion_dot_threshold: f64,
+    /// Maximum allowed end-effector speed on non-cut frames (meters/second).
+    pub max_end_effector_speed: f64,
+    /// Optional explicit per-frame distance cap (meters/frame), overriding `max_end_effector_speed / fps`.
+    pub max_jump_distance: Option<f64>,
+    /// Frame indices representing hard camera/shot cuts; frame-to-frame checks into these frames are skipped.
+    pub cut_frames: Vec<usize>,
+}
+
+impl Default for KinematicAuditConfig {
+    fn default() -> Self {
+        Self {
+            fps: 30.0,
+            ground_z: 0.0,
+            stance_height_threshold: 0.05,
+            foot_slide_threshold: 0.025,
+            over_reach_tolerance: 0.015,
+            inversion_dot_threshold: -0.05,
+            max_end_effector_speed: 12.0,
+            max_jump_distance: None,
+            cut_frames: Vec::new(),
+        }
+    }
+}
+
+/// Input clip for [`audit_kinematic_clip`].
+#[derive(Debug, Clone)]
+pub struct KinematicClipInput {
+    pub frames: Vec<std::collections::BTreeMap<String, Vec3>>,
+    pub feet: Vec<String>,
+    pub end_effectors: Vec<String>,
+    pub limbs: Vec<LimbChainMeta>,
+    pub config: KinematicAuditConfig,
+}
+
+/// One detected physical anomaly in a kinematic clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KinematicIssue {
+    pub kind: KinematicIssueKind,
+    pub frame: usize,
+    pub bone: String,
+    pub measured: f64,
+    pub threshold: f64,
+    pub severity: IssueSeverity,
+    pub detail: String,
+}
+
+impl KinematicIssue {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("kind".into(), Json::s(self.kind.as_str())),
+            ("frame".into(), Json::num(self.frame as f64)),
+            ("bone".into(), Json::s(&self.bone)),
+            ("measured".into(), Json::num(self.measured)),
+            ("threshold".into(), Json::num(self.threshold)),
+            ("severity".into(), Json::s(self.severity.as_str())),
+            ("detail".into(), Json::s(&self.detail)),
+        ])
+    }
+}
+
+/// Structured report from [`audit_kinematic_clip`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KinematicAuditReport {
+    pub ok: bool,
+    pub frame_count: usize,
+    pub fps: f64,
+    pub issue_count: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub issues: Vec<KinematicIssue>,
+    pub counts_by_kind: std::collections::BTreeMap<String, usize>,
+}
+
+impl KinematicAuditReport {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("ok".into(), Json::Bool(self.ok)),
+            ("frame_count".into(), Json::num(self.frame_count as f64)),
+            ("fps".into(), Json::num(self.fps)),
+            ("issue_count".into(), Json::num(self.issue_count as f64)),
+            ("error_count".into(), Json::num(self.error_count as f64)),
+            ("warning_count".into(), Json::num(self.warning_count as f64)),
+            (
+                "summary".into(),
+                Json::obj(
+                    self.counts_by_kind
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Json::num(*v as f64)))
+                        .collect(),
+                ),
+            ),
+            (
+                "issues".into(),
+                Json::Arr(self.issues.iter().map(KinematicIssue::to_json).collect()),
+            ),
+        ])
+    }
+}
+
+fn dist3_f64(a: Vec3, b: Vec3) -> f64 {
+    let dx = f64::from(a.x) - f64::from(b.x);
+    let dy = f64::from(a.y) - f64::from(b.y);
+    let dz = f64::from(a.z) - f64::from(b.z);
+    dx.hypot(dy).hypot(dz)
+}
+
+/// Audit an evaluated/retargeted clip of per-frame bone world positions for foot sliding,
+/// pole-vector / joint inversion (elbow/knee flips), IK over-reach, and end-effector
+/// velocity jumps (teleports on non-cut frames).
+pub fn audit_kinematic_clip(input: &KinematicClipInput) -> Result<KinematicAuditReport, String> {
+    let cfg = &input.config;
+    if !cfg.fps.is_finite() || cfg.fps <= 0.0 {
+        return Err("fps must be finite and positive".into());
+    }
+    if !cfg.ground_z.is_finite()
+        || !cfg.stance_height_threshold.is_finite()
+        || cfg.stance_height_threshold < 0.0
+        || !cfg.foot_slide_threshold.is_finite()
+        || cfg.foot_slide_threshold < 0.0
+        || !cfg.over_reach_tolerance.is_finite()
+        || cfg.over_reach_tolerance < 0.0
+        || !cfg.inversion_dot_threshold.is_finite()
+        || !cfg.max_end_effector_speed.is_finite()
+        || cfg.max_end_effector_speed <= 0.0
+    {
+        return Err("kinematic audit thresholds must be finite and valid".into());
+    }
+    if let Some(mj) = cfg.max_jump_distance {
+        if !mj.is_finite() || mj <= 0.0 {
+            return Err("max_jump_distance must be finite and positive".into());
+        }
+    }
+    if input.frames.is_empty() {
+        return Err("at least one frame is required".into());
+    }
+    for limb in &input.limbs {
+        if !limb.upper_len.is_finite()
+            || limb.upper_len <= 0.0
+            || !limb.lower_len.is_finite()
+            || limb.lower_len <= 0.0
+        {
+            return Err(format!(
+                "limb '{}' upper_len and lower_len must be finite and positive",
+                limb.name
+            ));
+        }
+        if !limb.bend_hint.is_finite() || limb.bend_hint.length() < 1e-6 {
+            return Err(format!(
+                "limb '{}' bend_hint must be finite and non-zero",
+                limb.name
+            ));
+        }
+    }
+
+    let cuts: HashSet<usize> = cfg.cut_frames.iter().copied().collect();
+    let feet: Vec<String> = if input.feet.is_empty() {
+        input
+            .limbs
+            .iter()
+            .filter(|l| l.kind == LimbKind::Leg)
+            .map(|l| l.end_bone.clone())
+            .collect()
+    } else {
+        input.feet.clone()
+    };
+    let end_effectors: Vec<String> = if input.end_effectors.is_empty() {
+        let mut set = std::collections::BTreeSet::new();
+        for f in &feet {
+            set.insert(f.clone());
+        }
+        for l in &input.limbs {
+            set.insert(l.end_bone.clone());
+        }
+        set.into_iter().collect()
+    } else {
+        input.end_effectors.clone()
+    };
+
+    let max_step = cfg
+        .max_jump_distance
+        .unwrap_or(cfg.max_end_effector_speed / cfg.fps);
+    let mut issues: Vec<KinematicIssue> = Vec::new();
+
+    for (frame_idx, frame) in input.frames.iter().enumerate() {
+        // 1 & 2. Per-frame limb checks: joint inversion & IK over-reach.
+        for limb in &input.limbs {
+            let (Some(&root), Some(&mid), Some(&end)) = (
+                frame.get(&limb.root_bone),
+                frame.get(&limb.mid_bone),
+                frame.get(&limb.end_bone),
+            ) else {
+                continue;
+            };
+            if !root.is_finite() || !mid.is_finite() || !end.is_finite() {
+                continue;
+            }
+            let target = limb
+                .target_bone
+                .as_ref()
+                .and_then(|t| frame.get(t).copied())
+                .filter(|v| v.is_finite())
+                .unwrap_or(end);
+
+            // IK over-reach (hyperextension).
+            let max_reach = limb.upper_len + limb.lower_len;
+            let reach_dist = dist3_f64(target, root);
+            if reach_dist > max_reach + cfg.over_reach_tolerance {
+                issues.push(KinematicIssue {
+                    kind: KinematicIssueKind::IkOverReach,
+                    frame: frame_idx,
+                    bone: limb.name.clone(),
+                    measured: reach_dist,
+                    threshold: max_reach + cfg.over_reach_tolerance,
+                    severity: IssueSeverity::Error,
+                    detail: format!(
+                        "reach {reach_dist:.4} m exceeds upper+lower ({max_reach:.4} m) + tol ({:.4} m)",
+                        cfg.over_reach_tolerance
+                    ),
+                });
+            }
+
+            // Pole-vector / joint inversion (elbow/knee flip).
+            let chord = end - root;
+            let chord_len = f64::from(chord.length());
+            if chord_len > 1e-5 {
+                let chord_dir = [
+                    f64::from(chord.x) / chord_len,
+                    f64::from(chord.y) / chord_len,
+                    f64::from(chord.z) / chord_len,
+                ];
+                let rm = [
+                    f64::from(mid.x) - f64::from(root.x),
+                    f64::from(mid.y) - f64::from(root.y),
+                    f64::from(mid.z) - f64::from(root.z),
+                ];
+                let proj = rm[0] * chord_dir[0] + rm[1] * chord_dir[1] + rm[2] * chord_dir[2];
+                let bend = [
+                    rm[0] - proj * chord_dir[0],
+                    rm[1] - proj * chord_dir[1],
+                    rm[2] - proj * chord_dir[2],
+                ];
+                let bend_len = bend[0].hypot(bend[1]).hypot(bend[2]);
+                let min_bend = 0.015 * max_reach.max(0.1);
+                if bend_len >= min_bend {
+                    let bend_dir = [bend[0] / bend_len, bend[1] / bend_len, bend[2] / bend_len];
+                    let h_raw = [
+                        f64::from(limb.bend_hint.x),
+                        f64::from(limb.bend_hint.y),
+                        f64::from(limb.bend_hint.z),
+                    ];
+                    let h_proj =
+                        h_raw[0] * chord_dir[0] + h_raw[1] * chord_dir[1] + h_raw[2] * chord_dir[2];
+                    let h_perp = [
+                        h_raw[0] - h_proj * chord_dir[0],
+                        h_raw[1] - h_proj * chord_dir[1],
+                        h_raw[2] - h_proj * chord_dir[2],
+                    ];
+                    let h_perp_len = h_perp[0].hypot(h_perp[1]).hypot(h_perp[2]);
+                    let hint_dir = if h_perp_len > 1e-5 {
+                        [
+                            h_perp[0] / h_perp_len,
+                            h_perp[1] / h_perp_len,
+                            h_perp[2] / h_perp_len,
+                        ]
+                    } else {
+                        let hl = h_raw[0].hypot(h_raw[1]).hypot(h_raw[2]).max(1e-12);
+                        [h_raw[0] / hl, h_raw[1] / hl, h_raw[2] / hl]
+                    };
+                    let alignment = bend_dir[0] * hint_dir[0]
+                        + bend_dir[1] * hint_dir[1]
+                        + bend_dir[2] * hint_dir[2];
+                    if alignment < cfg.inversion_dot_threshold {
+                        issues.push(KinematicIssue {
+                            kind: KinematicIssueKind::JointInversion,
+                            frame: frame_idx,
+                            bone: limb.mid_bone.clone(),
+                            measured: alignment,
+                            threshold: cfg.inversion_dot_threshold,
+                            severity: IssueSeverity::Error,
+                            detail: format!(
+                                "limb '{}' joint '{}' bends backward (dot {alignment:.3} < {:.3})",
+                                limb.name, limb.mid_bone, cfg.inversion_dot_threshold
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Frame-to-frame checks (skipped on frame 0 and declared shot cut frames).
+        if frame_idx == 0 || cuts.contains(&frame_idx) {
+            continue;
+        }
+        let prev = &input.frames[frame_idx - 1];
+
+        // 3. Foot sliding during stance phase.
+        let stance_ceil = cfg.ground_z + cfg.stance_height_threshold;
+        for foot in &feet {
+            let (Some(&p0), Some(&p1)) = (prev.get(foot), frame.get(foot)) else {
+                continue;
+            };
+            if !p0.is_finite() || !p1.is_finite() {
+                continue;
+            }
+            if f64::from(p0.z) <= stance_ceil && f64::from(p1.z) <= stance_ceil {
+                let dx = f64::from(p1.x) - f64::from(p0.x);
+                let dy = f64::from(p1.y) - f64::from(p0.y);
+                let slide_xy = dx.hypot(dy);
+                if slide_xy > cfg.foot_slide_threshold {
+                    issues.push(KinematicIssue {
+                        kind: KinematicIssueKind::FootSliding,
+                        frame: frame_idx,
+                        bone: foot.clone(),
+                        measured: slide_xy,
+                        threshold: cfg.foot_slide_threshold,
+                        severity: IssueSeverity::Error,
+                        detail: format!(
+                            "planted foot '{foot}' slid {slide_xy:.4} m in XY (> {:.4} m/frame)",
+                            cfg.foot_slide_threshold
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 4. End-effector velocity jump (hand/foot teleport).
+        for eff in &end_effectors {
+            let (Some(&p0), Some(&p1)) = (prev.get(eff), frame.get(eff)) else {
+                continue;
+            };
+            if !p0.is_finite() || !p1.is_finite() {
+                continue;
+            }
+            let step = dist3_f64(p0, p1);
+            if step > max_step {
+                let speed = step * cfg.fps;
+                issues.push(KinematicIssue {
+                    kind: KinematicIssueKind::VelocityJump,
+                    frame: frame_idx,
+                    bone: eff.clone(),
+                    measured: step,
+                    threshold: max_step,
+                    severity: IssueSeverity::Error,
+                    detail: format!(
+                        "end-effector '{eff}' jumped {step:.4} m ({speed:.2} m/s) on non-cut frame (> {max_step:.4} m/frame)"
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut counts_by_kind = std::collections::BTreeMap::new();
+    for kind in [
+        KinematicIssueKind::FootSliding,
+        KinematicIssueKind::JointInversion,
+        KinematicIssueKind::IkOverReach,
+        KinematicIssueKind::VelocityJump,
+    ] {
+        counts_by_kind.insert(kind.as_str().to_string(), 0usize);
+    }
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+    for issue in &issues {
+        *counts_by_kind
+            .entry(issue.kind.as_str().to_string())
+            .or_insert(0) += 1;
+        match issue.severity {
+            IssueSeverity::Error => error_count += 1,
+            IssueSeverity::Warning => warning_count += 1,
+        }
+    }
+    Ok(KinematicAuditReport {
+        ok: error_count == 0,
+        frame_count: input.frames.len(),
+        fps: cfg.fps,
+        issue_count: issues.len(),
+        error_count,
+        warning_count,
+        issues,
+        counts_by_kind,
+    })
+}
+
+/// JSON adapter for [`audit_kinematic_clip`] (shared by CLI `audit-clip` and MCP `audit_clip`).
+pub fn audit_clip_json(args: &Json) -> Result<Json, String> {
+    if args.as_obj().is_none() {
+        return Err("kinematic clip audit expects a JSON object".into());
+    }
+    let opt_f64 = |key: &str, default: f64| -> Result<f64, String> {
+        match args.get(key) {
+            None | Some(Json::Null) => Ok(default),
+            Some(Json::Num(n)) if n.is_finite() => Ok(*n),
+            _ => Err(format!("{key} must be a finite number")),
+        }
+    };
+    let mut config = KinematicAuditConfig {
+        fps: opt_f64("fps", 30.0)?,
+        ground_z: opt_f64("ground_z", 0.0)?,
+        stance_height_threshold: opt_f64("stance_height_threshold", 0.05)?,
+        foot_slide_threshold: opt_f64("foot_slide_threshold", 0.025)?,
+        over_reach_tolerance: opt_f64("over_reach_tolerance", 0.015)?,
+        inversion_dot_threshold: opt_f64("inversion_dot_threshold", -0.05)?,
+        max_end_effector_speed: opt_f64("max_end_effector_speed", 12.0)?,
+        max_jump_distance: match args.get("max_jump_distance") {
+            None | Some(Json::Null) => None,
+            Some(Json::Num(n)) if n.is_finite() => Some(*n),
+            _ => return Err("max_jump_distance must be a finite number".into()),
+        },
+        cut_frames: Vec::new(),
+    };
+    if let Some(cuts) = args.get("cut_frames") {
+        let arr = cuts
+            .as_arr()
+            .ok_or("cut_frames must be an array of frame indices")?;
+        for (i, v) in arr.iter().enumerate() {
+            let n = v
+                .as_f64()
+                .filter(|x| x.is_finite() && x.fract() == 0.0 && *x >= 0.0)
+                .ok_or_else(|| format!("cut_frames[{i}] must be a non-negative integer"))?;
+            config.cut_frames.push(n as usize);
+        }
+    }
+
+    let str_list = |key: &str| -> Result<Vec<String>, String> {
+        match args.get(key) {
+            None | Some(Json::Null) => Ok(Vec::new()),
+            Some(Json::Arr(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .ok_or_else(|| format!("{key}[{i}] must be a string"))
+                })
+                .collect(),
+            _ => Err(format!("{key} must be an array of bone names")),
+        }
+    };
+    let feet = str_list("feet")?;
+    let end_effectors = str_list("end_effectors")?;
+
+    let mut limbs = Vec::new();
+    if let Some(raw_limbs) = args.get("limbs") {
+        let arr = raw_limbs
+            .as_arr()
+            .ok_or("limbs must be an array of limb metadata objects")?;
+        for (i, item) in arr.iter().enumerate() {
+            let req_str = |k: &str| -> Result<String, String> {
+                item.get(k)
+                    .and_then(Json::as_str)
+                    .map(ToString::to_string)
+                    .ok_or_else(|| format!("limbs[{i}].{k} must be a string"))
+            };
+            let req_f64 = |k: &str| -> Result<f64, String> {
+                item.get(k)
+                    .and_then(Json::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("limbs[{i}].{k} must be a finite number"))
+            };
+            let kind = match item.get("kind").and_then(Json::as_str) {
+                None => LimbKind::Leg,
+                Some(k) => LimbKind::parse(k)?,
+            };
+            let default_hint = match kind {
+                LimbKind::Leg => Vec3::new(0.0, -1.0, 0.0),
+                LimbKind::Arm => Vec3::new(0.0, 1.0, 0.0),
+            };
+            let bend_hint = match item.get("bend_hint") {
+                None | Some(Json::Null) => default_hint,
+                Some(v) => crate::mathx::parse_vec3(v, &format!("limbs[{i}].bend_hint"))?,
+            };
+            let target_bone = match item.get("target_bone") {
+                None | Some(Json::Null) => None,
+                Some(Json::Str(s)) => Some(s.clone()),
+                _ => return Err(format!("limbs[{i}].target_bone must be a string")),
+            };
+            limbs.push(LimbChainMeta {
+                name: req_str("name")?,
+                kind,
+                root_bone: req_str("root_bone")?,
+                mid_bone: req_str("mid_bone")?,
+                end_bone: req_str("end_bone")?,
+                target_bone,
+                upper_len: req_f64("upper_len")?,
+                lower_len: req_f64("lower_len")?,
+                bend_hint,
+            });
+        }
+    }
+
+    let raw_frames = args
+        .get("frames")
+        .and_then(Json::as_arr)
+        .ok_or("frames must be a non-empty array of bone position maps")?;
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    for (fi, f) in raw_frames.iter().enumerate() {
+        let map_obj = f.get("bones").unwrap_or(f).as_obj().ok_or_else(|| {
+            format!("frames[{fi}] must be an object mapping bone names to [x,y,z]")
+        })?;
+        let mut bones = std::collections::BTreeMap::new();
+        for (bname, pos) in map_obj {
+            bones.insert(
+                bname.clone(),
+                crate::mathx::parse_vec3(pos, &format!("frames[{fi}].{bname}"))?,
+            );
+        }
+        frames.push(bones);
+    }
+
+    let report = audit_kinematic_clip(&KinematicClipInput {
+        frames,
+        feet,
+        end_effectors,
+        limbs,
+        config,
+    })?;
+    Ok(report.to_json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1457,5 +2258,185 @@ mod tests {
             assert!(!g.pass, "{id} should fail: {}", g.detail);
         }
         assert!(rep.recommendations.len() >= 4);
+    }
+
+    #[test]
+    fn kinematic_clip_auditor_detects_all_four_anomalies_and_respects_cuts() {
+        let limb = LimbChainMeta {
+            name: "leg.l".into(),
+            kind: LimbKind::Leg,
+            root_bone: "hip.l".into(),
+            mid_bone: "knee.l".into(),
+            end_bone: "foot.l".into(),
+            target_bone: None,
+            upper_len: 0.45,
+            lower_len: 0.45,
+            bend_hint: Vec3::new(0.0, -1.0, 0.0), // knee bends forward (-Y)
+        };
+        let frame = |hip: Vec3, knee: Vec3, foot: Vec3, hand: Vec3| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("hip.l".to_string(), hip);
+            m.insert("knee.l".to_string(), knee);
+            m.insert("foot.l".to_string(), foot);
+            m.insert("hand.l".to_string(), hand);
+            m
+        };
+        // Clean clip: planted foot, knee forward (-Y), within reach, smooth hand.
+        let clean_frames = vec![
+            frame(
+                Vec3::new(0.1, 0.0, 0.85),
+                Vec3::new(0.1, -0.08, 0.43),
+                Vec3::new(0.1, 0.0, 0.0),
+                Vec3::new(0.3, 0.0, 1.0),
+            ),
+            frame(
+                Vec3::new(0.1, -0.02, 0.85),
+                Vec3::new(0.1, -0.09, 0.43),
+                Vec3::new(0.1, 0.0, 0.0),
+                Vec3::new(0.3, -0.02, 1.01),
+            ),
+        ];
+        let clean = audit_kinematic_clip(&KinematicClipInput {
+            frames: clean_frames.clone(),
+            feet: vec!["foot.l".into()],
+            end_effectors: vec!["foot.l".into(), "hand.l".into()],
+            limbs: vec![limb.clone()],
+            config: KinematicAuditConfig::default(),
+        })
+        .unwrap();
+        assert!(clean.ok, "{:?}", clean.issues);
+        assert_eq!(clean.issue_count, 0);
+
+        // Anomalous clip:
+        // Frame 1: foot slides 0.08m in XY while on ground.
+        // Frame 2: knee flips backward (+Y).
+        // Frame 3: IK over-reach (hip-to-foot = 1.10m > 0.90 + 0.015).
+        // Frame 4: hand teleports 0.80m on non-cut frame.
+        // Frame 5: hand teleports 0.80m on a declared cut frame -> must NOT be flagged!
+        let bad_frames = vec![
+            clean_frames[0].clone(),
+            frame(
+                Vec3::new(0.1, -0.05, 0.85),
+                Vec3::new(0.1, -0.10, 0.43),
+                Vec3::new(0.1, -0.08, 0.01), // foot slide 0.08m
+                Vec3::new(0.3, -0.02, 1.0),
+            ),
+            frame(
+                Vec3::new(0.1, -0.05, 0.85),
+                Vec3::new(0.1, 0.12, 0.43), // knee bends +Y (backward flip!)
+                Vec3::new(0.1, -0.08, 0.01),
+                Vec3::new(0.3, -0.03, 1.0),
+            ),
+            frame(
+                Vec3::new(0.1, -0.05, 1.15), // hip raised -> 1.14m > 0.915m over-reach
+                Vec3::new(0.1, -0.08, 0.60),
+                Vec3::new(0.1, -0.08, 0.01),
+                Vec3::new(0.3, -0.04, 1.0),
+            ),
+            frame(
+                Vec3::new(0.1, -0.05, 0.85),
+                Vec3::new(0.1, -0.10, 0.43),
+                Vec3::new(0.1, -0.08, 0.01),
+                Vec3::new(0.3, -0.84, 1.0), // hand teleport 0.80m on non-cut frame
+            ),
+            frame(
+                Vec3::new(0.1, -0.05, 0.85),
+                Vec3::new(0.1, -0.10, 0.43),
+                Vec3::new(0.1, -0.08, 0.01),
+                Vec3::new(0.3, 0.0, 1.0), // hand teleport on cut frame 5 -> ignored
+            ),
+        ];
+        let cfg = KinematicAuditConfig {
+            cut_frames: vec![5],
+            ..KinematicAuditConfig::default()
+        };
+        let report = audit_kinematic_clip(&KinematicClipInput {
+            frames: bad_frames,
+            feet: vec!["foot.l".into()],
+            end_effectors: vec!["foot.l".into(), "hand.l".into()],
+            limbs: vec![limb],
+            config: cfg,
+        })
+        .unwrap();
+        assert!(!report.ok);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == KinematicIssueKind::FootSliding && i.frame == 1));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == KinematicIssueKind::JointInversion && i.frame == 2));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == KinematicIssueKind::IkOverReach && i.frame == 3));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.kind == KinematicIssueKind::VelocityJump
+                && i.frame == 4
+                && i.bone == "hand.l"));
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.kind == KinematicIssueKind::VelocityJump && i.frame == 5),
+            "cut frame 5 must skip frame-to-frame jump checks"
+        );
+
+        // JSON adapter roundtrip.
+        let j = crate::json::parse(
+            r#"{
+                "fps": 30,
+                "ground_z": 0.0,
+                "feet": ["foot.l"],
+                "frames": [
+                    {"foot.l": [0.1, 0.0, 0.0]},
+                    {"foot.l": [0.1, -0.06, 0.0]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let jr = audit_clip_json(&j).unwrap();
+        assert_eq!(jr.get("ok"), Some(&Json::Bool(false)));
+        assert_eq!(
+            jr.get("summary")
+                .and_then(|s| s.get("foot_sliding"))
+                .and_then(Json::as_f64),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn part_coverage_audits_symmetry_and_secondary_springs() {
+        let human = presets::human("hero");
+        let rep = audit_rig(&human, None);
+        assert!(rep.part_coverage.all_parts_symmetric);
+        assert!(rep.part_coverage.counts_by_part["left_arm"] > 0);
+        assert_eq!(
+            rep.part_coverage.counts_by_part["left_arm"],
+            rep.part_coverage.counts_by_part["right_arm"]
+        );
+        assert_eq!(
+            rep.part_coverage.counts_by_part["left_leg"],
+            rep.part_coverage.counts_by_part["right_leg"]
+        );
+
+        let dog = presets::dog("rex");
+        let dog_parts = audit_rig_parts(&dog);
+        assert!(dog_parts.counts_by_part["tail"] == 4);
+        assert!(!dog_parts.spring_chains.is_empty());
+
+        // Asymmetric custom bone list flags asymmetry in symmetry breakdown.
+        let asym = classify_parts_json(
+            &crate::json::parse(
+                r#"["root.x", "arm_stretch.l", "J_Sec_Hair1_01", "J_Sec_Hair1_02"]"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(asym.get("all_parts_symmetric"), Some(&Json::Bool(false)));
+        assert_eq!(asym.get("spring_chain_count"), Some(&Json::num(1.0)));
     }
 }
