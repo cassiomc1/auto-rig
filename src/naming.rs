@@ -464,20 +464,7 @@ pub fn classify_anatomical_part(bone_name: &str) -> AnatomicalPart {
     let side = infer_side(bone_name);
 
     // Secondary / physics categories first so `J_Sec_L_Hair_01` or `Skirt_01` are never misclassified.
-    if [
-        "hair",
-        "bang",
-        "ponytail",
-        "ahoge",
-        "braid",
-        "twin",
-        "sidehair",
-        "backhair",
-        "fronthair",
-    ]
-    .iter()
-    .any(|k| local.contains(k))
-    {
+    if crate::spring::classify_spring_category(local) == Some(crate::spring::SpringCategory::Hair) {
         return AnatomicalPart::Hair;
     }
     if ["skirt", "dress", "kilt"].iter().any(|k| local.contains(k)) {

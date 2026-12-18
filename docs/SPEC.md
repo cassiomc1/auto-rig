@@ -973,3 +973,31 @@ channels).
 - **Control bone:** selectable bone (`c_`) used for animation.
 - **`lampiao_gltf`:** glTF/GLB export profile optimized for lampiao
   (`src/anim.rs`), with an optional hook to `py/lampiao_blender.py`.
+
+
+## Hair chains in the standalone CLI
+
+`detect-springs bones.json` reports the immediate parent in `anchor_parent` and an ordered `hair_flex` envelope parallel to `bones` for hair chains. The envelope is empty for other categories. The first coefficient is zero and a one-joint chain remains pinned. A smooth cubic curve increases to 1 at the tip, or 0.36 on short front/fringe chains. The envelope describes relative motion for a host integrator. It does not alter vertex weights.
+
+The parts classifier and secondary-chain detector use the same hair vocabulary, including Portuguese names such as `Cabelo`, `Trança`, `Franja` and `Mecha`. <!-- pt-ok: rig labels --> Children of a different secondary category begin their own chains. Hosts should preserve authored keys, integrate in local space and reset state at cuts.
+
+### Generating deform bones from hair guides
+
+Run `arp-clone generate-hair-bones guides.json --out bindings.json` or call the MCP tool `generate_hair_bones` with the same fields.
+
+```json
+{
+  "anchor_parent": "Head",
+  "guides": [{
+    "path": [[0,1.8,0], [0,1.95,0.08], [0,1.83,0.18]],
+    "segments": 3,
+    "fringe": true,
+    "samples": [0, 0.25, 0.5, 0.75, 1]
+  }],
+  "predictions": []
+}
+```
+
+Provide 1–64 root-to-tip curves in a common rest space. Each path has 2–512 points with three finite coordinates. The CLI also accepts decoded `chains` in place of `guides`. Choose 2–8 segments per guide. Omit `samples` to bind each retained point by arc length. Otherwise each fraction represents the root-to-tip position of a vertex or cross section.
+
+Optional predictions must already use the guide coordinate system. Only the nearest compatible curve influences the interior. The root and tip are fixed. The displacement is capped at 24% of a segment. Each entry in `bindings` reports the prediction index or null, plus tuples [joint A, weight A, joint B, weight B]. Indices refer to the returned `bones` array. The host maps them to its skin, computes inverse binds and validates the resulting asset.
