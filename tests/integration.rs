@@ -1191,3 +1191,195 @@ fn export_skeleton_cli_writes_a_real_psk_for_a_psk_target() {
     assert!(!with_clip.status.success(), "clips cannot go in a PSK");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_stickman_2d_generate_cycle_audit_clip_and_morph_rig_roundtrip() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let dir = std::env::temp_dir().join(format!("arpc-cli-new3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let rig_path = dir.join("stick.json");
+    let cycle_path = dir.join("walk.json");
+    let walk_glb = dir.join("walk.glb");
+    let spec_path = dir.join("morph_spec.json");
+    let morph_glb = dir.join("morph.glb");
+
+    // 1. Generate stickman_2d preset via CLI.
+    let out = Command::new(bin)
+        .args([
+            "preset",
+            "stickman_2d",
+            "--name",
+            "cutout1",
+            "--out",
+            rig_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // 2. Generate procedural walk cycle + GLB + manifest with foot_plants.
+    let out = Command::new(bin)
+        .args([
+            "generate-cycle",
+            "walk",
+            "--rig",
+            rig_path.to_str().unwrap(),
+            "--duration",
+            "2.0",
+            "--fps",
+            "30",
+            "--seed",
+            "11",
+            "--glb-out",
+            walk_glb.to_str().unwrap(),
+            "--out",
+            cycle_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let manifest = arp_clone::json::parse(
+        &std::fs::read_to_string(dir.join("walk.manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest
+            .get("foot_plants")
+            .and_then(|v| v.as_arr())
+            .is_some_and(|a| a.len() >= 2),
+        "manifest missing foot_plants: {manifest:?}"
+    );
+
+    // 3. Pipe generated cycle straight into audit-clip and expect exit 0 + ok=true.
+    let audit_out = Command::new(bin)
+        .args(["audit-clip", cycle_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit_doc = arp_clone::json::parse(&String::from_utf8(audit_out.stdout).unwrap()).unwrap();
+    assert_eq!(audit_doc.get("ok"), Some(&arp_clone::json::Json::Bool(true)));
+
+    // 4. MorphRig 2D LBS + Lampiao GLB export via CLI.
+    std::fs::write(
+        &spec_path,
+        r#"{
+            "preset": "stickman_2d",
+            "plane": "xz",
+            "vertices": [[-0.2, 0.0], [0.2, 0.0], [0.2, 1.78], [-0.2, 1.78]],
+            "triangles": [[0, 1, 2], [0, 2, 3]]
+        }"#,
+    )
+    .unwrap();
+    let morph_out = Command::new(bin)
+        .args([
+            "morph-rig",
+            spec_path.to_str().unwrap(),
+            "--glb-out",
+            morph_glb.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        morph_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&morph_out.stderr)
+    );
+    let val_out = Command::new(bin)
+        .args(["validate-glb", morph_glb.to_str().unwrap(), "--lampiao"])
+        .output()
+        .unwrap();
+    assert!(
+        val_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_batch2_voxel_volumetric_refine_mst_parts_and_springs() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_arp-clone");
+    let dir = std::env::temp_dir().join(format!("arpc-cli-batch2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let box_spec = dir.join("box_spec.json");
+    std::fs::write(
+        &box_spec,
+        r#"{
+            "mesh": {
+                "positions": [
+                    [-0.4,-0.4,0.0],[0.4,-0.4,0.0],[0.4,0.4,0.0],[-0.4,0.4,0.0],
+                    [-0.4,-0.4,2.0],[0.4,-0.4,2.0],[0.4,0.4,2.0],[-0.4,0.4,2.0]
+                ],
+                "triangles": [
+                    [0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                    [2,3,7],[2,7,6],[1,2,6],[1,6,5],[0,4,7],[0,7,3]
+                ]
+            },
+            "bones": [
+                {"name": "lower", "head": [0,0,0.2], "tail": [0,0,1.0]},
+                {"name": "upper", "parent": "lower", "head": [0,0,1.0], "tail": [0.9,0,1.6]}
+            ],
+            "nodes": [[0,0,0.3],[0,0,1.0],[0,0,1.7]],
+            "resolution": 24,
+            "voxel_resolution": 24
+        }"#,
+    )
+    .unwrap();
+
+    for cmd in [
+        "bind-voxel-geodesic",
+        "bind-volumetric-geodesic",
+        "refine-rig",
+        "mst-skeleton",
+    ] {
+        let out = Command::new(bin)
+            .args([cmd, box_spec.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = arp_clone::json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        assert!(parsed.as_obj().is_some(), "{cmd} returned non-object");
+    }
+
+    let parts_out = Command::new(bin)
+        .args(["classify-parts", "--preset", "human"])
+        .output()
+        .unwrap();
+    assert!(parts_out.status.success());
+    let parts = arp_clone::json::parse(&String::from_utf8(parts_out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        parts.get("all_parts_symmetric"),
+        Some(&arp_clone::json::Json::Bool(true))
+    );
+
+    let springs_out = Command::new(bin)
+        .args(["detect-springs", "--preset", "dog"])
+        .output()
+        .unwrap();
+    assert!(springs_out.status.success());
+    let springs = arp_clone::json::parse(&String::from_utf8(springs_out.stdout).unwrap()).unwrap();
+    assert!(
+        springs
+            .get("chain_count")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|n| n >= 3.0),
+        "{springs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

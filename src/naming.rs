@@ -355,6 +355,291 @@ pub fn mixamo_name(deform_base: &str, side: char) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Canonical Anatomical Part Taxonomy & Ordering (ARP / Mixamo / VRM / VRoid)
+// ---------------------------------------------------------------------------
+
+/// Canonical anatomical part categories for sorting, coverage auditing, and secondary physics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnatomicalPart {
+    Body,
+    Head,
+    LeftArm,
+    RightArm,
+    LeftHand,
+    RightHand,
+    LeftLeg,
+    RightLeg,
+    Hair,
+    Skirt,
+    Cape,
+    Tail,
+    Accessory,
+    Other,
+}
+
+impl AnatomicalPart {
+    /// All parts in canonical deterministic order.
+    pub const ALL: [AnatomicalPart; 14] = [
+        AnatomicalPart::Body,
+        AnatomicalPart::Head,
+        AnatomicalPart::LeftArm,
+        AnatomicalPart::RightArm,
+        AnatomicalPart::LeftHand,
+        AnatomicalPart::RightHand,
+        AnatomicalPart::LeftLeg,
+        AnatomicalPart::RightLeg,
+        AnatomicalPart::Hair,
+        AnatomicalPart::Skirt,
+        AnatomicalPart::Cape,
+        AnatomicalPart::Tail,
+        AnatomicalPart::Accessory,
+        AnatomicalPart::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Head => "head",
+            Self::LeftArm => "left_arm",
+            Self::RightArm => "right_arm",
+            Self::LeftHand => "left_hand",
+            Self::RightHand => "right_hand",
+            Self::LeftLeg => "left_leg",
+            Self::RightLeg => "right_leg",
+            Self::Hair => "hair",
+            Self::Skirt => "skirt",
+            Self::Cape => "cape",
+            Self::Tail => "tail",
+            Self::Accessory => "accessory",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn canonical_rank(self) -> usize {
+        self as usize
+    }
+}
+
+/// Infer left (`'l'`), right (`'r'`), or center (`'x'`) across ARP, Mixamo, UE5, Unity, and VRM/VRoid names.
+pub fn infer_side(bone_name: &str) -> char {
+    let explicit = side_of(bone_name);
+    if explicit == 'l' || explicit == 'r' {
+        return explicit;
+    }
+    let lower = bone_name.to_ascii_lowercase();
+    let stripped = lower.rsplit(':').next().unwrap_or(&lower);
+    if stripped.contains("_l_")
+        || stripped.starts_with("j_bip_l_")
+        || stripped.starts_with("j_sec_l_")
+        || stripped.starts_with("j_adj_l_")
+        || stripped.starts_with("left")
+        || stripped.contains("_left")
+        || stripped.ends_with("_l")
+        || stripped.ends_with(".l")
+        || stripped.ends_with("-l")
+    {
+        return 'l';
+    }
+    if stripped.contains("_r_")
+        || stripped.starts_with("j_bip_r_")
+        || stripped.starts_with("j_sec_r_")
+        || stripped.starts_with("j_adj_r_")
+        || stripped.starts_with("right")
+        || stripped.contains("_right")
+        || stripped.ends_with("_r")
+        || stripped.ends_with(".r")
+        || stripped.ends_with("-r")
+    {
+        return 'r';
+    }
+    'x'
+}
+
+/// Classify a bone name from ARP, Mixamo, UE5, Unity, Godot, or VRM/VRoid into its
+/// canonical [`AnatomicalPart`].
+pub fn classify_anatomical_part(bone_name: &str) -> AnatomicalPart {
+    let lower = bone_name.to_ascii_lowercase();
+    let local = lower.rsplit(':').next().unwrap_or(&lower);
+    let side = infer_side(bone_name);
+
+    // Secondary / physics categories first so `J_Sec_L_Hair_01` or `Skirt_01` are never misclassified.
+    if [
+        "hair", "bang", "ponytail", "ahoge", "braid", "twin", "sidehair", "backhair", "fronthair",
+    ]
+    .iter()
+    .any(|k| local.contains(k))
+    {
+        return AnatomicalPart::Hair;
+    }
+    if ["skirt", "dress", "kilt"].iter().any(|k| local.contains(k)) {
+        return AnatomicalPart::Skirt;
+    }
+    if ["cape", "cloak", "mantle", "scarf", "coat", "robe"]
+        .iter()
+        .any(|k| local.contains(k))
+    {
+        return AnatomicalPart::Cape;
+    }
+    if local.contains("tail") {
+        return AnatomicalPart::Tail;
+    }
+    if local.starts_with("cc_")
+        || [
+            "ribbon",
+            "tassel",
+            "tie",
+            "weapon",
+            "sword",
+            "shield",
+            "bag",
+            "prop",
+            "accessory",
+            "earring",
+            "pendant",
+            "sleeve_flap",
+            "j_opt_",
+        ]
+        .iter()
+        .any(|k| local.contains(k))
+    {
+        return AnatomicalPart::Accessory;
+    }
+
+    // Hand / fingers (check before arm so `LeftHandThumb1` / `hand_ref.l` classify as Hand).
+    let is_hand = [
+        "hand", "wrist", "palm", "thumb", "index", "middle", "ring", "pinky", "little", "finger",
+        "metacarpal", "carpal",
+    ]
+    .iter()
+    .any(|k| local.contains(k));
+    if is_hand {
+        return match side {
+            'l' => AnatomicalPart::LeftHand,
+            'r' => AnatomicalPart::RightHand,
+            _ => AnatomicalPart::Other,
+        };
+    }
+
+    // Head & face.
+    if [
+        "head", "neck", "jaw", "eye", "brow", "eyelid", "lip", "mouth", "cheek", "nose", "tongue",
+        "teeth", "chin", "skull", "ear", "muzzle",
+    ]
+    .iter()
+    .any(|k| local.contains(k))
+    {
+        return AnatomicalPart::Head;
+    }
+
+    // Arms & wings.
+    let is_arm = [
+        "shoulder", "clavicle", "collar", "upperarm", "lowerarm", "forearm", "arm", "elbow",
+        "bicep", "wing", "feather",
+    ]
+    .iter()
+    .any(|k| local.contains(k));
+    if is_arm {
+        return match side {
+            'l' => AnatomicalPart::LeftArm,
+            'r' => AnatomicalPart::RightArm,
+            _ => AnatomicalPart::Body,
+        };
+    }
+
+    // Legs & feet.
+    let is_leg = [
+        "thigh", "upleg", "upperleg", "lowerleg", "calf", "shin", "knee", "leg", "foot", "ankle",
+        "toe", "ball", "heel", "paw", "hock",
+    ]
+    .iter()
+    .any(|k| local.contains(k));
+    if is_leg {
+        return match side {
+            'l' => AnatomicalPart::LeftLeg,
+            'r' => AnatomicalPart::RightLeg,
+            _ => AnatomicalPart::Body,
+        };
+    }
+
+    // Core torso / body (including bust/breast/pelvis/hips/root/spine/chest).
+    if [
+        "root", "hips", "pelvis", "spine", "chest", "torso", "waist", "abdomen", "breast", "bust",
+        "rib", "c_pos", "c_traj",
+    ]
+    .iter()
+    .any(|k| local.contains(k))
+    {
+        return AnatomicalPart::Body;
+    }
+
+    AnatomicalPart::Other
+}
+
+/// Deterministic canonical ordering of bone names by [`AnatomicalPart::canonical_rank`],
+/// then lexicographical name.
+pub fn canonical_part_order(bone_names: &[String]) -> Vec<String> {
+    let mut out = bone_names.to_vec();
+    out.sort_by(|a, b| {
+        classify_anatomical_part(a)
+            .canonical_rank()
+            .cmp(&classify_anatomical_part(b).canonical_rank())
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
+/// Deterministic canonical ordering that groups bones by [`AnatomicalPart`] while preserving
+/// parent-before-child topological depth within each part.
+pub fn canonical_part_order_with_parents(bones: &[(String, Option<String>)]) -> Vec<String> {
+    use std::collections::HashMap;
+    let parent_of: HashMap<&str, Option<&str>> = bones
+        .iter()
+        .map(|(n, p)| (n.as_str(), p.as_deref()))
+        .collect();
+    let depth_of = |name: &str| -> usize {
+        let mut d = 0usize;
+        let mut cur = name;
+        while let Some(Some(p)) = parent_of.get(cur) {
+            d += 1;
+            cur = p;
+            if d > bones.len() {
+                break;
+            }
+        }
+        d
+    };
+    let mut entries: Vec<(usize, usize, &str)> = bones
+        .iter()
+        .map(|(n, _)| {
+            (
+                classify_anatomical_part(n).canonical_rank(),
+                depth_of(n),
+                n.as_str(),
+            )
+        })
+        .collect();
+    entries.sort_unstable();
+    entries.into_iter().map(|(_, _, n)| n.to_string()).collect()
+}
+
+/// Group bone names by [`AnatomicalPart`] (sorted within each part).
+pub fn part_coverage(
+    bone_names: &[String],
+) -> std::collections::BTreeMap<AnatomicalPart, Vec<String>> {
+    let mut map: std::collections::BTreeMap<AnatomicalPart, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for name in bone_names {
+        map.entry(classify_anatomical_part(name))
+            .or_default()
+            .push(name.clone());
+    }
+    for list in map.values_mut() {
+        list.sort();
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +686,56 @@ mod tests {
         assert_eq!(unity_humanoid_name("thigh", 'r').unwrap(), "RightUpperLeg");
         assert_eq!(godot_humanoid_name("root", 'x').unwrap(), "Hips");
         assert!(ue_mannequin_name("tail_01", 'l').is_none());
+    }
+
+    #[test]
+    fn anatomical_part_classification_and_canonical_order() {
+        assert_eq!(classify_anatomical_part("root.x"), AnatomicalPart::Body);
+        assert_eq!(classify_anatomical_part("J_Bip_C_Head"), AnatomicalPart::Head);
+        assert_eq!(
+            classify_anatomical_part("mixamorig:LeftArm"),
+            AnatomicalPart::LeftArm
+        );
+        assert_eq!(
+            classify_anatomical_part("J_Bip_R_Index1"),
+            AnatomicalPart::RightHand
+        );
+        assert_eq!(
+            classify_anatomical_part("thigh_stretch.l"),
+            AnatomicalPart::LeftLeg
+        );
+        assert_eq!(
+            classify_anatomical_part("J_Sec_Hair1_01"),
+            AnatomicalPart::Hair
+        );
+        assert_eq!(
+            classify_anatomical_part("J_Sec_L_SkirtBack_01"),
+            AnatomicalPart::Skirt
+        );
+        assert_eq!(classify_anatomical_part("Cape_02"), AnatomicalPart::Cape);
+        assert_eq!(classify_anatomical_part("tail_01.x"), AnatomicalPart::Tail);
+        assert_eq!(
+            classify_anatomical_part("cc_weapon_l"),
+            AnatomicalPart::Accessory
+        );
+
+        let mixed = vec![
+            "tail_01.x".to_string(),
+            "J_Sec_Hair1_01".to_string(),
+            "foot.r".to_string(),
+            "root.x".to_string(),
+            "head.x".to_string(),
+        ];
+        let ordered = canonical_part_order(&mixed);
+        assert_eq!(
+            ordered,
+            vec![
+                "root.x",
+                "head.x",
+                "foot.r",
+                "J_Sec_Hair1_01",
+                "tail_01.x"
+            ]
+        );
     }
 }

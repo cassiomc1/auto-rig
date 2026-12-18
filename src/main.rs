@@ -33,7 +33,7 @@ arp-clone — clean-room auto-rig core + universal MCP server (Rust)
 USAGE:
   arp-clone mcp
   arp-clone list
-  arp-clone preset <human|dog|horse|bird|empty> [--name N] [--spine-count N] [--out FILE]
+  arp-clone preset <human|dog|horse|bird|stickman_2d|empty> [--name N] [--spine-count N] [--out FILE]
   arp-clone validate <rig.json>
   arp-clone validate-glb <file.glb> [--lampiao] [--clips A,B] [--bones X,Y] [--min-rot-bones N]
                          [--quadruped] [--moving-groups name=j1+j2,...]
@@ -60,8 +60,18 @@ USAGE:
   arp-clone skeleton <rig.json> [--out FILE]
   arp-clone audit <rig.json> [--out FILE]
   arp-clone audit-animation <clip.json> [--out FILE]
+  arp-clone audit-clip <clip.json> [--out FILE]
+  arp-clone generate-cycle <walk|run|idle|wave|talk> [--preset P | --rig FILE] [--duration S] [--fps F]
+                           [--speed M/S] [--stride M] [--seed N] [--ground Z] [--glb-out FILE] [--profile P] [--out FILE]
+  arp-clone morph-rig <spec.json> [--glb-out FILE] [--profile P] [--out FILE]
   arp-clone fabrik <chain.json> [--out FILE]
   arp-clone bind-geodesic <mesh.json> [--out FILE]
+  arp-clone bind-voxel-geodesic <mesh.json> [--out FILE]
+  arp-clone bind-volumetric-geodesic <mesh.json> [--out FILE]
+  arp-clone refine-rig <spec.json> [--out FILE]
+  arp-clone mst-skeleton <mesh.json> [--out FILE]
+  arp-clone classify-parts [<bones_or_rig.json>] [--preset P] [--out FILE]
+  arp-clone detect-springs [<bones_or_rig.json>] [--preset P] [--out FILE]
   arp-clone face-shapes <face.json> [--out FILE]
   arp-clone transfer-weights <garment.json> [--out FILE]
   arp-clone clothing-stress <garment.json> [--glb anim.glb --clip NAME] [--out FILE]
@@ -218,7 +228,7 @@ fn parse_args(args: &[String]) -> Args {
     }
 }
 
-const FLAG_LIKE: [&str; 37] = [
+const FLAG_LIKE: [&str; 42] = [
     "clips",
     "names",
     "keys",
@@ -256,6 +266,11 @@ const FLAG_LIKE: [&str; 37] = [
     "manifest",
     "height",
     "landmarks",
+    "rig",
+    "duration",
+    "speed",
+    "stride",
+    "seed",
 ];
 
 impl Args {
@@ -1078,17 +1093,30 @@ fn main() {
                 args.flag("out"),
             );
         }
-        "audit-animation" | "fabrik" | "bind-geodesic" => {
+        "audit-animation"
+        | "audit-clip"
+        | "fabrik"
+        | "bind-geodesic"
+        | "bind-voxel-geodesic"
+        | "bind-volumetric-geodesic"
+        | "refine-rig"
+        | "mst-skeleton" => {
             let path = args.pos(0, "input JSON path");
             let input = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
             let result = match command.as_str() {
                 "audit-animation" => audit::audit_animation_json(&input),
+                "audit-clip" => audit::audit_clip_json(&input),
                 "fabrik" => kinematics::solve_fabrik_json(&input),
-                _ => arp_clone::skin::bind_geodesic_json(&input),
+                "bind-geodesic" => arp_clone::skin::bind_geodesic_json(&input),
+                "bind-voxel-geodesic" => arp_clone::skin::bind_voxel_geodesic_json(&input),
+                "bind-volumetric-geodesic" => arp_clone::skin::bind_volumetric_geodesic_json(&input),
+                "refine-rig" => arp_clone::skin_metrics::refine_rig_json(&input),
+                _ => skeletonize::extract_mst_skeleton_json(&input),
             }
             .unwrap_or_else(|e| fail(&e));
             emit(&arp_clone::json::stringify(&result), args.flag("out"));
-            let audit_failed = result.get("valid").and_then(Json::as_bool) == Some(false);
+            let audit_failed = result.get("valid").and_then(Json::as_bool) == Some(false)
+                || result.get("ok").and_then(Json::as_bool) == Some(false);
             let unweighted = result
                 .get("unweighted_vertices")
                 .and_then(Json::as_arr)
@@ -1096,6 +1124,251 @@ fn main() {
             if audit_failed || unweighted {
                 exit(1);
             }
+        }
+        "classify-parts" | "detect-springs" => {
+            let input = if let Some(preset) = args.flag("preset") {
+                Json::obj(vec![("preset".into(), Json::s(preset))])
+            } else {
+                let path = args.pos(0, "bones.json or rig.json path (or --preset P)");
+                let parsed = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+                // Accept either a raw RigDef (schema == arpc.rig), a bone array, or {bones|rig|preset}.
+                if parsed.get("schema").and_then(Json::as_str) == Some(arp_clone::rigdef::SCHEMA) {
+                    Json::obj(vec![("rig".into(), parsed)])
+                } else {
+                    parsed
+                }
+            };
+            let result = if command == "classify-parts" {
+                audit::classify_parts_json(&input)
+            } else {
+                arp_clone::spring::detect_spring_chains_json(&input)
+            }
+            .unwrap_or_else(|e| fail(&e));
+            emit(&arp_clone::json::stringify(&result), args.flag("out"));
+        }
+        "generate-cycle" => {
+            let cycle_name = args.pos(0, "cycle name (walk|run|idle|wave|talk)");
+            let kind = kinematics::CycleKind::parse(&cycle_name).unwrap_or_else(|e| fail(&e));
+            let rig = match args.flag("rig") {
+                Some(rpath) => {
+                    RigDef::from_json_str(&read_file(rpath)).unwrap_or_else(|e| fail(&e))
+                }
+                None => {
+                    let pname = args.flag("preset").unwrap_or("human");
+                    let cname = args.flag("name").unwrap_or("character1");
+                    presets::by_name(pname, cname).unwrap_or_else(|e| fail(&e))
+                }
+            };
+            let parse_opt_f64 = |key: &str| -> Option<f64> {
+                args.flag(key).map(|v| {
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .unwrap_or_else(|| fail(&format!("--{key} must be a finite number")))
+                })
+            };
+            let seed = args
+                .flag("seed")
+                .map(|v| {
+                    v.parse::<u64>()
+                        .unwrap_or_else(|_| fail("--seed must be a non-negative integer"))
+                })
+                .unwrap_or(42);
+            let cfg = kinematics::CycleConfig {
+                kind,
+                duration: parse_opt_f64("duration").unwrap_or(2.0),
+                fps: parse_opt_f64("fps").unwrap_or(30.0),
+                speed: parse_opt_f64("speed"),
+                stride: parse_opt_f64("stride"),
+                seed,
+                ground_z: parse_opt_f64("ground").unwrap_or(0.0),
+                ..kinematics::CycleConfig::default()
+            };
+            let cycle =
+                kinematics::generate_procedural_cycle(&rig, &cfg).unwrap_or_else(|e| fail(&e));
+            let mut doc = cycle.to_json();
+            if let Some(glb_out) = args.flag("glb-out") {
+                let profile_name = args
+                    .flag("profile")
+                    .unwrap_or(export_profiles::DEFAULT_PROFILE);
+                let profile = export_profiles::builtin(profile_name).unwrap_or_else(|e| fail(&e));
+                let action = ActionRange {
+                    name: cycle.cycle.as_str().to_string(),
+                    frame_start: 0,
+                    frame_end: cycle.frames.len().saturating_sub(1) as i64,
+                };
+                let exported = arp_clone::gltf::write_skeleton_with_foot_plants(
+                    &rig,
+                    &profile,
+                    &[action],
+                    &cycle.foot_plants,
+                    glb_out,
+                )
+                .unwrap_or_else(|e| fail(&e));
+                eprintln!("wrote {glb_out} ({} bytes)", exported.byte_length);
+                eprintln!("wrote {}", exported.manifest_path);
+                if let Json::Obj(pairs) = &mut doc {
+                    pairs.push(("glb_path".into(), Json::s(glb_out)));
+                    pairs.push(("manifest_path".into(), Json::s(&exported.manifest_path)));
+                }
+            }
+            emit(&arp_clone::json::stringify(&doc), args.flag("out"));
+        }
+        "morph-rig" => {
+            let path = args.pos(0, "morph-rig spec JSON path");
+            let spec = arp_clone::json::parse(&read_file(&path)).unwrap_or_else(|e| fail(&e));
+            let plane = match spec.get("plane").and_then(Json::as_str) {
+                None => arp_clone::skin::PlanarPlane::Xz,
+                Some(p) => arp_clone::skin::PlanarPlane::parse(p).unwrap_or_else(|e| fail(&e)),
+            };
+            let radius = spec
+                .get("radius")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.0) as f32;
+            let mut morph = if let Some(mr) = spec.get("morph_rig") {
+                arp_clone::skin::MorphRig::from_json(mr).unwrap_or_else(|e| fail(&e))
+            } else {
+                let rig = match spec.get("rig_path").and_then(Json::as_str) {
+                    Some(rp) => RigDef::from_json_str(&read_file(rp)).unwrap_or_else(|e| fail(&e)),
+                    None => {
+                        let pname = spec
+                            .get("preset")
+                            .and_then(Json::as_str)
+                            .unwrap_or("stickman_2d");
+                        let cname = spec
+                            .get("name")
+                            .and_then(Json::as_str)
+                            .unwrap_or("stickman");
+                        presets::by_name(pname, cname).unwrap_or_else(|e| fail(&e))
+                    }
+                };
+                arp_clone::skin::MorphRig::from_rig_def(&rig, plane, radius)
+                    .unwrap_or_else(|e| fail(&e))
+            };
+            if let Some(angles_arr) = spec.get("local_angles_rad").and_then(Json::as_arr) {
+                let angles: Vec<f32> = angles_arr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        v.as_f64()
+                            .filter(|x| x.is_finite())
+                            .map(|x| x as f32)
+                            .unwrap_or_else(|| fail(&format!("local_angles_rad[{i}] must be a finite number")))
+                    })
+                    .collect();
+                let root_t = match spec.get("root_translation").and_then(Json::as_arr) {
+                    Some(a) if a.len() == 2 => [
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                    ],
+                    _ => [0.0, 0.0],
+                };
+                morph
+                    .apply_local_rotations(&angles, root_t)
+                    .unwrap_or_else(|e| fail(&e));
+            }
+            let max_inf = spec
+                .get("max_influences")
+                .and_then(Json::as_f64)
+                .map(|n| n as usize)
+                .unwrap_or(4);
+            let vertices: Vec<[f32; 2]> = spec
+                .get("vertices")
+                .and_then(Json::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let pair = v
+                                .as_arr()
+                                .filter(|a| a.len() == 2)
+                                .unwrap_or_else(|| fail(&format!("vertices[{i}] must be [u, v]")));
+                            let x = pair[0]
+                                .as_f64()
+                                .filter(|n| n.is_finite())
+                                .unwrap_or_else(|| fail(&format!("vertices[{i}][0] must be finite")))
+                                as f32;
+                            let y = pair[1]
+                                .as_f64()
+                                .filter(|n| n.is_finite())
+                                .unwrap_or_else(|| fail(&format!("vertices[{i}][1] must be finite")))
+                                as f32;
+                            [x, y]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let weights = morph
+                .bind_2d_lbs(&vertices, max_inf)
+                .unwrap_or_else(|e| fail(&e));
+            let deformed = morph
+                .deform_2d_lbs(&vertices, &weights)
+                .unwrap_or_else(|e| fail(&e));
+            let mut fields = vec![
+                ("morph_rig".into(), morph.to_json()),
+                (
+                    "weights".into(),
+                    Json::Arr(
+                        weights
+                            .iter()
+                            .map(|vw| {
+                                Json::Arr(
+                                    vw.iter()
+                                        .map(|(bn, w)| {
+                                            Json::Arr(vec![Json::s(bn), Json::num(*w as f64)])
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "deformed_vertices".into(),
+                    Json::Arr(
+                        deformed
+                            .iter()
+                            .map(|p| Json::Arr(vec![Json::num(p[0] as f64), Json::num(p[1] as f64)]))
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(glb_out) = args.flag("glb-out") {
+                let tris_arr = spec
+                    .get("triangles")
+                    .and_then(Json::as_arr)
+                    .unwrap_or_else(|| fail("triangles array is required when --glb-out is set"));
+                let triangles: Vec<[u32; 3]> = tris_arr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let a = t
+                            .as_arr()
+                            .filter(|x| x.len() == 3)
+                            .unwrap_or_else(|| fail(&format!("triangles[{i}] must be [a, b, c]")));
+                        [
+                            a[0].as_f64().unwrap_or(0.0) as u32,
+                            a[1].as_f64().unwrap_or(0.0) as u32,
+                            a[2].as_f64().unwrap_or(0.0) as u32,
+                        ]
+                    })
+                    .collect();
+                let profile_name = args
+                    .flag("profile")
+                    .unwrap_or(export_profiles::DEFAULT_PROFILE);
+                let profile = export_profiles::builtin(profile_name).unwrap_or_else(|e| fail(&e));
+                let glb = arp_clone::gltf::morph_rig_glb(
+                    &morph, &vertices, &triangles, &weights, &profile,
+                )
+                .unwrap_or_else(|e| fail(&e));
+                if let Err(e) = std::fs::write(glb_out, &glb) {
+                    fail(&format!("cannot write '{glb_out}': {e}"));
+                }
+                eprintln!("wrote {glb_out} ({} bytes)", glb.len());
+                fields.push(("glb_path".into(), Json::s(glb_out)));
+                fields.push(("glb_bytes".into(), Json::num(glb.len() as f64)));
+            }
+            emit(&arp_clone::json::stringify(&Json::obj(fields)), args.flag("out"));
         }
         "classify" => {
             let path = args.pos(0, "points.json path");

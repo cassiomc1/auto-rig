@@ -11,7 +11,9 @@
 use crate::audit;
 use crate::export_profiles;
 use crate::facial;
-use crate::gltf::{validate_glb_bytes, write_skeleton, ActionRange, GlbValidationMode};
+use crate::gltf::{
+    validate_glb_bytes, write_skeleton_with_foot_plants, ActionRange, GlbValidationMode,
+};
 use crate::json::{self, Json};
 use crate::kinematics;
 use crate::mathx::parse_vec3;
@@ -283,7 +285,7 @@ fn load_rig_from_args(args: &Json) -> Result<RigDef, ToolError> {
             ToolError::new(
                 "rig.unknown_preset",
                 e,
-                "Call list_catalog to see supported preset names (human, dog, horse, bird, empty).",
+                "Call list_catalog to see supported preset names (human, dog, horse, bird, stickman_2d, empty).",
             )
         });
     }
@@ -504,7 +506,7 @@ pub fn tools_list() -> Json {
     let tools = vec![
         tool_def(
             "list_catalog",
-            "List all built-in rig presets (human, dog, horse, bird, empty), export profiles (lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, mixamo, universal, unreal_psk), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
+            "List all built-in rig presets (human, dog, horse, bird, stickman_2d, empty), export profiles (lampiao_gltf, unity_humanoid, ue5_mannequin, godot_humanoid, vrm_humanoid, mixamo, universal, unreal_psk), and retarget/remap presets (mixamo, rokoko, xsens, ue5_mannequin, unity_humanoid, cc4).",
             schema_obj(vec![], &[]),
         ),
         tool_def(
@@ -512,7 +514,7 @@ pub fn tools_list() -> Json {
             "Generate a validated RigDef JSON (schema arpc.rig v1) for a preset. Supports parameterized spine counts (1-64) for human rigs and optional saving to disk.",
             schema_obj(
                 vec![
-                    ("preset", prop_str("Preset name: human | dog | horse | bird | empty")),
+                    ("preset", prop_str("Preset name: human | dog | horse | bird | stickman_2d | empty")),
                     ("character_name", prop_str("Character name (default: character1)")),
                     ("spine_count", prop_int("Optional spine bone count 1..64 (human preset only)")),
                     ("out_path", prop_str("Optional file path to write the RigDef JSON")),
@@ -773,6 +775,13 @@ pub fn tools_list() -> Json {
                         obj(vec![
                             ("type", Json::s("array")),
                             ("description", Json::s("Optional action ranges [{name, frame_start, frame_end}] for the sidecar manifest")),
+                        ]),
+                    ),
+                    (
+                        "foot_plants",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Optional footstep contact timestamps [{time, frame, side: 'l'|'r', pos: [x,y,z]}] for the sidecar manifest")),
                         ]),
                     ),
                 ],
@@ -1326,7 +1335,7 @@ pub fn tools_list() -> Json {
             "Optional headless Blender bridge: if 'blender' is installed on the host, builds a live rig from a preset (or optional input mesh), binds with heat/voxel skinning, and exports a full skinned GLB/FBX with optional baked animations.",
             schema_obj(
                 vec![
-                    ("preset", prop_str("Rig preset: human | dog | horse | bird | empty (default: human)")),
+                    ("preset", prop_str("Rig preset: human | dog | horse | bird | stickman_2d | empty (default: human)")),
                     ("profile", prop_str("Export profile: lampiao_gltf | unity_humanoid | ue5_mannequin | godot_humanoid | universal (default: lampiao_gltf)")),
                     ("out_path", prop_str("Output .glb or .fbx file path")),
                     ("input_mesh", prop_str("Optional .glb/.gltf/.fbx/.obj mesh path to import and auto-bind (uses procedural character if omitted)")),
@@ -1336,6 +1345,213 @@ pub fn tools_list() -> Json {
                     ("blender_bin", prop_str("Optional path to blender binary (default: 'blender' on PATH)")),
                 ],
                 &["out_path"],
+            ),
+        ),
+        tool_def(
+            "audit_clip",
+            "Kinematic clip auditor for evaluated/retargeted animation frames: detects foot sliding during stance (> foot_slide_threshold m/frame), pole-vector / joint inversion (elbow/knee backward flip), IK over-reach (hyperextension past upper_len + lower_len + tolerance), and end-effector velocity jumps on non-cut frames. Returns structured issues and overall ok flag.",
+            schema_obj(
+                vec![
+                    (
+                        "frames",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Per-frame bone world positions: [{bone_name: [x,y,z], ...}, ...]")),
+                        ]),
+                    ),
+                    ("fps", prop_num("Clip frame rate in frames per second (default: 30)")),
+                    ("ground_z", prop_num("Ground plane height in Z (default: 0.0)")),
+                    ("cut_frames", prop_arr("Shot cut frame indices where frame-to-frame checks are skipped", "integer")),
+                    ("feet", prop_arr("Foot bone names checked for stance sliding (default: inferred from leg limbs)", "string")),
+                    ("end_effectors", prop_arr("Hand/foot bone names checked for velocity jumps (default: feet + limb end bones)", "string")),
+                    (
+                        "limbs",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Limb chains [{name, kind?: 'leg'|'arm', root_bone, mid_bone, end_bone, target_bone?, upper_len, lower_len, bend_hint?: [x,y,z]}]")),
+                        ]),
+                    ),
+                    ("stance_height_threshold", prop_num("Max Z height above ground_z counted as stance contact (default: 0.05)")),
+                    ("foot_slide_threshold", prop_num("Max horizontal XY displacement per frame during stance in meters (default: 0.025)")),
+                    ("over_reach_tolerance", prop_num("Allowed hyperextension beyond upper_len + lower_len in meters (default: 0.015)")),
+                    ("inversion_dot_threshold", prop_num("Bend direction dot-product threshold below which joint flip is flagged (default: -0.05)")),
+                    ("max_end_effector_speed", prop_num("Max end-effector speed on non-cut frames in m/s (default: 12.0)")),
+                    ("max_jump_distance", prop_num("Optional explicit per-frame distance cap in meters, overriding max_end_effector_speed / fps")),
+                ],
+                &["frames"],
+            ),
+        ),
+        tool_def(
+            "generate_cycle",
+            "Deterministic procedural walk/run/idle/wave/talk cycle generator coupled to a RigDef's actual limb lengths. Uses a trapezoidal velocity ramp and path-position-clocked planted-foot walking (zero stance sliding), emits exact foot_plants timestamps [{time, frame, side, pos}] for Lampiao/Imaginai SFX sync, and optionally writes a skeleton GLB + manifest.json with foot_plants.",
+            schema_obj(
+                vec![
+                    ("cycle", prop_str("Cycle kind: walk | run | idle | wave | talk (default: walk)")),
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Built-in rig preset: human | stickman_2d | dog | horse | bird | empty (default: human)")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    ("duration", prop_num("Clip duration in seconds (default: 2.0)")),
+                    ("fps", prop_num("Sampling frame rate (default: 30.0)")),
+                    ("speed", prop_num("Optional target cruise speed in m/s (defaults coupled to leg length)")),
+                    ("stride", prop_num("Optional full stride length in meters (defaults coupled to leg length)")),
+                    ("seed", prop_int("Deterministic PRNG seed (default: 42)")),
+                    ("ground_z", prop_num("Ground plane Z height (default: 0.0)")),
+                    ("accel_frac", prop_num("Fraction of duration spent accelerating (default: 0.2)")),
+                    ("decel_frac", prop_num("Fraction of duration spent decelerating (default: 0.2)")),
+                    ("glb_out_path", prop_str("Optional .glb output path; also writes sidecar .manifest.json with foot_plants")),
+                    ("profile", prop_str("Export profile when glb_out_path is set (default: lampiao_gltf)")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "morph_rig_skin",
+            "Pure-data 2D planar MorphRig & 2D linear blend skinning (LBS) helper for stickman_2d and 2D cutout meshes. Enforces parent_index < bone_index for deterministic single-pass subtree FK, binds 2D vertices with radial falloff weights (max 4 influences), evaluates 2D LBS deformation, and optionally exports a lampiao_gltf-compatible skinned .glb.",
+            schema_obj(
+                vec![
+                    ("morph_rig", obj(vec![("description", Json::s("Optional explicit MorphRig JSON object ({name, plane, bones:[...]})"))])),
+                    ("rig_json", obj(vec![("description", Json::s("RigDef JSON object or string"))])),
+                    ("rig_path", prop_str("Path to a RigDef JSON file on disk")),
+                    ("preset", prop_str("Built-in preset (default: stickman_2d)")),
+                    ("character_name", prop_str("Character name when using preset")),
+                    ("plane", prop_str("Planar projection: xz | xy (default: xz)")),
+                    ("radius", prop_num("Optional uniform bone influence radius in meters (default: 0.65 * bone_len)")),
+                    ("max_influences", prop_int("Max bone influences per vertex, 1..=4 (default: 4)")),
+                    (
+                        "local_angles_rad",
+                        prop_arr("Optional per-bone local 2D rotation deltas in radians for single-pass FK", "number"),
+                    ),
+                    (
+                        "root_translation",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Optional 2D root translation offset [u, v]")),
+                        ]),
+                    ),
+                    (
+                        "vertices",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("2D mesh vertices [[u, v], ...]")),
+                        ]),
+                    ),
+                    (
+                        "triangles",
+                        obj(vec![
+                            ("type", Json::s("array")),
+                            ("description", Json::s("Triangle vertex index triples [[a, b, c], ...], required when out_path is set")),
+                        ]),
+                    ),
+                    ("out_path", prop_str("Optional .glb output path to write the skinned 2D cutout GLB")),
+                    ("profile", prop_str("Export profile when out_path is set (default: lampiao_gltf)")),
+                ],
+                &["vertices"],
+            ),
+        ),
+        tool_def(
+            "bind_voxel_geodesic",
+            "Interior voxel-grid geodesic skinning (26-neighbor Dijkstra strictly inside solid voxels): prevents weight bleed across air gaps between adjacent limbs/fingers, bridges disconnected shells (clothes, armor, buttons) within link_dis, supports 'square' and 'exp' falloff, C0 top-K sparsification (max 4), and normalization.",
+            schema_obj(
+                vec![
+                    ("mesh", metric_mesh_schema()),
+                    ("positions", prop_list("Or flat mesh vertices [[x,y,z], ...]", prop_vec3("Vertex position"))),
+                    ("triangles", obj(vec![("type", Json::s("array")), ("description", Json::s("Or flat triangle indices [[a,b,c], ...]"))])),
+                    ("bones", obj(vec![("type", Json::s("array")), ("description", Json::s("Bone segments [{name, head:[x,y,z], tail:[x,y,z]}]"))])),
+                    ("rig", obj(vec![("description", Json::s("Or inline RigDef JSON object"))])),
+                    ("preset", prop_str("Or built-in preset name")),
+                    ("resolution", prop_int("Solid voxel grid resolution 8..=256 (default: 48)")),
+                    ("max_influences", prop_int("Max bone influences per vertex 1..=32 (default: 4)")),
+                    ("falloff", prop_str("Weight falloff kernel: square | exp (default: square)")),
+                    ("alpha", prop_num("Falloff exponent/rate (default: 2.0)")),
+                    ("clean_threshold", prop_num("Small-weight cleanup threshold (default: 0.01)")),
+                    ("link_dis", prop_num("Distance threshold in meters to bridge disconnected shells (default: 0.05)")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "bind_volumetric_geodesic",
+            "Visibility-gated volumetric geodesic skinning: casts BVH ray_triangle visibility checks from each bone segment to each vertex; directly visible vertices take direct interior Euclidean distance while occluded vertices follow shortest surface geodesic paths from the bone's visible set, converted to C0 top-K normalized weights.",
+            schema_obj(
+                vec![
+                    ("mesh", metric_mesh_schema()),
+                    ("positions", prop_list("Or flat mesh vertices [[x,y,z], ...]", prop_vec3("Vertex position"))),
+                    ("triangles", obj(vec![("type", Json::s("array")), ("description", Json::s("Or flat triangle indices [[a,b,c], ...]"))])),
+                    ("bones", obj(vec![("type", Json::s("array")), ("description", Json::s("Bone segments [{name, head:[x,y,z], tail:[x,y,z]}]"))])),
+                    ("rig", obj(vec![("description", Json::s("Or inline RigDef JSON object"))])),
+                    ("preset", prop_str("Or built-in preset name")),
+                    ("max_influences", prop_int("Max bone influences per vertex 1..=32 (default: 4)")),
+                    ("falloff", prop_str("Weight falloff kernel: square | exp (default: square)")),
+                    ("alpha", prop_num("Falloff exponent/rate (default: 2.0)")),
+                    ("clean_threshold", prop_num("Small-weight cleanup threshold (default: 0.01)")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "refine_rig",
+            "Deterministic metric-guided rig and skin refiner (no ML): iteratively pulls outside-mesh joints into the solid voxel interior while preserving parent-child connectivity, and applies localized graph-Laplacian weight smoothing around high-stretch edges under default test poses. Returns before/after containment, worst stretch, active support, and refined bones/weights.",
+            schema_obj(
+                vec![
+                    ("mesh", metric_mesh_schema()),
+                    ("bones", obj(vec![("type", Json::s("array")), ("description", Json::s("Bones [{name, parent?, head:[x,y,z], tail:[x,y,z]}]"))])),
+                    ("rig", obj(vec![("description", Json::s("Or inline RigDef JSON object"))])),
+                    ("preset", prop_str("Or built-in preset name")),
+                    ("weights", obj(vec![("type", Json::s("array")), ("description", Json::s("Optional per-vertex [[bone, weight], ...] arrays to refine"))])),
+                    ("voxel_resolution", prop_int("Solid voxel resolution 8..=256 (default: 48)")),
+                    ("max_containment_iters", prop_int("Max containment iterations 0..=64 (default: 8)")),
+                    ("min_bone_inside", prop_num("Target minimum inside fraction per bone (default: 0.95)")),
+                    ("pull_step", prop_num("Line-search pull step in (0, 1] (default: 0.5)")),
+                    ("max_skin_iters", prop_int("Max skin smoothness iterations 0..=64 (default: 12)")),
+                    ("max_stretch", prop_num("Target maximum edge stretch ratio >= 1.0 (default: 1.35)")),
+                    ("pose_angle", prop_num("Test pose bend angle in radians (default: pi/4)")),
+                    ("smooth_strength", prop_num("Localized Laplacian smoothing blend 0..1 (default: 0.5)")),
+                    ("max_influences", prop_int("Max influences per vertex 1..=32 (default: 4)")),
+                ],
+                &["mesh"],
+            ),
+        ),
+        tool_def(
+            "extract_mst_skeleton",
+            "Extract a topologically ordered hierarchical RigDef for arbitrary/Generic creatures via Prim's Minimum Spanning Tree with an outside-mesh edge penalty, volumetric clearance + graph centrality root selection, and interior-clipped leaf bone tails.",
+            schema_obj(
+                vec![
+                    ("mesh", metric_mesh_schema()),
+                    ("positions", prop_list("Or flat mesh vertices [[x,y,z], ...]", prop_vec3("Vertex position"))),
+                    ("triangles", obj(vec![("type", Json::s("array")), ("description", Json::s("Or flat triangle indices [[a,b,c], ...]"))])),
+                    ("nodes", prop_list("Optional candidate skeleton joint positions [[x,y,z], ...] (extracted automatically from curve skeleton if omitted)", prop_vec3("Node position"))),
+                    ("name", prop_str("Output RigDef name (default: creature)")),
+                    ("voxel_size", prop_num("Curve-skeleton voxel size in meters (default: 0.08)")),
+                    ("voxel_resolution", prop_int("Solid voxel grid resolution 8..=256 (default: 40)")),
+                    ("outside_penalty", prop_num("Penalty multiplier for edges leaving the mesh interior (default: 12.0)")),
+                    ("edge_samples", prop_int("Interior sample count along each candidate edge 1..=64 (default: 8)")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "classify_rig_parts",
+            "Classify rig bones (ARP, Mixamo, UE5, Unity, VRM/VRoid, or generic) into canonical anatomical parts (body, head, left/right arm/hand/leg, hair, skirt, cape, tail, accessory, other), check per-part L/R symmetry, emit deterministic canonical part ordering, and report detected secondary spring chains.",
+            schema_obj(
+                vec![
+                    ("bones", obj(vec![("type", Json::s("array")), ("description", Json::s("Bone names [\"name\", ...] or [{name, parent?}, ...]"))])),
+                    ("rig", obj(vec![("description", Json::s("Or inline RigDef JSON object"))])),
+                    ("preset", prop_str("Or built-in preset name")),
+                ],
+                &[],
+            ),
+        ),
+        tool_def(
+            "detect_spring_chains",
+            "Automatically detect secondary spring-bone chains (hair, skirt, cape, tail, ear, ribbon, breast, coat) across VRoid, VRM, Mixamo, ARP, and generic naming conventions, ordered root-to-tip with per-category Verlet physics defaults (stiffness, damping, gravity, node_radius).",
+            schema_obj(
+                vec![
+                    ("bones", obj(vec![("type", Json::s("array")), ("description", Json::s("Bone names [\"name\", ...] or [{name, parent?}, ...]"))])),
+                    ("rig", obj(vec![("description", Json::s("Or inline RigDef JSON object"))])),
+                    ("preset", prop_str("Or built-in preset name")),
+                ],
+                &[],
             ),
         ),
     ];
@@ -1423,7 +1639,7 @@ pub fn prompts_list() -> Json {
                 Json::Arr(vec![
                     obj(vec![
                         ("name", Json::s("preset")),
-                        ("description", Json::s("human | dog | horse | bird | empty")),
+                        ("description", Json::s("human | dog | horse | bird | stickman_2d | empty")),
                         ("required", Json::Bool(false)),
                     ]),
                     obj(vec![
@@ -1577,7 +1793,7 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
                     ToolError::new(
                         "rig.unknown_preset",
                         e,
-                        "Call list_catalog to inspect supported presets (human, dog, horse, bird, empty).",
+                        "Call list_catalog to inspect supported presets (human, dog, horse, bird, stickman_2d, empty).",
                     )
                 })?
             };
@@ -2065,8 +2281,28 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
                     ))
                 }
             };
-            let result = write_skeleton(&rig, &profile, &actions, out_path)
-                .map_err(|e| classify_module_error("export", e))?;
+            let foot_plants = match args.get("foot_plants") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .map(kinematics::FootPlant::from_json)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        invalid_arg(
+                            e,
+                            "Format each foot_plant as {time, frame, side: 'l'|'r', pos: [x,y,z]}.",
+                        )
+                    })?,
+                _ => {
+                    return Err(invalid_arg(
+                        "foot_plants must be an array",
+                        "Pass 'foot_plants' as an array of {time, frame, side, pos} objects.",
+                    ))
+                }
+            };
+            let result =
+                write_skeleton_with_foot_plants(&rig, &profile, &actions, &foot_plants, out_path)
+                    .map_err(|e| classify_module_error("export", e))?;
             Ok(obj(vec![
                 ("glb_path", Json::s(out_path)),
                 ("manifest_path", Json::Str(result.manifest_path)),
@@ -2763,6 +2999,281 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Json, ToolError> {
                     Json::Arr(out_pos.iter().map(|&p| vec3_json(p)).collect()),
                 ),
             ]))
+        }
+
+        "audit_clip" => audit::audit_clip_json(args).map_err(|e| classify_module_error("audit", e)),
+
+        "generate_cycle" => {
+            let rig = if args.get("rig_json").is_none()
+                && args.get("rig_path").is_none()
+                && args.get("preset").is_none()
+            {
+                let cname = args
+                    .get("character_name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("character1");
+                presets::human(cname)
+            } else {
+                load_rig_from_args(args)?
+            };
+            let cycle = kinematics::generate_cycle_json(&rig, args)
+                .map_err(|e| classify_module_error("ik", e))?;
+            let mut doc = cycle.to_json();
+            if let Some(glb_out) = args.get("glb_out_path").and_then(Json::as_str) {
+                let pname = args
+                    .get("profile")
+                    .and_then(Json::as_str)
+                    .unwrap_or(export_profiles::DEFAULT_PROFILE);
+                let profile = export_profiles::builtin(pname).map_err(|e| {
+                    ToolError::new(
+                        "export.unknown_profile",
+                        e,
+                        "Call list_catalog to inspect supported export_profiles.",
+                    )
+                })?;
+                let action = ActionRange {
+                    name: cycle.cycle.as_str().to_string(),
+                    frame_start: 0,
+                    frame_end: cycle.frames.len().saturating_sub(1) as i64,
+                };
+                let exported = write_skeleton_with_foot_plants(
+                    &rig,
+                    &profile,
+                    &[action],
+                    &cycle.foot_plants,
+                    glb_out,
+                )
+                .map_err(|e| classify_module_error("export", e))?;
+                if let Json::Obj(pairs) = &mut doc {
+                    pairs.push(("glb_path".into(), Json::s(glb_out)));
+                    pairs.push(("manifest_path".into(), Json::Str(exported.manifest_path)));
+                    pairs.push(("byte_length".into(), Json::num(exported.byte_length as f64)));
+                    pairs.push(("manifest".into(), exported.manifest));
+                }
+            }
+            Ok(doc)
+        }
+
+        "morph_rig_skin" => {
+            let plane = match args.get("plane").and_then(Json::as_str) {
+                None => skin::PlanarPlane::Xz,
+                Some(p) => skin::PlanarPlane::parse(p).map_err(|e| {
+                    invalid_arg(e, "Pass 'plane' as 'xz' or 'xy'.")
+                })?,
+            };
+            let radius = args.get("radius").and_then(Json::as_f64).unwrap_or(0.0) as f32;
+            let mut morph = if let Some(mr) = args.get("morph_rig") {
+                skin::MorphRig::from_json(mr).map_err(|e| classify_module_error("skin", e))?
+            } else {
+                let rig = if args.get("rig_json").is_none()
+                    && args.get("rig_path").is_none()
+                    && args.get("preset").is_none()
+                {
+                    let cname = args
+                        .get("character_name")
+                        .and_then(Json::as_str)
+                        .unwrap_or("stickman");
+                    presets::stickman_2d(cname)
+                } else {
+                    load_rig_from_args(args)?
+                };
+                skin::MorphRig::from_rig_def(&rig, plane, radius)
+                    .map_err(|e| classify_module_error("skin", e))?
+            };
+
+            if let Some(angles_val) = args.get("local_angles_rad") {
+                let angles_arr = angles_val.as_arr().ok_or_else(|| {
+                    invalid_arg(
+                        "local_angles_rad must be an array of numbers",
+                        "Pass one radian angle per bone in 'local_angles_rad'.",
+                    )
+                })?;
+                let mut angles = Vec::with_capacity(angles_arr.len());
+                for (i, v) in angles_arr.iter().enumerate() {
+                    let n = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        invalid_arg(
+                            format!("local_angles_rad[{i}] must be a finite number"),
+                            "Pass finite radian numbers in 'local_angles_rad'.",
+                        )
+                    })?;
+                    angles.push(n as f32);
+                }
+                let root_t = match args.get("root_translation") {
+                    None | Some(Json::Null) => [0.0, 0.0],
+                    Some(Json::Arr(a)) if a.len() == 2 => {
+                        let x = a[0].as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                            invalid_arg(
+                                "root_translation[0] must be finite",
+                                "Pass 'root_translation' as [u, v].",
+                            )
+                        })? as f32;
+                        let y = a[1].as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                            invalid_arg(
+                                "root_translation[1] must be finite",
+                                "Pass 'root_translation' as [u, v].",
+                            )
+                        })? as f32;
+                        [x, y]
+                    }
+                    _ => {
+                        return Err(invalid_arg(
+                            "root_translation must be [u, v]",
+                            "Pass 'root_translation' as a 2-number array [u, v].",
+                        ))
+                    }
+                };
+                morph
+                    .apply_local_rotations(&angles, root_t)
+                    .map_err(|e| classify_module_error("skin", e))?;
+            }
+
+            let verts_arr = args
+                .get("vertices")
+                .and_then(Json::as_arr)
+                .ok_or_else(|| missing_array("vertices"))?;
+            let mut vertices = Vec::with_capacity(verts_arr.len());
+            for (i, v) in verts_arr.iter().enumerate() {
+                let pair = v.as_arr().filter(|a| a.len() == 2).ok_or_else(|| {
+                    invalid_arg(
+                        format!("vertices[{i}] must be [u, v]"),
+                        "Pass each vertex as a 2-number array [u, v].",
+                    )
+                })?;
+                let x = pair[0].as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                    invalid_arg(
+                        format!("vertices[{i}][0] must be finite"),
+                        "Pass finite 2D coordinates in 'vertices'.",
+                    )
+                })? as f32;
+                let y = pair[1].as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                    invalid_arg(
+                        format!("vertices[{i}][1] must be finite"),
+                        "Pass finite 2D coordinates in 'vertices'.",
+                    )
+                })? as f32;
+                vertices.push([x, y]);
+            }
+            let max_inf = match args.get("max_influences") {
+                None | Some(Json::Null) => 4,
+                Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 && (1.0..=4.0).contains(n) => {
+                    *n as usize
+                }
+                _ => {
+                    return Err(invalid_arg(
+                        "max_influences must be an integer in 1..=4",
+                        "Pass an integer between 1 and 4 for 'max_influences'.",
+                    ))
+                }
+            };
+            let weights = morph
+                .bind_2d_lbs(&vertices, max_inf)
+                .map_err(|e| classify_module_error("skin", e))?;
+            let deformed = morph
+                .deform_2d_lbs(&vertices, &weights)
+                .map_err(|e| classify_module_error("skin", e))?;
+
+            let mut out_pairs = vec![
+                ("morph_rig", morph.to_json()),
+                (
+                    "weights",
+                    Json::Arr(
+                        weights
+                            .iter()
+                            .map(|vw| {
+                                Json::Arr(
+                                    vw.iter()
+                                        .map(|(bn, w)| {
+                                            Json::Arr(vec![Json::s(bn), Json::num(*w as f64)])
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "deformed_vertices",
+                    Json::Arr(
+                        deformed
+                            .iter()
+                            .map(|p| {
+                                Json::Arr(vec![Json::num(p[0] as f64), Json::num(p[1] as f64)])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(out_path) = args.get("out_path").and_then(Json::as_str) {
+                let tris_arr = args
+                    .get("triangles")
+                    .and_then(Json::as_arr)
+                    .ok_or_else(|| missing_array("triangles"))?;
+                let mut triangles = Vec::with_capacity(tris_arr.len());
+                for (i, t) in tris_arr.iter().enumerate() {
+                    let a = t.as_arr().filter(|x| x.len() == 3).ok_or_else(|| {
+                        invalid_arg(
+                            format!("triangles[{i}] must be [a, b, c]"),
+                            "Pass each triangle as 3 non-negative integer vertex indices.",
+                        )
+                    })?;
+                    let mut tri = [0u32; 3];
+                    for (j, idx_v) in a.iter().enumerate() {
+                        let n = idx_v
+                            .as_f64()
+                            .filter(|x| x.is_finite() && x.fract() == 0.0 && *x >= 0.0)
+                            .ok_or_else(|| {
+                                invalid_arg(
+                                    format!("triangles[{i}][{j}] must be a non-negative integer"),
+                                    "Pass non-negative integer indices in 'triangles'.",
+                                )
+                            })?;
+                        tri[j] = n as u32;
+                    }
+                    triangles.push(tri);
+                }
+                let pname = args
+                    .get("profile")
+                    .and_then(Json::as_str)
+                    .unwrap_or(export_profiles::DEFAULT_PROFILE);
+                let profile = export_profiles::builtin(pname).map_err(|e| {
+                    ToolError::new(
+                        "export.unknown_profile",
+                        e,
+                        "Call list_catalog to inspect supported export_profiles.",
+                    )
+                })?;
+                let glb =
+                    crate::gltf::morph_rig_glb(&morph, &vertices, &triangles, &weights, &profile)
+                        .map_err(|e| classify_module_error("export", e))?;
+                write_bytes(out_path, &glb)?;
+                out_pairs.push(("glb_path", Json::s(out_path)));
+                out_pairs.push(("byte_length", Json::num(glb.len() as f64)));
+                out_pairs.push(("profile", Json::s(&profile.name)));
+            }
+            Ok(obj(out_pairs))
+        }
+
+        "bind_voxel_geodesic" => {
+            skin::bind_voxel_geodesic_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+
+        "bind_volumetric_geodesic" => {
+            skin::bind_volumetric_geodesic_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+
+        "refine_rig" => {
+            skin_metrics::refine_rig_json(args).map_err(|e| classify_module_error("skin", e))
+        }
+
+        "extract_mst_skeleton" => skeletonize::extract_mst_skeleton_json(args)
+            .map_err(|e| classify_module_error("rig", e)),
+
+        "classify_rig_parts" => {
+            audit::classify_parts_json(args).map_err(|e| classify_module_error("audit", e))
+        }
+
+        "detect_spring_chains" => {
+            spring::detect_spring_chains_json(args).map_err(|e| classify_module_error("spring", e))
         }
 
         other => Err(ToolError::new(
@@ -3732,5 +4243,206 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn kinematic_audit_procedural_cycle_and_stickman_morph_tools_work_end_to_end() {
+        let list = tools_list();
+        let names: Vec<&str> = list
+            .get("tools")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Json::as_str))
+            .collect();
+        for tool in ["audit_clip", "generate_cycle", "morph_rig_skin"] {
+            assert!(names.contains(&tool), "{tool} missing from tools/list");
+        }
+
+        // Catalog lists stickman_2d and generate_preset builds it cleanly.
+        let cat = tool_json(&call_tool("list_catalog", &obj(vec![])));
+        let preset_names: Vec<&str> = cat
+            .get("presets")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert!(preset_names.contains(&"stickman_2d"));
+        let stick = tool_json(&call_tool(
+            "generate_preset",
+            &obj(vec![("preset", Json::s("stickman_2d"))]),
+        ));
+        assert_eq!(
+            stick.get("bones").and_then(Json::as_arr).map(Vec::len),
+            Some(14)
+        );
+
+        let dir = std::env::temp_dir().join(format!("arpc_new3_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let walk_glb = dir.join("walker.glb");
+        let stick_glb = dir.join("stick_cutout.glb");
+
+        // generate_cycle -> foot_plants in manifest -> audit_clip passes ok=true.
+        let walk = tool_json(&call_tool(
+            "generate_cycle",
+            &obj(vec![
+                ("cycle", Json::s("walk")),
+                ("preset", Json::s("human")),
+                ("duration", Json::num(2.0)),
+                ("fps", Json::num(30.0)),
+                ("seed", Json::num(7.0)),
+                ("glb_out_path", Json::s(walk_glb.to_str().unwrap())),
+            ]),
+        ));
+        let foot_plants = walk.get("foot_plants").and_then(Json::as_arr).unwrap();
+        assert!(foot_plants.len() >= 2, "{foot_plants:?}");
+        let manifest_fp = walk
+            .get("manifest")
+            .and_then(|m| m.get("foot_plants"))
+            .and_then(Json::as_arr)
+            .unwrap();
+        assert_eq!(manifest_fp.len(), foot_plants.len());
+
+        let audit = tool_json(&call_tool("audit_clip", &walk));
+        assert_eq!(audit.get("ok"), Some(&Json::Bool(true)), "{audit:?}");
+        assert_eq!(audit.get("issue_count").and_then(Json::as_f64), Some(0.0));
+
+        // morph_rig_skin -> 2D LBS + Lampiao GLB export -> validate_glb strict_lampiao passes.
+        let skinned = tool_json(&call_tool(
+            "morph_rig_skin",
+            &json::parse(&format!(
+                r#"{{
+                    "preset": "stickman_2d",
+                    "plane": "xz",
+                    "vertices": [[-0.2, 0.0], [0.2, 0.0], [0.2, 1.78], [-0.2, 1.78]],
+                    "triangles": [[0, 1, 2], [0, 2, 3]],
+                    "out_path": "{}"
+                }}"#,
+                stick_glb.to_string_lossy().replace('\\', "\\\\")
+            ))
+            .unwrap(),
+        ));
+        assert_eq!(
+            skinned.get("weights").and_then(Json::as_arr).map(Vec::len),
+            Some(4)
+        );
+        let validated = tool_json(&call_tool(
+            "validate_glb",
+            &obj(vec![
+                ("glb_path", Json::s(stick_glb.to_str().unwrap())),
+                ("strict_lampiao", Json::Bool(true)),
+            ]),
+        ));
+        assert_eq!(
+            validated.get("valid"),
+            Some(&Json::Bool(true)),
+            "{validated:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2_voxel_volumetric_refine_mst_parts_and_springs_mcp_tools_work() {
+        let list = tools_list();
+        let names: Vec<&str> = list
+            .get("tools")
+            .and_then(Json::as_arr)
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Json::as_str))
+            .collect();
+        for tool in [
+            "bind_voxel_geodesic",
+            "bind_volumetric_geodesic",
+            "refine_rig",
+            "extract_mst_skeleton",
+            "classify_rig_parts",
+            "detect_spring_chains",
+        ] {
+            assert!(names.contains(&tool), "{tool} missing from tools/list");
+        }
+
+        let box_spec = r#"{
+            "mesh": {
+                "positions": [
+                    [-0.4,-0.4,0.0],[0.4,-0.4,0.0],[0.4,0.4,0.0],[-0.4,0.4,0.0],
+                    [-0.4,-0.4,2.0],[0.4,-0.4,2.0],[0.4,0.4,2.0],[-0.4,0.4,2.0]
+                ],
+                "triangles": [
+                    [0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                    [2,3,7],[2,7,6],[1,2,6],[1,6,5],[0,4,7],[0,7,3]
+                ]
+            },
+            "bones": [
+                {"name": "lower", "head": [0,0,0.2], "tail": [0,0,1.0]},
+                {"name": "upper", "parent": "lower", "head": [0,0,1.0], "tail": [0.9,0,1.6]}
+            ],
+            "resolution": 24,
+            "voxel_resolution": 24
+        }"#;
+        let parsed = json::parse(box_spec).unwrap();
+
+        let vox = tool_json(&call_tool("bind_voxel_geodesic", &parsed));
+        assert_eq!(vox.get("method"), Some(&Json::s("voxel_geodesic")));
+        assert_eq!(vox.get("vertex_count"), Some(&Json::num(8.0)));
+
+        let vol = tool_json(&call_tool("bind_volumetric_geodesic", &parsed));
+        assert_eq!(vol.get("method"), Some(&Json::s("volumetric_geodesic")));
+        assert_eq!(vol.get("vertex_count"), Some(&Json::num(8.0)));
+
+        let ref_res = tool_json(&call_tool("refine_rig", &parsed));
+        let before = ref_res
+            .get("containment_before")
+            .and_then(|c| c.get("mean_inside"))
+            .and_then(Json::as_f64)
+            .unwrap();
+        let after = ref_res
+            .get("containment_after")
+            .and_then(|c| c.get("mean_inside"))
+            .and_then(Json::as_f64)
+            .unwrap();
+        assert!(after > before, "before={before} after={after}");
+
+        let mst_in = json::parse(
+            r#"{
+                "mesh": {
+                    "positions": [
+                        [-0.4,-0.4,0.0],[0.4,-0.4,0.0],[0.4,0.4,0.0],[-0.4,0.4,0.0],
+                        [-0.4,-0.4,2.0],[0.4,-0.4,2.0],[0.4,0.4,2.0],[-0.4,0.4,2.0]
+                    ],
+                    "triangles": [
+                        [0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                        [2,3,7],[2,7,6],[1,2,6],[1,6,5],[0,4,7],[0,7,3]
+                    ]
+                },
+                "nodes": [[0,0,0.3],[0,0,1.0],[0,0,1.7]],
+                "voxel_resolution": 24
+            }"#,
+        )
+        .unwrap();
+        let mst = tool_json(&call_tool("extract_mst_skeleton", &mst_in));
+        assert_eq!(mst.get("topologically_ordered"), Some(&Json::Bool(true)));
+        assert_eq!(mst.get("bone_count"), Some(&Json::num(3.0)));
+
+        let parts = tool_json(&call_tool(
+            "classify_rig_parts",
+            &obj(vec![("preset", Json::s("human"))]),
+        ));
+        assert_eq!(parts.get("all_parts_symmetric"), Some(&Json::Bool(true)));
+
+        let springs = tool_json(&call_tool(
+            "detect_spring_chains",
+            &json::parse(
+                r#"{"bones":[
+                    {"name":"J_Bip_C_Head"},
+                    {"name":"J_Sec_Hair1_01","parent":"J_Bip_C_Head"},
+                    {"name":"J_Sec_Hair1_02","parent":"J_Sec_Hair1_01"}
+                ]}"#,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(springs.get("chain_count"), Some(&Json::num(1.0)));
     }
 }
